@@ -3,15 +3,16 @@ use std::os::unix::fs::PermissionsExt;
 
 use omafeed::agent::{
     extract_json_array, parse_daily_brief_json, parse_suggested_feeds_json, run_agent_prompt,
-    search_feeds_with_agent,
+    run_article_ai_action, search_feeds_with_agent,
 };
 use omafeed::config::UserSettings;
 use omafeed::feeds::{
     extract_feed_links_from_html, parse_content_blocks, parse_feed_bytes,
 };
 use omafeed::models::{
-    Article, ContentBlock, DailyBriefEdition, NavTarget, PresentationMode, SortOrder,
+    AiActionKind, Article, ContentBlock, DailyBriefEdition, NavTarget, PresentationMode, SortOrder,
 };
+use omafeed::readability::{extract_readable_article, is_likely_truncated_teaser};
 use omafeed::storage::Storage;
 use omafeed::theme::{OmarchyTheme, parse_colors_toml, read_shell_base_font_size};
 use tempfile::TempDir;
@@ -371,6 +372,10 @@ fn parses_and_deduplicates_structured_daily_brief_from_grok_envelope() {
         is_read_later: false,
         ai_summary: None,
         ai_takeaways: None,
+        full_content_html: None,
+        full_content_text: None,
+        full_image_url: None,
+        full_fetched_at: None,
     };
 
     let articles = vec![
@@ -503,6 +508,7 @@ fn reader_shortcuts_do_not_capture_typing_in_text_inputs() {
         KeyBinding::new("shift-a", omafeed::ui::app::MarkAllRead, reader),
         KeyBinding::new("?", omafeed::ui::app::ToggleShortcuts, reader),
         KeyBinding::new("1", omafeed::ui::app::ViewTitleList, reader),
+        KeyBinding::new("f", omafeed::ui::app::FetchFullArticle, reader),
     ]);
 
     let mut reader_ctx = KeyContext::default();
@@ -515,12 +521,14 @@ fn reader_shortcuts_do_not_capture_typing_in_text_inputs() {
     let stack_reader = vec![reader_ctx.clone()];
     let (m_j, _) = keymap.bindings_for_input(&[Keystroke::parse("j").unwrap()], &stack_reader);
     assert_eq!(m_j.len(), 1);
+    let (m_f, _) = keymap.bindings_for_input(&[Keystroke::parse("f").unwrap()], &stack_reader);
+    assert_eq!(m_f.len(), 1);
     let (_, p_g) = keymap.bindings_for_input(&[Keystroke::parse("g").unwrap()], &stack_reader);
     assert!(p_g);
 
     // Inside a TextInput (nested under Reader): NONE of these keys may match or pend.
     let stack_input = vec![reader_ctx, input_ctx];
-    for key in ["j", "a", "g", "/", "shift-a", "?", "1"] {
+    for key in ["j", "a", "f", "g", "/", "shift-a", "?", "1"] {
         let (matched, pending) =
             keymap.bindings_for_input(&[Keystroke::parse(key).unwrap()], &stack_input);
         assert!(
@@ -1102,6 +1110,98 @@ fn signal_control_matching_precedence_and_word_boundaries() {
         summary: summary.into(),
         content_html: String::new(),
         content_text: summary.into(),
+fn readability_extracts_main_article_strips_boilerplate_and_resolves_images() {
+    let html = r#"<!doctype html>
+    <html>
+      <head>
+        <title>Rust GPUI Deep Dive</title>
+        <meta property="og:image" content="/assets/hero-cover.jpg" />
+        <style>.body { color: red; }</style>
+        <script>console.log("tracking");</script>
+      </head>
+      <body>
+        <nav class="navbar">
+          <a href="/">Home</a>
+          <a href="/news">News</a>
+          <a href="/about">About</a>
+        </nav>
+        <aside class="sidebar">
+          <p>Subscribe to our newsletter for weekly updates and exclusive deals.</p>
+          <a href="/promo">Click here</a>
+        </aside>
+        <main>
+          <article class="post-content">
+            <h1>Building Fast Desktop Apps in Rust</h1>
+            <p>Modern desktop software on Linux benefits tremendously from GPU-accelerated UI frameworks that keep frame times low, predictable, and crisp on high-DPI displays.</p>
+            <h2>Architecture Overview</h2>
+            <p>By separating state management from layout and painting, GPUI lets developers compose complex split-pane interfaces with clean ergonomics and minimal allocations.</p>
+            <blockquote>Fast feedback loops make reading and writing software genuinely joyful.</blockquote>
+            <pre>cargo test --workspace</pre>
+            <ul>
+              <li>Deterministic SQLite storage with WAL mode</li>
+              <li>Native Wayland and X11 rendering without Electron overhead</li>
+            </ul>
+            <p>
+              <img src="data:image/gif;base64,R0lGODlhAQABAAAAACw=" data-src="/assets/diagram.png" alt="Pipeline diagram" />
+              <img src="https://tracker.example/pixel.gif" width="1" height="1" />
+              <img src="/assets/icon.svg" />
+            </p>
+            <div class="newsletter-signup">Sign up for our daily email digest!</div>
+            <div class="related-posts"><a href="/other">Related Story 1</a></div>
+          </article>
+        </main>
+        <footer>Copyright 2026 Example Media. All rights reserved.</footer>
+      </body>
+    </html>"#;
+
+    let extracted =
+        extract_readable_article(html, "https://blog.example.org/posts/rust-gpui").unwrap();
+
+    assert_eq!(
+        extracted.hero_image_url.as_deref(),
+        Some("https://blog.example.org/assets/hero-cover.jpg")
+    );
+    assert_eq!(
+        extracted.inline_image_urls,
+        vec!["https://blog.example.org/assets/diagram.png".to_string()]
+    );
+    assert!(extracted.content_text.contains("GPU-accelerated UI frameworks"));
+    assert!(extracted.content_text.contains("cargo test --workspace"));
+    assert!(!extracted.content_text.contains("Sign up for our daily email"));
+    assert!(!extracted.content_text.contains("Copyright 2026"));
+    assert!(!extracted.content_text.contains("console.log"));
+
+    let blocks = parse_content_blocks(
+        &extracted.content_html,
+        &extracted.content_text,
+        Some("https://blog.example.org/posts/rust-gpui"),
+    );
+    assert!(blocks.iter().any(|b| matches!(b, ContentBlock::Heading { level: 2, text } if text == "Architecture Overview")));
+    assert!(blocks.iter().any(|b| matches!(b, ContentBlock::Quote(q) if q.contains("Fast feedback loops"))));
+    assert!(blocks.iter().any(|b| matches!(b, ContentBlock::Code(c) if c.contains("cargo test"))));
+    assert!(blocks.iter().any(|b| matches!(b, ContentBlock::ListItem(l) if l.contains("Wayland"))));
+    assert!(blocks.iter().any(|b| matches!(b, ContentBlock::Image { url, .. } if url == "https://blog.example.org/assets/diagram.png")));
+
+    // Empty or JS-only pages must error cleanly rather than returning empty/garbage content.
+    let js_only = "<html><body><div id=\"root\"></div><script>boot()</script></body></html>";
+    assert!(extract_readable_article(js_only, "https://spa.example.org/post").is_err());
+}
+
+#[test]
+fn truncated_teaser_detection_distinguishes_stubs_from_full_articles() {
+    let now = chrono::Utc::now();
+    let base_article = |html: &str, text: &str, full_text: Option<&str>| Article {
+        id: 1,
+        feed_id: 1,
+        feed_title: "Example Feed".into(),
+        feed_category: "Tech".into(),
+        guid: "g1".into(),
+        title: "Test Post".into(),
+        url: "https://example.org/post".into(),
+        author: None,
+        summary: text.into(),
+        content_html: html.into(),
+        content_text: text.into(),
         image_url: None,
         published_at: now,
         is_read: false,
@@ -1709,4 +1809,168 @@ fn storage_mute_filtering_and_new_article_id_tracking() {
     let feeds = db.list_feeds_filtered(&muted).unwrap();
     assert_eq!(feeds[0].unread_count, 2);
     assert_eq!(feeds[0].total_count, 2);
+        full_content_html: full_text.map(|t| format!("<p>{t}</p>")),
+        full_content_text: full_text.map(str::to_string),
+        full_image_url: None,
+        full_fetched_at: full_text.map(|_| now),
+    };
+
+    // Short HN-style stub
+    let hn_stub = base_article("<p><a href=\"https://news.ycombinator.com\">Comments</a></p>", "Comments", None);
+    assert!(is_likely_truncated_teaser(&hn_stub));
+
+    // Ellipsis teaser
+    let ellipsis = base_article(
+        "<p>A brief intro paragraph that cuts off right before the interesting part […]</p>",
+        "A brief intro paragraph that cuts off right before the interesting part […]",
+        None,
+    );
+    assert!(is_likely_truncated_teaser(&ellipsis));
+
+    // Full multi-paragraph RSS article should NOT be flagged as truncated
+    let long_body = "Paragraph one explains the full technical context of the release in detail with concrete benchmark numbers and architectural trade-offs across Linux desktop compositors. ".repeat(6);
+    let full_rss = base_article(
+        &format!("<p>{long_body}</p><p>{long_body}</p><p>{long_body}</p>"),
+        &long_body,
+        None,
+    );
+    assert!(!is_likely_truncated_teaser(&full_rss));
+
+    // Already-fetched article is never flagged for auto-fetch again
+    let already_fetched = base_article("<p>Short</p>", "Short", Some("Full cached text here."));
+    assert!(!is_likely_truncated_teaser(&already_fetched));
+}
+
+#[test]
+fn storage_caches_full_article_preserves_on_reupsert_migrates_legacy_db_and_feeds_ai() {
+    let db = Storage::open_in_memory().unwrap();
+    let rss = br#"<?xml version="1.0" encoding="UTF-8"?>
+    <rss version="2.0"><channel><title>Teaser News</title><link>https://teaser.example</link>
+      <item><guid>t1</guid><title>Kernel Scheduler Deep Dive</title><link>https://teaser.example/sched</link><description>Short RSS teaser only […]</description></item>
+    </channel></rss>"#;
+    let parsed = parse_feed_bytes(rss, "https://teaser.example/rss.xml").unwrap();
+    let feed_id = db
+        .add_feed(&parsed.title, &parsed.url, &parsed.site_url, "Linux", "", None)
+        .unwrap();
+    assert_eq!(db.upsert_articles(feed_id, &parsed.articles).unwrap(), 1);
+
+    let initial = db
+        .query_articles(&NavTarget::Feed(feed_id), false, "", SortOrder::NewestFirst, 10)
+        .unwrap();
+    let art_id = initial[0].id;
+    assert!(!initial[0].has_full_content());
+    assert!(initial[0].image_url.is_none());
+
+    // Cache full article HTML, text, and hero image.
+    let full_text = "The new EEVDF scheduler introduces latency-nice tuning and eliminates priority inversion across NUMA nodes.";
+    let full_html = format!("<p>{full_text}</p>");
+    db.save_article_full_content(
+        art_id,
+        &full_html,
+        full_text,
+        Some("https://teaser.example/hero.jpg"),
+    )
+    .unwrap();
+
+    // Re-upserting the RSS feed must NOT wipe cached full_content_*.
+    assert_eq!(db.upsert_articles(feed_id, &parsed.articles).unwrap(), 0);
+
+    // Search must match keywords that only exist inside full_content_text.
+    let hits = db
+        .query_articles(&NavTarget::AllArticles, false, "EEVDF", SortOrder::NewestFirst, 10)
+        .unwrap();
+    assert_eq!(hits.len(), 1);
+    let art = &hits[0];
+    assert!(art.has_full_content());
+    assert_eq!(art.effective_content_text(), full_text);
+    assert_eq!(
+        art.effective_image_url(),
+        Some("https://teaser.example/hero.jpg")
+    );
+    assert_eq!(
+        art.image_url.as_deref(),
+        Some("https://teaser.example/hero.jpg")
+    );
+
+    // Verify AI action receives the cached full text (not the short RSS teaser).
+    let dir = TempDir::new().unwrap();
+    let script = dir.path().join("echo-prompt.sh");
+    fs::write(&script, "#!/bin/sh\nprintf '%s' \"$1\"\n").unwrap();
+    fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let mut settings = UserSettings::default();
+    settings.preferred_agent = "custom".into();
+    settings.custom_agent_command = format!("{} {{prompt}}", script.display());
+
+    let (_, echoed_prompt) =
+        run_article_ai_action(&settings, art, &AiActionKind::Summarize).unwrap();
+    assert!(echoed_prompt.contains("EEVDF scheduler"));
+    assert!(!echoed_prompt.contains("Short RSS teaser only"));
+
+    // Verify settings default + roundtrip for auto_fetch_full_articles.
+    let settings_path = dir.path().join("settings.toml");
+    fs::write(&settings_path, "reader_font_size = 16.0\n").unwrap();
+    let legacy_loaded = UserSettings::load_from(&settings_path).unwrap();
+    assert!(!legacy_loaded.auto_fetch_full_articles);
+
+    let mut updated_settings = legacy_loaded;
+    updated_settings.auto_fetch_full_articles = true;
+    updated_settings.save_to(&settings_path).unwrap();
+    assert!(
+        UserSettings::load_from(&settings_path)
+            .unwrap()
+            .auto_fetch_full_articles
+    );
+
+    // Verify legacy SQLite DB without full_content_* columns migrates cleanly on open_at.
+    let legacy_db_path = dir.path().join("legacy.db");
+    {
+        let conn = rusqlite::Connection::open(&legacy_db_path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE feeds (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                title TEXT NOT NULL,
+                url TEXT NOT NULL UNIQUE,
+                site_url TEXT NOT NULL DEFAULT '',
+                category TEXT NOT NULL DEFAULT 'General',
+                description TEXT NOT NULL DEFAULT '',
+                icon_url TEXT,
+                last_fetched_at TEXT,
+                last_error TEXT
+            );
+            CREATE TABLE articles (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                feed_id INTEGER NOT NULL REFERENCES feeds(id) ON DELETE CASCADE,
+                guid TEXT NOT NULL,
+                title TEXT NOT NULL,
+                url TEXT NOT NULL,
+                author TEXT,
+                summary TEXT NOT NULL DEFAULT '',
+                content_html TEXT NOT NULL DEFAULT '',
+                content_text TEXT NOT NULL DEFAULT '',
+                image_url TEXT,
+                published_at TEXT NOT NULL,
+                is_read INTEGER NOT NULL DEFAULT 0,
+                is_starred INTEGER NOT NULL DEFAULT 0,
+                is_read_later INTEGER NOT NULL DEFAULT 0,
+                ai_summary TEXT,
+                ai_takeaways TEXT,
+                fetched_at TEXT NOT NULL,
+                UNIQUE(feed_id, guid)
+            );",
+        )
+        .unwrap();
+    }
+    let migrated = Storage::open_at(&legacy_db_path).unwrap();
+    let f_id = migrated
+        .add_feed("Legacy", "https://legacy.example/rss", "", "General", "", None)
+        .unwrap();
+    migrated.upsert_articles(f_id, &parsed.articles).unwrap();
+    let legacy_arts = migrated
+        .query_articles(&NavTarget::AllArticles, false, "", SortOrder::NewestFirst, 10)
+        .unwrap();
+    assert_eq!(legacy_arts.len(), 1);
+    migrated
+        .save_article_full_content(legacy_arts[0].id, "<p>Full</p>", "Full", None)
+        .unwrap();
 }

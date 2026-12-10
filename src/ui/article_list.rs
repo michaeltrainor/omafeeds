@@ -788,8 +788,8 @@ impl OmafeedApp {
             let article_clone = article.clone();
             let t_p = t.clone();
             let blocks = parse_content_blocks(
-                &article.content_html,
-                &article.content_text,
+                article.effective_content_html(),
+                article.effective_content_text(),
                 Some(&article.url),
             );
 

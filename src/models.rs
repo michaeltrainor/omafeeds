@@ -126,6 +126,14 @@ pub struct Article {
     pub is_read_later: bool,
     pub ai_summary: Option<String>,
     pub ai_takeaways: Option<String>,
+    #[serde(default)]
+    pub full_content_html: Option<String>,
+    #[serde(default)]
+    pub full_content_text: Option<String>,
+    #[serde(default)]
+    pub full_image_url: Option<String>,
+    #[serde(default)]
+    pub full_fetched_at: Option<DateTime<Utc>>,
 }
 
 impl Article {
@@ -145,8 +153,35 @@ impl Article {
         }
     }
 
+    pub fn has_full_content(&self) -> bool {
+        self.full_content_text
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty())
+    }
+
+    pub fn effective_content_html(&self) -> &str {
+        self.full_content_html
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or(&self.content_html)
+    }
+
+    pub fn effective_content_text(&self) -> &str {
+        self.full_content_text
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or(&self.content_text)
+    }
+
+    pub fn effective_image_url(&self) -> Option<&str> {
+        self.full_image_url
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .or(self.image_url.as_deref())
+    }
+
     pub fn reading_time_minutes(&self) -> usize {
-        let words = self.content_text.split_whitespace().count();
+        let words = self.effective_content_text().split_whitespace().count();
         (words / 220).max(1)
     }
 

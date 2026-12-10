@@ -4,6 +4,7 @@ use crate::feeds::parse_content_blocks;
 use crate::models::{
     AiActionKind, BriefCoverage, BriefStory, ContentBlock, DailyBriefEdition, PresentationMode,
 };
+use crate::readability::is_likely_truncated_teaser;
 use crate::signals::{filter_daily_brief_edition, matched_watchlist_topics};
 use crate::ui::app::OmafeedApp;
 
@@ -37,22 +38,39 @@ impl OmafeedApp {
                     div()
                         .text_xs()
                         .text_color(t.fg_muted)
-                        .child("J / K navigate · M read · S star · I AI summary · ? shortcuts"),
+                        .child("J / K navigate · M read · S star · F full article · I AI summary · ? shortcuts"),
                 )
                 .into_any_element();
         };
 
         let id = article.id;
         let url = article.url.clone();
-        let blocks = parse_content_blocks(
-            &article.content_html,
-            &article.content_text,
-            Some(&article.url),
-        );
+        let url_for_err = url.clone();
+        let has_full = article.has_full_content();
+        let is_fetching_full = self.full_fetch_busy.contains(&id);
+        let full_fetch_err = self.full_fetch_errors.get(&id).cloned();
+        let viewing_full = has_full && !self.show_rss_fallback_ids.contains(&id);
+        let show_teaser_hint = !has_full
+            && !is_fetching_full
+            && full_fetch_err.is_none()
+            && is_likely_truncated_teaser(&article);
+
+        let (active_html, active_text) = if viewing_full {
+            (
+                article.effective_content_html(),
+                article.effective_content_text(),
+            )
+        } else {
+            (article.content_html.as_str(), article.content_text.as_str())
+        };
+        let blocks = parse_content_blocks(active_html, active_text, Some(&article.url));
+        let active_hero_url = if viewing_full {
+            article.effective_image_url()
+        } else {
+            article.image_url.as_deref()
+        };
         let hero_path = if self.settings.show_thumbnails {
-            article
-                .image_url
-                .as_ref()
+            active_hero_url
                 .and_then(|u| self.image_paths.get(u))
                 .and_then(|p| p.clone())
         } else {
@@ -135,7 +153,7 @@ impl OmafeedApp {
                 }
                 ContentBlock::Image { url: img_url, alt } => {
                     if let Some(Some(local)) = self.image_paths.get(&img_url)
-                        && Some(&img_url) != article.image_url.as_ref()
+                        && Some(img_url.as_str()) != active_hero_url
                     {
                         content_col = content_col.child(
                             div()
@@ -270,6 +288,51 @@ impl OmafeedApp {
                             .flex()
                             .items_center()
                             .gap_1p5()
+                            .child(
+                                div()
+                                    .id("reader-fetch-full")
+                                    .cursor_pointer()
+                                    .px_2p5()
+                                    .py_1()
+                                    .rounded(t.small_radius())
+                                    .bg(if is_fetching_full {
+                                        t.accent_soft
+                                    } else if viewing_full {
+                                        t.green.opacity(0.16)
+                                    } else {
+                                        t.bg_elevated
+                                    })
+                                    .border_1()
+                                    .border_color(if is_fetching_full {
+                                        t.accent.opacity(0.4)
+                                    } else if viewing_full {
+                                        t.green.opacity(0.4)
+                                    } else {
+                                        t.border_subtle
+                                    })
+                                    .text_xs()
+                                    .font_weight(gpui::FontWeight::MEDIUM)
+                                    .text_color(if is_fetching_full {
+                                        t.accent
+                                    } else if viewing_full {
+                                        t.green
+                                    } else {
+                                        t.fg
+                                    })
+                                    .hover(|s| s.bg(t.surface_hover).text_color(t.fg_bright))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.fetch_full_article_for(id, false, cx);
+                                    }))
+                                    .child(if is_fetching_full {
+                                        "◌ Fetching…"
+                                    } else if viewing_full {
+                                        "✓ Full Article"
+                                    } else if has_full {
+                                        "▤ Show Full"
+                                    } else {
+                                        "▤ Full Article"
+                                    }),
+                            )
                             .child(
                                 div()
                                     .id("reader-open-browser")
@@ -438,6 +501,95 @@ impl OmafeedApp {
                                         .child(format!("✦ {msg}")),
                                 )
                             })
+                            // Full-article loading banner
+                            .when(is_fetching_full, |el| {
+                                el.child(
+                                    div()
+                                        .px_3p5()
+                                        .py_2p5()
+                                        .rounded(t.small_radius())
+                                        .bg(t.accent_soft)
+                                        .border_1()
+                                        .border_color(t.accent.opacity(0.4))
+                                        .text_xs()
+                                        .font_weight(gpui::FontWeight::MEDIUM)
+                                        .text_color(t.accent)
+                                        .child("◌ Fetching and extracting full article…"),
+                                )
+                            })
+                            // Full-article error banner
+                            .when_some(full_fetch_err, |el, err_msg| {
+                                el.child(
+                                    div()
+                                        .p_3()
+                                        .rounded(t.small_radius())
+                                        .bg(t.red.opacity(0.12))
+                                        .border_1()
+                                        .border_color(t.red.opacity(0.45))
+                                        .flex()
+                                        .items_center()
+                                        .justify_between()
+                                        .gap_3()
+                                        .child(
+                                            div()
+                                                .flex_1()
+                                                .text_xs()
+                                                .text_color(t.red)
+                                                .child(format!("Could not load full article: {err_msg}")),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .items_center()
+                                                .gap_1p5()
+                                                .child(
+                                                    div()
+                                                        .id("reader-retry-full")
+                                                        .cursor_pointer()
+                                                        .px_2()
+                                                        .py_0p5()
+                                                        .rounded(t.small_radius())
+                                                        .bg(t.bg_elevated)
+                                                        .text_xs()
+                                                        .text_color(t.fg_bright)
+                                                        .hover(|s| s.bg(t.surface_hover))
+                                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                                            this.fetch_full_article_for(id, true, cx);
+                                                        }))
+                                                        .child("Retry"),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .id("reader-err-open")
+                                                        .cursor_pointer()
+                                                        .px_2()
+                                                        .py_0p5()
+                                                        .rounded(t.small_radius())
+                                                        .bg(t.bg_elevated)
+                                                        .text_xs()
+                                                        .text_color(t.fg)
+                                                        .hover(|s| s.bg(t.surface_hover))
+                                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                                            this.open_article_in_browser(&url_for_err, cx);
+                                                        }))
+                                                        .child("Open ↗"),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .id("reader-dismiss-full-err")
+                                                        .cursor_pointer()
+                                                        .px_1p5()
+                                                        .text_xs()
+                                                        .text_color(t.fg_muted)
+                                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                                            this.full_fetch_errors.remove(&id);
+                                                            cx.notify();
+                                                        }))
+                                                        .child("✕"),
+                                                ),
+                                        ),
+                                )
+                            })
                             // Saved AI Summary card
                             .when_some(article.ai_summary.clone(), |el, summary| {
                                 el.child(
@@ -577,7 +729,19 @@ impl OmafeedApp {
                                         d.child(format!("· By {a}"))
                                     })
                                     .child(format!("· {}", article.published_at.format("%b %d, %Y · %H:%M")))
-                                    .child(format!("· {} min read", article.reading_time_minutes())),
+                                    .child(format!("· {} min read", article.reading_time_minutes()))
+                                    .when(viewing_full, |d| {
+                                        d.child(
+                                            div()
+                                                .px_1p5()
+                                                .py_0p5()
+                                                .rounded(t.small_radius())
+                                                .bg(t.green.opacity(0.16))
+                                                .text_color(t.green)
+                                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                                .child("Full Text"),
+                                        )
+                                    }),
                             )
                             // Article Title
                             .child(
@@ -609,6 +773,44 @@ impl OmafeedApp {
                             .child(div().w_full().h(px(1.0)).bg(t.border_subtle))
                             // Article body blocks
                             .child(content_col)
+                            .when(show_teaser_hint, |el| {
+                                el.child(
+                                    div()
+                                        .mt_2()
+                                        .p_3p5()
+                                        .rounded(t.small_radius())
+                                        .bg(t.bg_dark)
+                                        .border_1()
+                                        .border_color(t.border_subtle)
+                                        .flex()
+                                        .items_center()
+                                        .justify_between()
+                                        .gap_3()
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(t.fg_muted)
+                                                .child("This feed only provided a short excerpt."),
+                                        )
+                                        .child(
+                                            div()
+                                                .id("reader-teaser-fetch-btn")
+                                                .cursor_pointer()
+                                                .px_3()
+                                                .py_1()
+                                                .rounded(t.small_radius())
+                                                .bg(t.accent_soft)
+                                                .text_xs()
+                                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                                .text_color(t.accent)
+                                                .hover(|s| s.opacity(0.85))
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.fetch_full_article_for(id, false, cx);
+                                                }))
+                                                .child("Fetch Full Article (F)"),
+                                        ),
+                                )
+                            })
                             .child(div().h(px(32.0))),
                     ),
             )

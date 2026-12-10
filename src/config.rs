@@ -28,6 +28,8 @@ pub struct UserSettings {
     pub watchlist_topics: Vec<String>,
     #[serde(default)]
     pub notify_watchlist_on_sync: bool,
+    #[serde(default)]
+    pub auto_fetch_full_articles: bool,
 }
 
 impl Default for UserSettings {
@@ -49,6 +51,7 @@ impl Default for UserSettings {
             mute_keywords: Vec::new(),
             watchlist_topics: Vec::new(),
             notify_watchlist_on_sync: false,
+            auto_fetch_full_articles: false,
         }
     }
 }

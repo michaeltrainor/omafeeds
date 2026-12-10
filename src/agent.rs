@@ -399,10 +399,11 @@ pub fn run_article_ai_action(
     article: &Article,
     action: &AiActionKind,
 ) -> Result<(String, String)> {
-    let body = if article.content_text.chars().count() > 6000 {
-        article.content_text.chars().take(6000).collect::<String>()
-    } else if !article.content_text.is_empty() {
-        article.content_text.clone()
+    let effective_text = article.effective_content_text();
+    let body = if effective_text.chars().count() > 12_000 {
+        effective_text.chars().take(12_000).collect::<String>()
+    } else if !effective_text.is_empty() {
+        effective_text.to_string()
     } else {
         article.summary.clone()
     };
