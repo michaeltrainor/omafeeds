@@ -575,3 +575,383 @@ fn curated_catalog_is_rich_unique_and_searchable() {
     let space_hits = db.list_catalog(None, "nasa").unwrap();
     assert!(space_hits.len() >= 1);
 }
+
+#[test]
+fn sqlite_wal_concurrency_handles_parallel_cli_and_gui_access() {
+    use chrono::Utc;
+    use omafeed::feeds::ParsedArticle;
+
+    let dir = TempDir::new().unwrap();
+    let db_path = dir.path().join("omafeed.db");
+
+    // Initialize DB and verify WAL + busy_timeout pragmas.
+    let init_db = Storage::open_at(&db_path).unwrap();
+    let feed_id = init_db
+        .add_feed(
+            "Concurrent Feed",
+            "https://example.org/rss.xml",
+            "https://example.org",
+            "Tech",
+            "",
+            None,
+        )
+        .unwrap();
+    drop(init_db);
+
+    let check_conn = rusqlite::Connection::open(&db_path).unwrap();
+    let mode: String = check_conn
+        .query_row("PRAGMA journal_mode;", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(mode.to_lowercase(), "wal");
+    drop(check_conn);
+
+    // Simulate concurrent GUI + background CLI service connections to the same DB.
+    let path_a = db_path.clone();
+    let path_b = db_path.clone();
+
+    let writer_a = std::thread::spawn(move || {
+        let db = Storage::open_at(&path_a).unwrap();
+        for i in 0..25 {
+            let batch = vec![ParsedArticle {
+                guid: format!("cli-art-{i}"),
+                title: format!("CLI Synced Article {i}"),
+                url: format!("https://example.org/cli/{i}"),
+                author: None,
+                summary: "Summary".into(),
+                content_html: "<p>Body</p>".into(),
+                content_text: "Body".into(),
+                image_url: None,
+                published_at: Utc::now(),
+            }];
+            db.upsert_articles(feed_id, &batch).unwrap();
+            if i % 5 == 0 {
+                db.save_digest(&format!("Morning Brief #{i}"), "{}", "grok")
+                    .unwrap();
+            }
+        }
+    });
+
+    let writer_b = std::thread::spawn(move || {
+        let db = Storage::open_at(&path_b).unwrap();
+        for i in 0..25 {
+            let batch = vec![ParsedArticle {
+                guid: format!("gui-art-{i}"),
+                title: format!("GUI Refreshed Article {i}"),
+                url: format!("https://example.org/gui/{i}"),
+                author: None,
+                summary: "Summary".into(),
+                content_html: "<p>Body</p>".into(),
+                content_text: "Body".into(),
+                image_url: None,
+                published_at: Utc::now(),
+            }];
+            db.upsert_articles(feed_id, &batch).unwrap();
+            let _ = db
+                .query_articles(&NavTarget::AllArticles, false, "", SortOrder::NewestFirst, 50)
+                .unwrap();
+            let _ = db.list_digests(10).unwrap();
+        }
+    });
+
+    writer_a.join().unwrap();
+    writer_b.join().unwrap();
+
+    let verify_db = Storage::open_at(&db_path).unwrap();
+    let counts = verify_db.smart_counts().unwrap();
+    assert_eq!(counts.all, 50);
+    let digests = verify_db.list_digests(20).unwrap();
+    assert_eq!(digests.len(), 5);
+}
+
+#[test]
+fn headless_brief_generates_deduplicated_edition_and_persists_to_db() {
+    use chrono::Utc;
+    use omafeed::feeds::ParsedArticle;
+    use omafeed::service::{BriefOptions, edition_story_count, run_headless_brief};
+
+    let dir = TempDir::new().unwrap();
+    let db_path = dir.path().join("omafeed.db");
+    let db = Storage::open_at(&db_path).unwrap();
+
+    let feed_a = db
+        .add_feed("Ars Technica", "https://ars.example/rss", "", "Tech", "", None)
+        .unwrap();
+    let feed_b = db
+        .add_feed("The Verge", "https://verge.example/rss", "", "Tech", "", None)
+        .unwrap();
+    let feed_c = db
+        .add_feed("LWN", "https://lwn.example/rss", "", "Linux", "", None)
+        .unwrap();
+
+    db.upsert_articles(
+        feed_a,
+        &[ParsedArticle {
+            guid: "g1".into(),
+            title: "Rust 2.0 Lands With Zero-Copy Async".into(),
+            url: "https://ars.example/rust".into(),
+            author: None,
+            summary: "Major Rust milestone".into(),
+            content_html: "<p>Details</p>".into(),
+            content_text: "Details".into(),
+            image_url: None,
+            published_at: Utc::now(),
+        }],
+    )
+    .unwrap();
+    db.upsert_articles(
+        feed_b,
+        &[ParsedArticle {
+            guid: "g2".into(),
+            title: "Rust 2.0 Announced Today".into(),
+            url: "https://verge.example/rust".into(),
+            author: None,
+            summary: "Duplicate coverage".into(),
+            content_html: "<p>Dup</p>".into(),
+            content_text: "Dup".into(),
+            image_url: None,
+            published_at: Utc::now(),
+        }],
+    )
+    .unwrap();
+    db.upsert_articles(
+        feed_c,
+        &[
+            ParsedArticle {
+                guid: "g3".into(),
+                title: "Rust 2.0 Kernel Impact".into(),
+                url: "https://lwn.example/rust".into(),
+                author: None,
+                summary: "Another angle on same release".into(),
+                content_html: "<p>Kernel</p>".into(),
+                content_text: "Kernel".into(),
+                image_url: None,
+                published_at: Utc::now(),
+            },
+            ParsedArticle {
+                guid: "g4".into(),
+                title: "Wayland Color Management Reaches Stable".into(),
+                url: "https://lwn.example/wayland".into(),
+                author: None,
+                summary: "HDR support across compositors".into(),
+                content_html: "<p>Wayland</p>".into(),
+                content_text: "Wayland".into(),
+                image_url: None,
+                published_at: Utc::now(),
+            },
+        ],
+    )
+    .unwrap();
+
+    let all = db
+        .query_articles(&NavTarget::AllArticles, false, "", SortOrder::NewestFirst, 50)
+        .unwrap();
+    let id_ars = all.iter().find(|a| a.guid == "g1").unwrap().id;
+    let id_verge = all.iter().find(|a| a.guid == "g2").unwrap().id;
+    let id_lwn_dup = all.iter().find(|a| a.guid == "g3").unwrap().id;
+    let id_wayland = all.iter().find(|a| a.guid == "g4").unwrap().id;
+
+    // Mock custom agent returning a Grok-style structured JSON envelope.
+    let script_path = dir.path().join("mock-grok.sh");
+    let mock_payload = serde_json::json!({
+        "type": "result",
+        "is_error": false,
+        "structured_output": {
+            "edition_summary": "Systems and Linux graphics lead today's edition.",
+            "lead_story": {
+                "article_id": id_ars,
+                "headline": "Rust 2.0 Ships Zero-Copy Async",
+                "summary": "The release cuts allocation overhead across async runtimes.",
+                "why_it_matters": "Major win for systems services.",
+                "duplicate_article_ids": [id_verge, id_lwn_dup]
+            },
+            "top_stories": [
+                {
+                    "article_id": id_wayland,
+                    "headline": "Wayland Color Management Stabilizes",
+                    "summary": "Compositors agree on HDR color protocol.",
+                    "why_it_matters": "Consistent color on Linux desktops.",
+                    "duplicate_article_ids": []
+                }
+            ],
+            "sections": [],
+            "deep_reads": []
+        }
+    });
+    fs::write(
+        &script_path,
+        format!("#!/bin/sh\ncat <<'EOF'\n{mock_payload}\nEOF\n"),
+    )
+    .unwrap();
+    let mut perms = fs::metadata(&script_path).unwrap().permissions();
+    perms.set_mode(0o755);
+    fs::set_permissions(&script_path, perms).unwrap();
+
+    let mut settings = UserSettings::default();
+    settings.preferred_agent = "custom".into();
+    settings.custom_agent_command = script_path.to_string_lossy().into_owned();
+
+    let result = run_headless_brief(
+        &db,
+        &settings,
+        &BriefOptions {
+            sync: false,
+            notify: false,
+            agent_override: None,
+        },
+    )
+    .unwrap();
+
+    assert!(result.sync.is_none());
+    assert!(!result.notified);
+    let edition = result.edition.expect("structured DailyBriefEdition");
+    assert_eq!(edition.duplicates_filtered, 2);
+    assert_eq!(edition_story_count(&edition), 2);
+    let lead = edition.lead_story.as_ref().unwrap();
+    assert_eq!(lead.headline, "Rust 2.0 Ships Zero-Copy Async");
+    assert_eq!(lead.also_covered_by.len(), 2);
+
+    // Confirm the GUI can load the saved digest directly as a DailyBriefEdition.
+    let stored = db.list_digests(5).unwrap();
+    assert_eq!(stored.len(), 1);
+    let roundtrip = DailyBriefEdition::from_digest_content(&stored[0].content).unwrap();
+    assert_eq!(roundtrip, edition);
+}
+
+#[test]
+fn brief_notification_formats_lead_headline_and_duplicate_count() {
+    use chrono::Utc;
+    use omafeed::models::{BriefStory, DigestRecord};
+    use omafeed::service::format_brief_notification;
+
+    let record = DigestRecord {
+        id: 1,
+        title: "Morning Brief · Dec 10, 07:00".into(),
+        content: "Legacy plain text line\nSecond line".into(),
+        agent_name: "grok".into(),
+        created_at: Utc::now(),
+    };
+
+    let story = |headline: &str| BriefStory {
+        article_id: 1,
+        headline: headline.into(),
+        summary: "Summary".into(),
+        why_it_matters: String::new(),
+        source_name: "Ars".into(),
+        category: "Tech".into(),
+        url: "https://example.org".into(),
+        image_url: None,
+        published_label: "1h ago".into(),
+        also_covered_by: vec![],
+    };
+
+    let edition = DailyBriefEdition {
+        masthead: "OMAFEED DAILY".into(),
+        edition_summary: "Busy morning.".into(),
+        lead_story: Some(story("Linux 7.0 Adds Native GPUI Acceleration")),
+        top_stories: vec![story("Rust 2.0 Ships")],
+        sections: vec![],
+        deep_reads: vec![],
+        duplicates_filtered: 4,
+        total_articles_considered: 42,
+    };
+
+    let (title, body) = format_brief_notification(Some(&edition), &record);
+    assert_eq!(title, "Omafeed Morning Brief");
+    assert!(body.contains("Linux 7.0 Adds Native GPUI Acceleration"));
+    assert!(body.contains("4 duplicates merged"));
+    assert!(body.contains("2 stories"));
+
+    // Singular grammar check & fallback when lead_story is None.
+    let single_edition = DailyBriefEdition {
+        masthead: "OMAFEED DAILY".into(),
+        edition_summary: String::new(),
+        lead_story: None,
+        top_stories: vec![story("Single Top Story")],
+        sections: vec![],
+        deep_reads: vec![],
+        duplicates_filtered: 1,
+        total_articles_considered: 10,
+    };
+    let (_, single_body) = format_brief_notification(Some(&single_edition), &record);
+    assert!(single_body.contains("Single Top Story"));
+    assert!(single_body.contains("1 duplicate merged"));
+    assert!(single_body.contains("1 story"));
+
+    // Plain-text fallback when edition is None.
+    let (_, plain_body) = format_brief_notification(None, &record);
+    assert_eq!(plain_body, "Legacy plain text line");
+}
+
+#[test]
+fn systemd_calendar_normalization_and_unit_rendering() {
+    use std::path::PathBuf;
+    use omafeed::service::{
+        SERVICE_UNIT_NAME, ServiceUnitConfig, TIMER_UNIT_NAME, install_unit_files,
+        normalize_calendar_spec, query_service_status_in, remove_unit_files, render_service_unit,
+        render_timer_unit,
+    };
+
+    assert_eq!(normalize_calendar_spec("07:00").unwrap(), "*-*-* 07:00:00");
+    assert_eq!(normalize_calendar_spec("7:05").unwrap(), "*-*-* 07:05:00");
+    assert_eq!(
+        normalize_calendar_spec("06:30:15").unwrap(),
+        "*-*-* 06:30:15"
+    );
+    assert_eq!(
+        normalize_calendar_spec("Mon..Fri 07:30").unwrap(),
+        "Mon..Fri 07:30"
+    );
+    assert_eq!(normalize_calendar_spec("daily").unwrap(), "daily");
+    assert!(normalize_calendar_spec("").is_err());
+    assert!(normalize_calendar_spec("25:00").is_err());
+    assert!(normalize_calendar_spec("07:60").is_err());
+    assert!(normalize_calendar_spec("07:00\nExecStart=/bin/sh").is_err());
+
+    let cfg = ServiceUnitConfig {
+        exec_path: PathBuf::from("/usr/local/bin/omafeed"),
+        schedule: "*-*-* 07:00:00".into(),
+        notify: true,
+        agent_override: Some("grok".into()),
+    };
+    let service = render_service_unit(&cfg);
+    assert!(service.contains("Type=oneshot"));
+    assert!(service.contains("After=network-online.target"));
+    assert!(service.contains("agent-accounts/bin"));
+    assert!(service.contains("ExecStart=/usr/local/bin/omafeed brief --sync --notify --agent grok"));
+
+    let no_notify_cfg = ServiceUnitConfig {
+        exec_path: PathBuf::from("/opt/my apps/omafeed"),
+        schedule: "Mon..Fri 07:30".into(),
+        notify: false,
+        agent_override: None,
+    };
+    let service_no_notify = render_service_unit(&no_notify_cfg);
+    assert!(service_no_notify.contains("ExecStart=\"/opt/my apps/omafeed\" brief --sync\n"));
+    assert!(!service_no_notify.contains("--notify"));
+
+    let timer = render_timer_unit(&cfg);
+    assert!(timer.contains("OnCalendar=*-*-* 07:00:00"));
+    assert!(timer.contains("Persistent=true"));
+    assert!(timer.contains("WantedBy=timers.target"));
+
+    // Test atomic install, status inspection, and removal in an isolated TempDir.
+    let dir = TempDir::new().unwrap();
+    let (svc_path, tmr_path) = install_unit_files(dir.path(), &cfg).unwrap();
+    assert_eq!(svc_path, dir.path().join(SERVICE_UNIT_NAME));
+    assert_eq!(tmr_path, dir.path().join(TIMER_UNIT_NAME));
+    assert!(svc_path.is_file());
+    assert!(tmr_path.is_file());
+
+    let status = query_service_status_in(dir.path());
+    assert!(status.installed);
+    assert_eq!(status.schedule.as_deref(), Some("*-*-* 07:00:00"));
+    assert_eq!(
+        status.exec_start.as_deref(),
+        Some("/usr/local/bin/omafeed brief --sync --notify --agent grok")
+    );
+
+    assert!(remove_unit_files(dir.path()).unwrap());
+    assert!(!svc_path.exists());
+    assert!(!tmr_path.exists());
+    assert!(!remove_unit_files(dir.path()).unwrap());
+}

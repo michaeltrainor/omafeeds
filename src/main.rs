@@ -14,6 +14,11 @@ use omafeed::catalog::fetch_community_directories;
 use omafeed::config::UserSettings;
 use omafeed::feeds::fetch_and_parse_feed;
 use omafeed::models::{NavTarget, PresentationMode};
+use omafeed::service::{
+    BriefOptions, DEFAULT_BRIEF_SCHEDULE, ServiceUnitConfig, disable_user_service,
+    edition_story_count, enable_user_service, normalize_calendar_spec, query_service_status,
+    run_headless_brief,
+};
 use omafeed::storage::Storage;
 use omafeed::ui::app::{ActiveModal, LaunchOptions, OmafeedApp, bind_app_keys};
 
@@ -35,6 +40,8 @@ fn main() -> ExitCode {
             }
             "agents" => return cli_agents(&args[i + 1..]),
             "sync" => return cli_sync(&args[i + 1..]),
+            "brief" => return cli_brief(&args[i + 1..]),
+            "service" => return cli_service(&args[i + 1..]),
             "discover" => return cli_discover(&args[i + 1..]),
             "sync-catalog" => return cli_sync_catalog(&args[i + 1..]),
             "fill-catalog" => return cli_fill_catalog(&args[i + 1..]),
@@ -77,6 +84,8 @@ Usage:\n  \
   omafeed open                         Launch the desktop RSS reader\n  \
   omafeed agents [--json]              List detected Omarchy AI agents\n  \
   omafeed sync [--json]                Refresh all subscribed feeds headlessly\n  \
+  omafeed brief [--sync] [--notify] [--json]\n                                       Generate & save a deduplicated Daily Brief headlessly\n  \
+  omafeed service <enable|disable|status> [--at <time>] [--json]\n                                       Manage the user systemd Morning Brief timer\n  \
   omafeed discover <topic> [--json]    Search feeds (cache-first, then Omarchy agent)\n  \
   omafeed sync-catalog [--json]        Cache 1,000+ feeds from free OPML directories\n  \
   omafeed fill-catalog <cat> [--json]  Populate a catalog category using your Omarchy agent\n  \
@@ -372,6 +381,250 @@ fn cli_export_opml() -> ExitCode {
     match Storage::open_default().and_then(|db| db.export_opml()) {
         Ok(xml) => {
             println!("{xml}");
+            ExitCode::SUCCESS
+        }
+        Err(err) => {
+            eprintln!("error: {err}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn cli_brief(args: &[String]) -> ExitCode {
+    let mut opts = BriefOptions::default();
+    let mut as_json = false;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--sync" => opts.sync = true,
+            "--notify" => opts.notify = true,
+            "--json" => as_json = true,
+            "--agent" => {
+                let Some(val) = args.get(i + 1) else {
+                    eprintln!("--agent requires an agent id (e.g. grok, claude, agy)");
+                    return ExitCode::from(2);
+                };
+                opts.agent_override = Some(val.clone());
+                i += 1;
+            }
+            "-h" | "--help" => {
+                println!(
+                    "Usage: omafeed brief [--sync] [--notify] [--json] [--agent <id>]\n\n\
+Options:\n  \
+  --sync         Refresh all subscribed feeds before generating the brief\n  \
+  --notify       Send a desktop notification via notify-send\n  \
+  --json         Print the generated brief and metadata as JSON\n  \
+  --agent <id>   Override the configured AI agent for this run"
+                );
+                return ExitCode::SUCCESS;
+            }
+            other => {
+                eprintln!(
+                    "Unknown option for `omafeed brief`: {other}\n\
+Usage: omafeed brief [--sync] [--notify] [--json] [--agent <id>]"
+                );
+                return ExitCode::from(2);
+            }
+        }
+        i += 1;
+    }
+
+    let settings = UserSettings::load();
+    let db = match Storage::open_default() {
+        Ok(db) => db,
+        Err(e) => {
+            eprintln!("error: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let _ = db.seed_defaults_if_first_run();
+
+    match run_headless_brief(&db, &settings, &opts) {
+        Ok(res) => {
+            if let Some(ref notify_err) = res.notification_error {
+                eprintln!("warning: desktop notification failed: {notify_err}");
+            }
+            if as_json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "digest_id": res.digest.id,
+                        "title": res.digest.title,
+                        "agent": res.digest.agent_name,
+                        "created_at": res.digest.created_at,
+                        "sync": res.sync,
+                        "edition": res.edition,
+                        "notified": res.notified,
+                        "notification_error": res.notification_error,
+                    }))
+                    .unwrap_or_default()
+                );
+            } else {
+                if let Some(ref sync) = res.sync {
+                    println!(
+                        "Synced {} feeds: {} new articles ({} failures)",
+                        sync.feeds, sync.new_articles, sync.failures
+                    );
+                }
+                if let Some(ref edition) = res.edition {
+                    println!(
+                        "{} — {} (agent: {})",
+                        edition.masthead, res.digest.title, res.digest.agent_name
+                    );
+                    if let Some(ref lead) = edition.lead_story {
+                        println!("Lead: {}", lead.headline);
+                    }
+                    if !edition.edition_summary.is_empty() {
+                        println!("{}", edition.edition_summary);
+                    }
+                    println!(
+                        "Curated {} stories from {} articles ({} duplicates merged)",
+                        edition_story_count(edition),
+                        edition.total_articles_considered,
+                        edition.duplicates_filtered
+                    );
+                } else {
+                    println!(
+                        "Saved {} (agent: {})",
+                        res.digest.title, res.digest.agent_name
+                    );
+                }
+                if res.notified {
+                    println!("Desktop notification sent.");
+                }
+            }
+            ExitCode::SUCCESS
+        }
+        Err(err) => {
+            eprintln!("error: {err}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn cli_service(args: &[String]) -> ExitCode {
+    let Some(action) = args.first().map(String::as_str) else {
+        eprintln!(
+            "Usage: omafeed service <enable|disable|status> [--at <time>] [--no-notify] [--agent <id>] [--json]"
+        );
+        return ExitCode::from(2);
+    };
+
+    if matches!(action, "-h" | "--help" | "help") {
+        println!(
+            "Usage: omafeed service <enable|disable|status> [options]\n\n\
+Actions:\n  \
+  enable         Install & enable ~/.config/systemd/user/omafeed-brief.{{service,timer}}\n  \
+  disable        Disable and remove the user systemd service & timer\n  \
+  status         Show installation and systemd timer status\n\n\
+Options:\n  \
+  --at <spec>    Daily time (e.g. 07:00) or systemd OnCalendar spec (default: {DEFAULT_BRIEF_SCHEDULE})\n  \
+  --no-notify    Omit --notify from the scheduled service ExecStart\n  \
+  --agent <id>   Pin a specific Omarchy AI agent in ExecStart\n  \
+  --json         Print status as JSON"
+        );
+        return ExitCode::SUCCESS;
+    }
+
+    let mut schedule_raw = DEFAULT_BRIEF_SCHEDULE.to_string();
+    let mut notify = true;
+    let mut agent_override: Option<String> = None;
+    let mut as_json = false;
+
+    let mut i = 1;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--at" => {
+                let Some(val) = args.get(i + 1) else {
+                    eprintln!("--at requires a time or systemd OnCalendar spec (e.g. 07:00)");
+                    return ExitCode::from(2);
+                };
+                schedule_raw = val.clone();
+                i += 1;
+            }
+            "--no-notify" => notify = false,
+            "--agent" => {
+                let Some(val) = args.get(i + 1) else {
+                    eprintln!("--agent requires an agent id");
+                    return ExitCode::from(2);
+                };
+                agent_override = Some(val.clone());
+                i += 1;
+            }
+            "--json" => as_json = true,
+            other => {
+                eprintln!(
+                    "Unknown option for `omafeed service`: {other}\n\
+Usage: omafeed service <enable|disable|status> [--at <time>] [--no-notify] [--agent <id>] [--json]"
+                );
+                return ExitCode::from(2);
+            }
+        }
+        i += 1;
+    }
+
+    let result = match action {
+        "enable" => {
+            let schedule = match normalize_calendar_spec(&schedule_raw) {
+                Ok(s) => s,
+                Err(err) => {
+                    eprintln!("error: {err}");
+                    return ExitCode::from(2);
+                }
+            };
+            let exec_path = env::current_exe().unwrap_or_else(|_| std::path::PathBuf::from("omafeed"));
+            let cfg = ServiceUnitConfig {
+                exec_path,
+                schedule,
+                notify,
+                agent_override,
+            };
+            enable_user_service(&cfg)
+        }
+        "disable" => disable_user_service(),
+        "status" => query_service_status(),
+        other => {
+            eprintln!(
+                "Unknown service action: {other}\n\
+Usage: omafeed service <enable|disable|status> [--at <time>] [--no-notify] [--agent <id>] [--json]"
+            );
+            return ExitCode::from(2);
+        }
+    };
+
+    match result {
+        Ok(status) => {
+            if as_json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&status).unwrap_or_default()
+                );
+            } else {
+                let state = if status.enabled && status.active {
+                    "enabled (active)"
+                } else if status.enabled {
+                    "enabled (inactive)"
+                } else if status.installed {
+                    "installed (disabled)"
+                } else {
+                    "not installed"
+                };
+                println!("Omafeed Morning Brief service: {state}");
+                if let Some(ref sched) = status.schedule {
+                    println!("  Schedule:     {sched}");
+                }
+                if let Some(ref exec) = status.exec_start {
+                    println!("  ExecStart:    {exec}");
+                }
+                if let Some(ref next) = status.next_trigger {
+                    println!("  Next trigger: {next}");
+                }
+                if let Some(ref last) = status.last_trigger {
+                    println!("  Last trigger: {last}");
+                }
+                println!("  Service unit: {}", status.service_path);
+                println!("  Timer unit:   {}", status.timer_path);
+            }
             ExitCode::SUCCESS
         }
         Err(err) => {
