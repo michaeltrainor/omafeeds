@@ -2,7 +2,8 @@ use gpui::{Context, ObjectFit, Window, div, img, prelude::*, px};
 
 use crate::feeds::parse_content_blocks;
 use crate::models::{AiActionKind, Article, ContentBlock, NavTarget, PresentationMode};
-use crate::ui::app::OmafeedApp;
+use crate::signals::matched_watchlist_topics;
+use crate::ui::app::{ActiveModal, OmafeedApp, SettingsTab};
 
 impl OmafeedApp {
     pub fn render_reader_workspace(
@@ -142,7 +143,31 @@ impl OmafeedApp {
                             .bg(t.bg_elevated)
                             .text_color(t.fg_muted)
                             .child(format!("{} items · {} unread", self.articles.len(), unread_in_view)),
-                    ),
+                    )
+                    .when(!self.settings.mute_keywords.is_empty(), |el| {
+                        let count = self.settings.mute_keywords.len();
+                        el.child(
+                            div()
+                                .id("toolbar-mute-badge")
+                                .cursor_pointer()
+                                .text_xs()
+                                .px_2()
+                                .py_0p5()
+                                .rounded(t.small_radius())
+                                .bg(t.red.opacity(0.12))
+                                .text_color(t.red)
+                                .hover(|s| s.opacity(0.85))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.settings_tab = SettingsTab::Signals;
+                                    this.active_modal = Some(ActiveModal::Settings);
+                                    cx.notify();
+                                }))
+                                .child(format!(
+                                    "⊘ {count} muted {}",
+                                    if count == 1 { "rule" } else { "rules" }
+                                )),
+                        )
+                    }),
             )
             // Right: search + presentation modes + filters + mark all read
             .child(
@@ -356,6 +381,13 @@ impl OmafeedApp {
         let t = self.theme.clone();
         let selected = self.selected_article_id == Some(article.id);
         let id = article.id;
+        let watch_tag = matched_watchlist_topics(
+            article,
+            &self.settings.watchlist_topics,
+            &self.settings.mute_keywords,
+        )
+        .into_iter()
+        .next();
 
         let thumb_path = if self.settings.show_thumbnails {
             article
@@ -470,6 +502,19 @@ impl OmafeedApp {
                                     .flex()
                                     .items_center()
                                     .gap_1p5()
+                                    .when_some(watch_tag, |d, topic| {
+                                        d.child(
+                                            div()
+                                                .px_1p5()
+                                                .py_0p5()
+                                                .rounded(t.small_radius())
+                                                .bg(t.yellow.opacity(0.16))
+                                                .text_xs()
+                                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                                .text_color(t.yellow)
+                                                .child(format!("★ {topic}")),
+                                        )
+                                    })
                                     .when(article.ai_summary.is_some(), |d| {
                                         d.child(div().text_xs().text_color(t.magenta).child("✦"))
                                     })

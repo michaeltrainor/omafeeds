@@ -1044,6 +1044,100 @@ fn brief_notification_formats_lead_headline_and_duplicate_count() {
         source_name: "Ars".into(),
         category: "Tech".into(),
         url: "https://example.org".into(),
+fn signal_control_settings_default_and_roundtrip() {
+    let dir = TempDir::new().unwrap();
+    let legacy_path = dir.path().join("legacy.toml");
+    fs::write(&legacy_path, "reader_font_size = 16.0\n").unwrap();
+    let legacy = UserSettings::load_from(&legacy_path).unwrap();
+    assert!(legacy.mute_keywords.is_empty());
+    assert!(legacy.watchlist_topics.is_empty());
+    assert!(!legacy.notify_watchlist_on_sync);
+
+    let path = dir.path().join("signals.toml");
+    let mut settings = UserSettings::default();
+    settings.mute_keywords = vec!["sponsored".into(), "crypto".into()];
+    settings.watchlist_topics = vec!["Rust".into(), "AI".into()];
+    settings.notify_watchlist_on_sync = true;
+    settings.save_to(&path).unwrap();
+
+    let loaded = UserSettings::load_from(&path).unwrap();
+    assert_eq!(loaded.mute_keywords, vec!["sponsored", "crypto"]);
+    assert_eq!(loaded.watchlist_topics, vec!["Rust", "AI"]);
+    assert!(loaded.notify_watchlist_on_sync);
+}
+
+#[test]
+fn signal_control_matching_precedence_and_word_boundaries() {
+    use omafeed::signals::{
+        add_rule, build_watchlist_notifications, filter_daily_brief_edition, is_article_muted,
+        matched_watchlist_topics, matches_keyword, remove_rule,
+    };
+
+    // Normalization & case-insensitive deduplication.
+    let mut rules = Vec::new();
+    assert!(!add_rule(&mut rules, "   "));
+    assert!(add_rule(&mut rules, "  Sponsored   Post "));
+    assert!(!add_rule(&mut rules, "sponsored post"));
+    assert_eq!(rules, vec!["Sponsored Post"]);
+    assert!(remove_rule(&mut rules, "SPONSORED POST"));
+    assert!(rules.is_empty());
+
+    // Short alphanumeric tokens require word boundaries; longer phrases use substring.
+    assert!(matches_keyword("OpenAI releases new AI model", "ai"));
+    assert!(matches_keyword("AI-powered Linux desktop", "ai"));
+    assert!(!matches_keyword("He said it would rain today", "ai"));
+    assert!(matches_keyword("Cryptocurrency markets wobble", "crypto"));
+    assert!(matches_keyword("This is a Sponsored Post from Acme", "sponsored post"));
+
+    let now = chrono::Utc::now();
+    let make_art = |id: i64, title: &str, summary: &str, feed: &str, cat: &str| Article {
+        id,
+        feed_id: 1,
+        feed_title: feed.into(),
+        feed_category: cat.into(),
+        guid: format!("g-{id}"),
+        title: title.into(),
+        url: format!("https://example.org/{id}"),
+        author: Some("Jane Doe".into()),
+        summary: summary.into(),
+        content_html: String::new(),
+        content_text: summary.into(),
+        image_url: None,
+        published_at: now,
+        is_read: false,
+        is_starred: false,
+        is_read_later: false,
+        ai_summary: None,
+        ai_takeaways: None,
+    };
+
+    let rust_ai = make_art(1, "Rust + AI Compiler Benchmarks", "Fast builds", "LWN", "Systems");
+    let sponsored_rust = make_art(2, "Sponsored: Rust Cloud Hosting", "Promo", "AdBlog", "Tech");
+    let plain = make_art(3, "He said rain is expected", "Weather report", "Daily", "Weather");
+
+    let muted = vec!["sponsored".into()];
+    let watch = vec!["Rust".into(), "AI".into()];
+
+    assert!(!is_article_muted(&rust_ai, &muted));
+    assert!(is_article_muted(&sponsored_rust, &muted));
+    assert_eq!(
+        matched_watchlist_topics(&rust_ai, &watch, &muted),
+        vec!["Rust", "AI"]
+    );
+    // Mute takes precedence over watchlist.
+    assert!(matched_watchlist_topics(&sponsored_rust, &watch, &muted).is_empty());
+    // "ai" must not match "said" or "rain".
+    assert!(matched_watchlist_topics(&plain, &watch, &muted).is_empty());
+
+    // Daily Brief filtering promotes from top_stories when lead is muted and drops empty sections.
+    let story = |id: i64, headline: &str| omafeed::models::BriefStory {
+        article_id: id,
+        headline: headline.into(),
+        summary: format!("Summary of {headline}"),
+        why_it_matters: String::new(),
+        source_name: "News".into(),
+        category: "Tech".into(),
+        url: format!("https://example.org/{id}"),
         image_url: None,
         published_label: "1h ago".into(),
         also_covered_by: vec![],
@@ -1526,4 +1620,93 @@ fn repair_candidate_urls_prioritizes_site_url_and_deduplicates() {
     // Empty site_url falls back to feed origin.
     let fallback = repair_candidate_urls("https://kernel.example.org/rss/all.xml", "");
     assert_eq!(fallback, vec!["https://kernel.example.org/".to_string()]);
+    let edition = DailyBriefEdition {
+        masthead: "OMAFEED DAILY".into(),
+        edition_summary: "Today".into(),
+        lead_story: Some(story(1, "Sponsored Crypto Giveaway")),
+        top_stories: vec![story(2, "Linux 7.0 Released"), story(3, "GPUI Updates")],
+        sections: vec![omafeed::models::BriefSection {
+            title: "Promo".into(),
+            stories: vec![story(4, "Sponsored Deal")],
+        }],
+        deep_reads: vec![story(5, "Rust Async Internals")],
+        duplicates_filtered: 0,
+        total_articles_considered: 5,
+    };
+    let filtered = filter_daily_brief_edition(&edition, &muted);
+    assert_eq!(filtered.lead_story.as_ref().unwrap().article_id, 2);
+    assert_eq!(filtered.top_stories.len(), 1);
+    assert_eq!(filtered.top_stories[0].article_id, 3);
+    assert!(filtered.sections.is_empty());
+    assert_eq!(filtered.deep_reads.len(), 1);
+
+    // Notification payload batching: <= 3 individual, 4+ grouped.
+    let two = vec![
+        (&rust_ai, vec!["Rust".into(), "AI".into()]),
+        (&plain, vec!["Weather".into()]),
+    ];
+    let payloads_two = build_watchlist_notifications(&two);
+    assert_eq!(payloads_two.len(), 2);
+    assert!(payloads_two[0].0.contains("Rust, AI"));
+
+    let four = vec![
+        (&rust_ai, vec!["Rust".into()]),
+        (&rust_ai, vec!["AI".into()]),
+        (&rust_ai, vec!["Rust".into()]),
+        (&rust_ai, vec!["AI".into()]),
+    ];
+    let payloads_four = build_watchlist_notifications(&four);
+    assert_eq!(payloads_four.len(), 1);
+    assert!(payloads_four[0].0.contains("4 new stories"));
+    assert!(payloads_four[0].1.contains("…and 1 more"));
+}
+
+#[test]
+fn storage_mute_filtering_and_new_article_id_tracking() {
+    let db = Storage::open_in_memory().unwrap();
+    let rss = br#"<?xml version="1.0" encoding="UTF-8"?>
+    <rss version="2.0"><channel><title>Tech Wire</title><link>https://wire.example</link>
+      <item><guid>m1</guid><title>Sponsored: Buy Widget</title><link>https://wire.example/1</link><description>Ad copy</description></item>
+      <item><guid>m2</guid><title>Rust 2.0 Roadmap</title><link>https://wire.example/2</link><description>Systems news</description></item>
+      <item><guid>m3</guid><title>Hyprland Compositor Tips</title><link>https://wire.example/3</link><description>Wayland guide</description></item>
+    </channel></rss>"#;
+    let parsed = parse_feed_bytes(rss, "https://wire.example/rss.xml").unwrap();
+    let feed_id = db
+        .add_feed(&parsed.title, &parsed.url, &parsed.site_url, "Tech", "", None)
+        .unwrap();
+
+    let new_ids = db
+        .upsert_articles_returning_new_ids(feed_id, &parsed.articles)
+        .unwrap();
+    assert_eq!(new_ids.len(), 3);
+    // Re-upserting existing GUIDs returns no new IDs.
+    let repeat_ids = db
+        .upsert_articles_returning_new_ids(feed_id, &parsed.articles)
+        .unwrap();
+    assert!(repeat_ids.is_empty());
+
+    let loaded = db.get_articles_by_ids(&new_ids).unwrap();
+    assert_eq!(loaded.len(), 3);
+
+    let muted = vec!["sponsored".into()];
+    let visible = db
+        .query_articles_filtered(
+            &NavTarget::AllArticles,
+            false,
+            "",
+            &muted,
+            SortOrder::NewestFirst,
+            10,
+        )
+        .unwrap();
+    assert_eq!(visible.len(), 2);
+    assert!(visible.iter().all(|a| !a.title.contains("Sponsored")));
+
+    let counts = db.smart_counts_filtered(&muted).unwrap();
+    assert_eq!(counts.all, 2);
+    assert_eq!(counts.unread, 2);
+
+    let feeds = db.list_feeds_filtered(&muted).unwrap();
+    assert_eq!(feeds[0].unread_count, 2);
+    assert_eq!(feeds[0].total_count, 2);
 }

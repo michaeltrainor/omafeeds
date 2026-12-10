@@ -15,6 +15,7 @@ use crate::models::{
     Article, CatalogEntry, DigestRecord, Feed, FeedHealthReport, NavTarget, SmartCounts, SortOrder,
     classify_feed_health,
 };
+use crate::signals::{is_article_muted, matches_keyword};
 
 pub struct Storage {
     conn: Connection,
@@ -490,8 +491,16 @@ impl Storage {
     }
 
     pub fn upsert_articles(&self, feed_id: i64, articles: &[ParsedArticle]) -> Result<usize> {
+        Ok(self.upsert_articles_returning_new_ids(feed_id, articles)?.len())
+    }
+
+    pub fn upsert_articles_returning_new_ids(
+        &self,
+        feed_id: i64,
+        articles: &[ParsedArticle],
+    ) -> Result<Vec<i64>> {
         let now = Utc::now().to_rfc3339();
-        let mut added = 0usize;
+        let mut new_ids = Vec::new();
         let tx = self.conn.unchecked_transaction()?;
         {
             let mut stmt = tx.prepare(
@@ -527,12 +536,63 @@ impl Storage {
                     now,
                 ])?;
                 if existed == 0 {
-                    added += 1;
+                    new_ids.push(tx.last_insert_rowid());
                 }
             }
         }
         tx.commit()?;
-        Ok(added)
+        Ok(new_ids)
+    }
+
+    pub fn get_articles_by_ids(&self, ids: &[i64]) -> Result<Vec<Article>> {
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let placeholders = vec!["?"; ids.len()].join(", ");
+        let sql = format!(
+            "SELECT
+                a.id, a.feed_id, f.title, f.category, a.guid, a.title, a.url, a.author,
+                a.summary, a.content_html, a.content_text, a.image_url, a.published_at,
+                a.is_read, a.is_starred, a.is_read_later, a.ai_summary, a.ai_takeaways
+             FROM articles a
+             JOIN feeds f ON f.id = a.feed_id
+             WHERE a.id IN ({placeholders})
+             ORDER BY a.published_at DESC"
+        );
+        let dyn_params: Vec<rusqlite::types::Value> =
+            ids.iter().copied().map(rusqlite::types::Value::Integer).collect();
+        let mut stmt = self.conn.prepare(&sql)?;
+        let rows = stmt.query_map(rusqlite::params_from_iter(dyn_params.iter()), |row| {
+            let pub_raw: String = row.get(12)?;
+            let published_at = DateTime::parse_from_rfc3339(&pub_raw)
+                .map(|dt| dt.with_timezone(&Utc))
+                .unwrap_or_else(|_| Utc::now());
+            Ok(Article {
+                id: row.get(0)?,
+                feed_id: row.get(1)?,
+                feed_title: row.get(2)?,
+                feed_category: row.get(3)?,
+                guid: row.get(4)?,
+                title: row.get(5)?,
+                url: row.get(6)?,
+                author: row.get(7)?,
+                summary: row.get(8)?,
+                content_html: row.get(9)?,
+                content_text: row.get(10)?,
+                image_url: row.get(11)?,
+                published_at,
+                is_read: row.get::<_, i64>(13)? != 0,
+                is_starred: row.get::<_, i64>(14)? != 0,
+                is_read_later: row.get::<_, i64>(15)? != 0,
+                ai_summary: row.get(16)?,
+                ai_takeaways: row.get(17)?,
+            })
+        })?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
     }
 
     pub fn query_articles(
@@ -540,6 +600,18 @@ impl Storage {
         nav: &NavTarget,
         unread_only: bool,
         search_query: &str,
+        sort: SortOrder,
+        limit: usize,
+    ) -> Result<Vec<Article>> {
+        self.query_articles_filtered(nav, unread_only, search_query, &[], sort, limit)
+    }
+
+    pub fn query_articles_filtered(
+        &self,
+        nav: &NavTarget,
+        unread_only: bool,
+        search_query: &str,
+        mute_keywords: &[String],
         sort: SortOrder,
         limit: usize,
     ) -> Result<Vec<Article>> {
@@ -595,8 +667,12 @@ impl Storage {
             SortOrder::NewestFirst => "DESC",
             SortOrder::OldestFirst => "ASC",
         };
-        sql.push_str(&format!(" ORDER BY a.published_at {order} LIMIT ?"));
-        dyn_params.push(rusqlite::types::Value::Integer(limit as i64));
+        if mute_keywords.is_empty() {
+            sql.push_str(&format!(" ORDER BY a.published_at {order} LIMIT ?"));
+            dyn_params.push(rusqlite::types::Value::Integer(limit as i64));
+        } else {
+            sql.push_str(&format!(" ORDER BY a.published_at {order}"));
+        }
 
         let mut stmt = self.conn.prepare(&sql)?;
         let rows = stmt.query_map(rusqlite::params_from_iter(dyn_params.iter()), |row| {
@@ -628,9 +704,109 @@ impl Storage {
 
         let mut out = Vec::new();
         for r in rows {
-            out.push(r?);
+            let article = r?;
+            if !mute_keywords.is_empty() && is_article_muted(&article, mute_keywords) {
+                continue;
+            }
+            out.push(article);
+            if out.len() >= limit {
+                break;
+            }
         }
         Ok(out)
+    }
+
+    pub fn list_feeds_filtered(&self, mute_keywords: &[String]) -> Result<Vec<Feed>> {
+        let mut feeds = self.list_feeds()?;
+        if mute_keywords.is_empty() {
+            return Ok(feeds);
+        }
+        let mut counts: std::collections::HashMap<i64, (usize, usize)> =
+            std::collections::HashMap::new();
+        let mut stmt = self.conn.prepare(
+            "SELECT a.feed_id, a.title, a.summary, f.title, COALESCE(a.author, ''), a.is_read
+             FROM articles a
+             JOIN feeds f ON f.id = a.feed_id",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            Ok((
+                row.get::<_, i64>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, String>(3)?,
+                row.get::<_, String>(4)?,
+                row.get::<_, i64>(5)? != 0,
+            ))
+        })?;
+        for r in rows {
+            let (feed_id, title, summary, feed_title, author, is_read) = r?;
+            let muted = mute_keywords.iter().any(|kw| {
+                matches_keyword(&title, kw)
+                    || matches_keyword(&summary, kw)
+                    || matches_keyword(&feed_title, kw)
+                    || matches_keyword(&author, kw)
+            });
+            if muted {
+                continue;
+            }
+            let entry = counts.entry(feed_id).or_insert((0, 0));
+            entry.1 += 1;
+            if !is_read {
+                entry.0 += 1;
+            }
+        }
+        for feed in &mut feeds {
+            let (unread, total) = counts.get(&feed.id).copied().unwrap_or((0, 0));
+            feed.unread_count = unread;
+            feed.total_count = total;
+        }
+        Ok(feeds)
+    }
+
+    pub fn smart_counts_filtered(&self, mute_keywords: &[String]) -> Result<SmartCounts> {
+        if mute_keywords.is_empty() {
+            return self.smart_counts();
+        }
+        let mut counts = SmartCounts::default();
+        let mut stmt = self.conn.prepare(
+            "SELECT a.title, a.summary, f.title, COALESCE(a.author, ''), a.is_read, a.is_starred, a.is_read_later
+             FROM articles a
+             JOIN feeds f ON f.id = a.feed_id",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, String>(3)?,
+                row.get::<_, i64>(4)? != 0,
+                row.get::<_, i64>(5)? != 0,
+                row.get::<_, i64>(6)? != 0,
+            ))
+        })?;
+        for r in rows {
+            let (title, summary, feed_title, author, is_read, is_starred, is_read_later) = r?;
+            let muted = mute_keywords.iter().any(|kw| {
+                matches_keyword(&title, kw)
+                    || matches_keyword(&summary, kw)
+                    || matches_keyword(&feed_title, kw)
+                    || matches_keyword(&author, kw)
+            });
+            if muted {
+                continue;
+            }
+            counts.all += 1;
+            if !is_read {
+                counts.unread += 1;
+            }
+            if is_starred {
+                counts.starred += 1;
+            }
+            if is_read_later {
+                counts.read_later += 1;
+            }
+        }
+        Ok(counts)
     }
 
     pub fn smart_counts(&self) -> Result<SmartCounts> {

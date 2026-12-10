@@ -5,6 +5,7 @@ pub mod feeds;
 pub mod images;
 pub mod models;
 pub mod service;
+pub mod signals;
 pub mod storage;
 pub mod theme;
 pub mod ui;
