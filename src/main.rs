@@ -13,8 +13,13 @@ use omafeed::agent::{
 use omafeed::catalog::fetch_community_directories;
 use omafeed::config::UserSettings;
 use omafeed::feeds::fetch_and_parse_feed;
+use omafeed::ipc::{IpcCommand, try_send_to_running_instance};
 use omafeed::models::{NavTarget, PresentationMode};
 use omafeed::storage::Storage;
+use omafeed::top_stories::{
+    DEFAULT_TOP_STORIES_LIMIT, build_top_stories_snapshot, default_bar_status_path,
+    refresh_bar_status_file, write_snapshot_atomic,
+};
 use omafeed::ui::app::{ActiveModal, LaunchOptions, OmafeedApp, bind_app_keys};
 
 fn main() -> ExitCode {
@@ -39,7 +44,24 @@ fn main() -> ExitCode {
             "sync-catalog" => return cli_sync_catalog(&args[i + 1..]),
             "fill-catalog" => return cli_fill_catalog(&args[i + 1..]),
             "export-opml" => return cli_export_opml(),
+            "top-stories" => return cli_top_stories(&args[i + 1..]),
             "open" => {}
+            "--article" => {
+                let Some(raw) = args.get(i + 1) else {
+                    eprintln!("--article requires a positive numeric article ID");
+                    return ExitCode::from(2);
+                };
+                match raw.parse::<i64>() {
+                    Ok(id) if id > 0 => {
+                        opts.initial_article_id = Some(id);
+                        i += 1;
+                    }
+                    _ => {
+                        eprintln!("Invalid article ID: {raw}");
+                        return ExitCode::from(2);
+                    }
+                }
+            }
             "--discover" => opts.initial_nav = Some(NavTarget::Discover),
             "--briefing" => opts.initial_nav = Some(NavTarget::AiBriefing),
             "--settings" => opts.initial_modal = Some(ActiveModal::Settings),
@@ -65,6 +87,28 @@ fn main() -> ExitCode {
         i += 1;
     }
 
+    // Single-instance IPC: if Omafeed is already running, forward the request and exit.
+    let ipc_cmd = if let Some(article_id) = opts.initial_article_id {
+        IpcCommand::OpenArticle { article_id }
+    } else if let Some(nav) = &opts.initial_nav {
+        let nav_name = match nav {
+            NavTarget::AiBriefing => "briefing",
+            NavTarget::Discover => "discover",
+            NavTarget::Unread => "unread",
+            NavTarget::Starred => "starred",
+            NavTarget::ReadLater => "read_later",
+            _ => "all",
+        };
+        IpcCommand::OpenNav {
+            nav: nav_name.into(),
+        }
+    } else {
+        IpcCommand::Focus
+    };
+    if try_send_to_running_instance(&ipc_cmd) {
+        return ExitCode::SUCCESS;
+    }
+
     run_gui(opts);
     ExitCode::SUCCESS
 }
@@ -75,6 +119,8 @@ fn print_help() {
 Usage:\n  \
   omafeed                              Launch the desktop RSS reader\n  \
   omafeed open                         Launch the desktop RSS reader\n  \
+  omafeed open --article <id>          Deep-link to an article (uses running instance via IPC)\n  \
+  omafeed top-stories [--json]         Print top 5 stories & unread/breaking status\n  \
   omafeed agents [--json]              List detected Omarchy AI agents\n  \
   omafeed sync [--json]                Refresh all subscribed feeds headlessly\n  \
   omafeed discover <topic> [--json]    Search feeds (cache-first, then Omarchy agent)\n  \
@@ -152,6 +198,7 @@ fn cli_sync(args: &[String]) -> ExitCode {
             }
         }
     }
+    let _ = refresh_bar_status_file(&db);
     if as_json {
         println!(
             "{}",
@@ -379,6 +426,67 @@ fn cli_export_opml() -> ExitCode {
             ExitCode::FAILURE
         }
     }
+}
+
+fn cli_top_stories(args: &[String]) -> ExitCode {
+    let as_json = args.iter().any(|a| a == "--json");
+    let mut limit = DEFAULT_TOP_STORIES_LIMIT;
+    let mut i = 0;
+    while i < args.len() {
+        if args[i] == "--limit"
+            && let Some(raw) = args.get(i + 1)
+            && let Ok(parsed) = raw.parse::<usize>()
+        {
+            limit = parsed.clamp(1, 10);
+            i += 1;
+        }
+        i += 1;
+    }
+
+    let db = match Storage::open_default() {
+        Ok(db) => db,
+        Err(e) => {
+            eprintln!("error: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let _ = db.seed_defaults_if_first_run();
+    let snapshot = match build_top_stories_snapshot(&db, limit) {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("error: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let _ = write_snapshot_atomic(&snapshot, &default_bar_status_path());
+
+    if as_json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&snapshot).unwrap_or_default()
+        );
+    } else {
+        println!(
+            "Omafeed · {} unread · {} breaking",
+            snapshot.unread_count, snapshot.breaking_count
+        );
+        for (idx, s) in snapshot.stories.iter().enumerate() {
+            let merged = if s.extra_sources > 0 {
+                format!(" (+{} sources)", s.extra_sources)
+            } else {
+                String::new()
+            };
+            println!(
+                "{}. [id={}] {} — {}{}",
+                idx + 1,
+                s.article_id,
+                s.source_name,
+                s.headline,
+                merged
+            );
+        }
+    }
+    ExitCode::SUCCESS
 }
 
 fn run_gui(opts: LaunchOptions) {

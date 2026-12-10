@@ -1,0 +1,32 @@
+{
+  "title": "Omafeed",
+  "tooltip.caughtUp": "Omafeed — all caught up",
+  "tooltip.unread": {
+    "one": "Omafeed — %1 unread article",
+    "other": "Omafeed — %1 unread articles"
+  },
+  "tooltip.breaking": {
+    "one": "Omafeed — %1 breaking, %2 unread",
+    "other": "Omafeed — %1 breaking, %2 unread"
+  },
+  "header.caughtUp": "All caught up",
+  "header.unread": {
+    "one": "%1 unread",
+    "other": "%1 unread"
+  },
+  "header.breaking": {
+    "one": "%1 breaking",
+    "other": "%1 breaking"
+  },
+  "story.merged": {
+    "one": "+%1 source",
+    "other": "+%1 sources"
+  },
+  "empty.title": "No stories synced yet",
+  "empty.subtitle": "Sync your feeds or open Omafeed to load your Daily Brief.",
+  "action.sync": "Sync",
+  "action.open": "Open",
+  "action.fullBrief": "Full Daily Brief",
+  "footer.updated": "Updated %1",
+  "footer.notSynced": "Waiting for sync"
+}
