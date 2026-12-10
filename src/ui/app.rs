@@ -22,6 +22,7 @@ use crate::models::{
 };
 use crate::storage::Storage;
 use crate::theme::{OmarchyTheme, spawn_theme_watcher};
+use crate::ui::command_palette::{PaletteItem, PaletteMatch};
 use crate::ui::text_input::{TextInput, TextInputEvent, bind_text_input_keys};
 
 actions!(
@@ -51,15 +52,27 @@ actions!(
         AiSummarizeCurrent,
         CloseOverlay,
         QuitApp,
+        ToggleCommandPalette,
+        PaletteUp,
+        PaletteDown,
+        PaletteConfirm,
+        PaletteClose,
     ]
 );
 
 pub fn bind_app_keys(cx: &mut App) {
     bind_text_input_keys(cx);
-    let reader = Some("Reader && !TextInput");
+    let reader = Some("Reader && !TextInput && !CommandPalette");
     cx.bind_keys([
         KeyBinding::new("ctrl-q", QuitApp, None),
-        KeyBinding::new("escape", CloseOverlay, Some("!TextInput")),
+        KeyBinding::new("ctrl-k", ToggleCommandPalette, None),
+        KeyBinding::new("up", PaletteUp, Some("CommandPalette")),
+        KeyBinding::new("down", PaletteDown, Some("CommandPalette")),
+        KeyBinding::new("ctrl-p", PaletteUp, Some("CommandPalette")),
+        KeyBinding::new("ctrl-n", PaletteDown, Some("CommandPalette")),
+        KeyBinding::new("enter", PaletteConfirm, Some("CommandPalette && !TextInput")),
+        KeyBinding::new("escape", PaletteClose, Some("CommandPalette && !TextInput")),
+        KeyBinding::new("escape", CloseOverlay, Some("!TextInput && !CommandPalette")),
         KeyBinding::new("j", NextArticle, reader),
         KeyBinding::new("down", NextArticle, reader),
         KeyBinding::new("n", NextArticle, reader),
@@ -96,6 +109,7 @@ pub enum ActiveModal {
     AddFeed,
     Settings,
     Shortcuts,
+    CommandPalette,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -165,6 +179,13 @@ pub struct OmafeedApp {
     pub add_feed_category_input: Entity<TextInput>,
     pub custom_agent_input: Entity<TextInput>,
     pub opml_path_input: Entity<TextInput>,
+    pub palette_input: Entity<TextInput>,
+
+    // Command Palette state
+    pub palette_items: Vec<PaletteItem>,
+    pub palette_results: Vec<PaletteMatch>,
+    pub palette_selected: usize,
+    pub palette_scroll: ScrollHandle,
 
     // Scroll handles
     pub sidebar_scroll: ScrollHandle,
@@ -212,6 +233,10 @@ impl OmafeedApp {
         let add_feed_category_input = make_input("Category (e.g. Tech & Engineering)", cx);
         let custom_agent_input = make_input("e.g. my-agent --prompt {prompt}", cx);
         let opml_path_input = make_input("~/Downloads/subscriptions.opml", cx);
+        let palette_input = make_input(
+            "Type a command, feed, category, article, or catalog feed…",
+            cx,
+        );
 
         if !settings.custom_agent_command.is_empty() {
             let cmd = settings.custom_agent_command.clone();
@@ -313,6 +338,21 @@ impl OmafeedApp {
         })
         .detach();
 
+        cx.subscribe_in(&palette_input, window, |this, _, event, window, cx| {
+            match event {
+                TextInputEvent::Changed(q) => {
+                    this.update_palette_filter(q, cx);
+                }
+                TextInputEvent::Submit(_) => {
+                    this.palette_confirm_selected(window, cx);
+                }
+                TextInputEvent::Escape => {
+                    this.close_command_palette(window, cx);
+                }
+            }
+        })
+        .detach();
+
         let focus_handle = cx.focus_handle();
         focus_handle.focus(window, cx);
 
@@ -363,6 +403,11 @@ impl OmafeedApp {
             add_feed_category_input,
             custom_agent_input,
             opml_path_input,
+            palette_input,
+            palette_items: Vec::new(),
+            palette_results: Vec::new(),
+            palette_selected: 0,
+            palette_scroll: ScrollHandle::new(),
             sidebar_scroll: ScrollHandle::new(),
             list_scroll: ScrollHandle::new(),
             reader_scroll: ScrollHandle::new(),
@@ -408,6 +453,7 @@ impl OmafeedApp {
             &self.add_feed_category_input,
             &self.custom_agent_input,
             &self.opml_path_input,
+            &self.palette_input,
         ] {
             inp.update(cx, |input, cx| {
                 input.apply_theme(&t);
@@ -1728,6 +1774,7 @@ impl Render for OmafeedApp {
             .on_action(cx.listener(Self::on_toggle_shortcuts))
             .on_action(cx.listener(Self::on_close_overlay))
             .on_action(cx.listener(Self::on_quit))
+            .on_action(cx.listener(Self::on_toggle_command_palette))
             .on_action(cx.listener(|this, _: &ViewTitleList, _, cx| {
                 this.set_view_mode(PresentationMode::TitleOnly, cx);
             }))
