@@ -1,6 +1,7 @@
 use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use anyhow::{Context, Result};
 use chrono::{DateTime, Utc};
@@ -35,6 +36,8 @@ impl Storage {
         }
         let conn = Connection::open(path)
             .with_context(|| format!("opening SQLite DB at {}", path.display()))?;
+        conn.busy_timeout(Duration::from_millis(5000))
+            .context("configuring SQLite busy_timeout")?;
         let storage = Self { conn };
         storage.init_schema()?;
         Ok(storage)
@@ -51,6 +54,8 @@ impl Storage {
         self.conn.execute_batch(
             "
             PRAGMA journal_mode = WAL;
+            PRAGMA synchronous = NORMAL;
+            PRAGMA busy_timeout = 5000;
             PRAGMA foreign_keys = ON;
 
             CREATE TABLE IF NOT EXISTS feeds (
