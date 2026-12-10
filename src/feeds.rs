@@ -6,6 +6,11 @@ use scraper::{ElementRef, Html, Node, Selector};
 use url::Url;
 
 use crate::models::{ContentBlock, truncate_clean};
+use crate::video::{
+    append_unique_video, extract_entry_video_tag, extract_html5_video, extract_iframe_video,
+    extract_link_video, extract_youtube_feed_url_from_html, prepend_article_url_video_if_needed,
+    youtube_feed_url_from_url, youtube_thumbnail_for_url,
+};
 
 #[derive(Debug, Clone)]
 pub struct ParsedArticle {
@@ -81,6 +86,11 @@ pub fn fetch_and_parse_feed(url: &str) -> Result<FetchedFeed> {
 /// Discovers an RSS/Atom/JSON feed starting from either a feed URL or a regular website URL.
 pub fn discover_and_fetch_feed(raw_input: &str) -> Result<FetchedFeed> {
     let normalized = normalize_input_url(raw_input)?;
+    if let Some(yt_feed) = youtube_feed_url_from_url(&normalized)
+        && let Ok(parsed) = fetch_and_parse_feed(&yt_feed)
+    {
+        return Ok(parsed);
+    }
     let client = http_client()?;
     let resp = client
         .get(&normalized)
@@ -108,6 +118,12 @@ pub fn discover_and_fetch_feed(raw_input: &str) -> Result<FetchedFeed> {
         if let Ok(parsed) = fetch_and_parse_feed(&candidate) {
             return Ok(parsed);
         }
+    }
+
+    if let Some(yt_feed) = extract_youtube_feed_url_from_html(&html)
+        && let Ok(parsed) = fetch_and_parse_feed(&yt_feed)
+    {
+        return Ok(parsed);
     }
 
     if let Ok(base) = Url::parse(&final_url) {
@@ -301,12 +317,22 @@ pub fn parse_feed_bytes(bytes: &[u8], feed_url: &str) -> Result<FetchedFeed> {
             .map(|a| a.name.trim().to_string())
             .filter(|s| !s.is_empty());
 
-        let raw_content_html = entry
+        let mut raw_content_html = entry
             .content
             .as_ref()
             .and_then(|c| c.body.clone())
             .or_else(|| entry.summary.as_ref().map(|s| s.content.clone()))
+            .or_else(|| {
+                entry
+                    .media
+                    .iter()
+                    .find_map(|m| m.description.as_ref().map(|d| d.content.clone()))
+            })
             .unwrap_or_default();
+
+        if let Some(video_tag) = extract_entry_video_tag(&entry, &raw_content_html, &article_url) {
+            raw_content_html = format!("{video_tag}\n{raw_content_html}");
+        }
 
         let raw_summary = entry
             .summary
@@ -389,7 +415,7 @@ fn extract_entry_image(
             return Some(link.href.clone());
         }
     }
-    extract_lead_image(html, base_url)
+    extract_lead_image(html, base_url).or_else(|| base_url.and_then(youtube_thumbnail_for_url))
 }
 
 fn is_http_image_url(u: &str) -> bool {
@@ -480,7 +506,9 @@ fn collect_text_recursive(el: ElementRef<'_>, out: &mut Vec<String>) {
 /// Parses HTML article body into clean, structured typography blocks for the GPUI reader.
 pub fn parse_content_blocks(html: &str, fallback_text: &str, base_url: Option<&str>) -> Vec<ContentBlock> {
     if html.trim().is_empty() {
-        return fallback_paragraphs(fallback_text);
+        let mut blocks = fallback_paragraphs(fallback_text);
+        prepend_article_url_video_if_needed(&mut blocks, base_url);
+        return blocks;
     }
 
     let frag = Html::parse_fragment(html);
@@ -489,8 +517,9 @@ pub fn parse_content_blocks(html: &str, fallback_text: &str, base_url: Option<&s
     walk_blocks(frag.root_element(), base.as_ref(), &mut blocks);
 
     if blocks.is_empty() {
-        return fallback_paragraphs(fallback_text);
+        blocks = fallback_paragraphs(fallback_text);
     }
+    prepend_article_url_video_if_needed(&mut blocks, base_url);
     blocks
 }
 
@@ -536,7 +565,33 @@ fn walk_blocks(el: ElementRef<'_>, base: Option<&Url>, out: &mut Vec<ContentBloc
                 };
                 let tag = child_el.value().name();
                 match tag {
-                    "script" | "style" | "noscript" | "iframe" | "form" | "button" | "svg" => {}
+                    "script" | "style" | "noscript" | "form" | "button" | "svg" => {}
+                    "iframe" => {
+                        flush_inline(&mut inline_buf, out);
+                        if let Some(video_block) = extract_iframe_video(child_el, base) {
+                            append_unique_video(out, video_block);
+                        }
+                    }
+                    "video" => {
+                        flush_inline(&mut inline_buf, out);
+                        if let Some(video_block) = extract_html5_video(child_el, base) {
+                            append_unique_video(out, video_block);
+                        }
+                    }
+                    "a" => {
+                        if let Some((video_block, _)) = extract_link_video(child_el, base) {
+                            flush_inline(&mut inline_buf, out);
+                            append_unique_video(out, video_block);
+                        } else {
+                            let text = collect_element_text(child_el);
+                            if !text.is_empty() {
+                                if !inline_buf.is_empty() {
+                                    inline_buf.push(' ');
+                                }
+                                inline_buf.push_str(&text);
+                            }
+                        }
+                    }
                     "h1" | "h2" | "h3" | "h4" => {
                         flush_inline(&mut inline_buf, out);
                         let level = tag.as_bytes()[1].saturating_sub(b'0');
@@ -547,14 +602,53 @@ fn walk_blocks(el: ElementRef<'_>, base: Option<&Url>, out: &mut Vec<ContentBloc
                     }
                     "p" => {
                         flush_inline(&mut inline_buf, out);
+                        let mut suppressed_imgs = Vec::new();
+                        let mut extracted_video = false;
+                        if let Ok(sel) = Selector::parse("iframe") {
+                            for iframe in child_el.select(&sel) {
+                                if let Some(vb) = extract_iframe_video(iframe, base) {
+                                    append_unique_video(out, vb);
+                                    extracted_video = true;
+                                }
+                            }
+                        }
+                        if let Ok(sel) = Selector::parse("video") {
+                            for vid in child_el.select(&sel) {
+                                if let Some(vb) = extract_html5_video(vid, base) {
+                                    append_unique_video(out, vb);
+                                    extracted_video = true;
+                                }
+                            }
+                        }
+                        if let Ok(sel) = Selector::parse("a[href]") {
+                            for link in child_el.select(&sel) {
+                                if let Some((vb, wrapped_img)) = extract_link_video(link, base) {
+                                    if let Some(u) = wrapped_img {
+                                        suppressed_imgs.push(u);
+                                    }
+                                    append_unique_video(out, vb);
+                                    extracted_video = true;
+                                }
+                            }
+                        }
                         // Extract embedded images inside <p> as image blocks too.
                         if let Ok(img_sel) = Selector::parse("img[src]") {
                             for img in child_el.select(&img_sel) {
+                                let before = out.len();
                                 push_img(img, base, out);
+                                if out.len() > before
+                                    && let Some(ContentBlock::Image { url, .. }) = out.last()
+                                    && suppressed_imgs.iter().any(|s| s == url)
+                                {
+                                    out.pop();
+                                }
                             }
                         }
                         let text = collect_element_text(child_el);
-                        if !text.is_empty() {
+                        let is_bare_url = extracted_video
+                            && (text.starts_with("http://") || text.starts_with("https://"))
+                            && !text.contains(' ');
+                        if !text.is_empty() && !is_bare_url {
                             out.push(ContentBlock::Paragraph(text));
                         }
                     }

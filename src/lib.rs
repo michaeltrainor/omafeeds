@@ -12,3 +12,4 @@ pub mod storage;
 pub mod theme;
 pub mod top_stories;
 pub mod ui;
+pub mod video;

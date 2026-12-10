@@ -3,7 +3,7 @@ use gpui::{Context, ObjectFit, Window, div, img, prelude::*, px};
 use crate::feeds::parse_content_blocks;
 use crate::models::{
     AiActionKind, BriefCoverage, BriefScope, BriefStory, BriefWindow, ContentBlock,
-    DailyBriefEdition, PresentationMode,
+    DailyBriefEdition, PresentationMode, VideoProvider,
 };
 use crate::readability::is_likely_truncated_teaser;
 use crate::signals::{filter_daily_brief_edition, matched_watchlist_topics};
@@ -91,7 +91,16 @@ impl OmafeedApp {
         } else {
             article.image_url.as_deref()
         };
-        let hero_path = if self.settings.show_thumbnails {
+        let has_matching_lead_video = blocks.first().is_some_and(|b| {
+            matches!(
+                b,
+                ContentBlock::Video {
+                    thumbnail_url: Some(thumb),
+                    ..
+                } if active_hero_url == Some(thumb.as_str())
+            )
+        });
+        let hero_path = if self.settings.show_thumbnails && !has_matching_lead_video {
             active_hero_url
                 .and_then(|u| self.image_paths.get(u))
                 .and_then(|p| p.clone())
@@ -104,6 +113,7 @@ impl OmafeedApp {
         let body_leading = px(self.settings.reader_font_size * 1.65);
 
         let mut content_col = div().flex().flex_col().gap_3p5();
+        let mut video_idx = 0usize;
         for block in blocks {
             match block {
                 ContentBlock::Heading { level, text } => {
@@ -200,6 +210,23 @@ impl OmafeedApp {
                                 }),
                         );
                     }
+                }
+                ContentBlock::Video {
+                    url: vid_url,
+                    thumbnail_url,
+                    title: vid_title,
+                    provider,
+                } => {
+                    let card_title = vid_title.or_else(|| Some(article.title.clone()));
+                    content_col = content_col.child(self.render_video_card(
+                        video_idx,
+                        vid_url,
+                        thumbnail_url,
+                        card_title,
+                        provider,
+                        cx,
+                    ));
+                    video_idx += 1;
                 }
             }
         }
@@ -936,6 +963,262 @@ impl OmafeedApp {
                     ),
             )
             .into_any_element()
+    }
+
+    pub fn render_video_card(
+        &self,
+        idx: usize,
+        video_url: String,
+        thumbnail_url: Option<String>,
+        title: Option<String>,
+        provider: VideoProvider,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let t = self.theme.clone();
+        let is_playing = self.playing_video_url.as_deref() == Some(video_url.as_str());
+        let thumb_path = if self.settings.show_thumbnails {
+            thumbnail_url
+                .as_ref()
+                .and_then(|u| self.image_paths.get(u))
+                .and_then(|p| p.clone())
+        } else {
+            None
+        };
+
+        let provider_color = match provider {
+            VideoProvider::YouTube => t.red,
+            VideoProvider::Vimeo => t.cyan,
+            VideoProvider::PeerTube => t.orange,
+            VideoProvider::Direct => t.accent,
+        };
+        let frame_h = (self.settings.reader_max_width.clamp(480.0, 740.0) * 9.0 / 16.0).round();
+        let display_title = title
+            .clone()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| video_url.clone());
+
+        let url_for_frame = video_url.clone();
+        let title_for_frame = title.clone();
+        let url_for_play = video_url.clone();
+        let title_for_play = title.clone();
+        let url_for_browser = video_url.clone();
+
+        div()
+            .w_full()
+            .rounded(t.radius())
+            .overflow_hidden()
+            .bg(t.bg_dark)
+            .border_1()
+            .border_color(if is_playing {
+                t.accent
+            } else {
+                t.border_subtle
+            })
+            .flex()
+            .flex_col()
+            // 16:9 preview surface
+            .child(
+                div()
+                    .id(("video-card-frame", idx))
+                    .cursor_pointer()
+                    .relative()
+                    .w_full()
+                    .h(px(frame_h))
+                    .bg(t.bg_darker)
+                    .overflow_hidden()
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        if this.playing_video_url.as_deref() == Some(url_for_frame.as_str()) {
+                            this.stop_video_pip(cx);
+                        } else {
+                            this.play_video_pip(
+                                url_for_frame.clone(),
+                                title_for_frame.clone(),
+                                provider,
+                                cx,
+                            );
+                        }
+                    }))
+                    .when_some(thumb_path, |el, path| {
+                        el.child(
+                            img(path)
+                                .size_full()
+                                .object_fit(ObjectFit::Cover),
+                        )
+                    })
+                    // Subtle scrim for play button legibility
+                    .child(
+                        div()
+                            .absolute()
+                            .inset_0()
+                            .bg(gpui::black().opacity(0.32))
+                            .hover(|s| s.bg(gpui::black().opacity(0.20))),
+                    )
+                    // Top-left provider & live playback badge
+                    .child(
+                        div()
+                            .absolute()
+                            .top_3()
+                            .left_3()
+                            .flex()
+                            .items_center()
+                            .gap_1p5()
+                            .child(
+                                div()
+                                    .px_2()
+                                    .py_0p5()
+                                    .rounded(t.small_radius())
+                                    .bg(gpui::black().opacity(0.72))
+                                    .border_1()
+                                    .border_color(provider_color.opacity(0.65))
+                                    .text_xs()
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .text_color(provider_color)
+                                    .child(format!("▶ {}", provider.label())),
+                            )
+                            .when(is_playing, |el| {
+                                el.child(
+                                    div()
+                                        .px_2()
+                                        .py_0p5()
+                                        .rounded(t.small_radius())
+                                        .bg(t.accent)
+                                        .text_xs()
+                                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                                        .text_color(t.accent_fg)
+                                        .child("● Playing in PiP"),
+                                )
+                            }),
+                    )
+                    // Centered circular Play / Stop CTA
+                    .child(
+                        div()
+                            .absolute()
+                            .inset_0()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .child(
+                                div()
+                                    .w(px(64.0))
+                                    .h(px(64.0))
+                                    .rounded(px(999.0))
+                                    .bg(if is_playing {
+                                        t.accent
+                                    } else {
+                                        gpui::black().opacity(0.72)
+                                    })
+                                    .border_2()
+                                    .border_color(if is_playing {
+                                        t.accent_fg
+                                    } else {
+                                        gpui::white().opacity(0.9)
+                                    })
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .text_xl()
+                                    .font_weight(gpui::FontWeight::BOLD)
+                                    .text_color(if is_playing {
+                                        t.accent_fg
+                                    } else {
+                                        gpui::white()
+                                    })
+                                    .child(if is_playing { "■" } else { "▶" }),
+                            ),
+                    ),
+            )
+            // Compact footer bar with title, Play PiP, and Browser fallback
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_3()
+                    .px_3p5()
+                    .py_2p5()
+                    .bg(t.bg_dark)
+                    .border_t_1()
+                    .border_color(t.border_subtle)
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .gap_0p5()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .text_color(t.fg_bright)
+                                    .truncate()
+                                    .child(display_title),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(t.fg_subtle)
+                                    .child("Press P for floating PiP (mpv)"),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_1p5()
+                            .flex_shrink_0()
+                            .child(
+                                div()
+                                    .id(("video-play-pip", idx))
+                                    .cursor_pointer()
+                                    .px_2p5()
+                                    .py_1()
+                                    .rounded(t.small_radius())
+                                    .bg(t.accent)
+                                    .text_xs()
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .text_color(t.accent_fg)
+                                    .hover(|s| s.opacity(0.9))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        if this.playing_video_url.as_deref()
+                                            == Some(url_for_play.as_str())
+                                        {
+                                            this.stop_video_pip(cx);
+                                        } else {
+                                            this.play_video_pip(
+                                                url_for_play.clone(),
+                                                title_for_play.clone(),
+                                                provider,
+                                                cx,
+                                            );
+                                        }
+                                    }))
+                                    .child(if is_playing {
+                                        "■ Stop PiP"
+                                    } else {
+                                        "▶ Play PiP"
+                                    }),
+                            )
+                            .child(
+                                div()
+                                    .id(("video-open-browser", idx))
+                                    .cursor_pointer()
+                                    .px_2p5()
+                                    .py_1()
+                                    .rounded(t.small_radius())
+                                    .bg(t.bg_elevated)
+                                    .border_1()
+                                    .border_color(t.border_subtle)
+                                    .text_xs()
+                                    .text_color(t.fg)
+                                    .hover(|s| s.bg(t.surface_hover).text_color(t.fg_bright))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.open_article_in_browser(&url_for_browser, cx);
+                                    }))
+                                    .child("Browser ↗"),
+                            ),
+                    ),
+            )
     }
 
     /// Feedly Leo-style AI Daily Briefing workspace.

@@ -2602,4 +2602,270 @@ fn ipc_unix_socket_roundtrip_and_stale_cleanup() {
     // Dropping guard removes the socket file cleanly.
     drop(guard);
     assert!(!sock_path.exists());
+fn detects_youtube_vimeo_peertube_and_html5_videos_in_content_blocks() {
+    use omafeed::models::VideoProvider;
+    use omafeed::video::detect_video_url;
+
+    // Canonical URL + thumbnail synthesis across YouTube URL shapes.
+    for raw in [
+        "https://www.youtube.com/watch?v=dQw4w9WgXcQ&t=42s",
+        "https://youtu.be/dQw4w9WgXcQ",
+        "https://www.youtube-nocookie.com/embed/dQw4w9WgXcQ",
+        "https://www.youtube.com/shorts/dQw4w9WgXcQ",
+        "https://m.youtube.com/live/dQw4w9WgXcQ",
+    ] {
+        let v = detect_video_url(raw, None, None).expect(raw);
+        assert_eq!(v.provider, VideoProvider::YouTube);
+        assert_eq!(v.url, "https://www.youtube.com/watch?v=dQw4w9WgXcQ");
+        assert_eq!(
+            v.thumbnail_url.as_deref(),
+            Some("https://i.ytimg.com/vi/dQw4w9WgXcQ/hqdefault.jpg")
+        );
+    }
+
+    // Vimeo and PeerTube URLs.
+    let vimeo = detect_video_url("https://player.vimeo.com/video/123456789?h=abc", None, None)
+        .unwrap();
+    assert_eq!(vimeo.provider, VideoProvider::Vimeo);
+    assert_eq!(vimeo.url, "https://vimeo.com/123456789");
+
+    let peertube = detect_video_url(
+        "https://tilvids.com/videos/embed/9c9de5e8-0a1e-484a-b099-e80766180a6d",
+        Some("PeerTube Talk".into()),
+        None,
+    )
+    .unwrap();
+    assert_eq!(peertube.provider, VideoProvider::PeerTube);
+    assert_eq!(
+        peertube.url,
+        "https://tilvids.com/videos/watch/9c9de5e8-0a1e-484a-b099-e80766180a6d"
+    );
+    assert_eq!(peertube.title.as_deref(), Some("PeerTube Talk"));
+
+    // HTML embeds: iframe (YouTube + Vimeo), HTML5 <video><source>, and linked thumbnail deduplication.
+    let html = r#"
+        <p>Intro paragraph.</p>
+        <iframe src="https://www.youtube.com/embed/abcDEF12345" title="GPUI Demo"></iframe>
+        <p><a href="https://youtu.be/abcDEF12345"><img src="https://i.ytimg.com/vi/abcDEF12345/hqdefault.jpg" alt="dup"/></a></p>
+        <p><iframe src="https://player.vimeo.com/video/76979871" title="Vimeo Reel"></iframe></p>
+        <video poster="/thumbs/clip.jpg" title="Local Clip">
+            <source src="/media/clip.mp4" type="video/mp4" />
+        </video>
+    "#;
+    let blocks = parse_content_blocks(html, "", Some("https://blog.example.org/post/1"));
+    let videos: Vec<_> = blocks
+        .iter()
+        .filter_map(|b| match b {
+            ContentBlock::Video {
+                url,
+                thumbnail_url,
+                title,
+                provider,
+            } => Some((url.as_str(), thumbnail_url.as_deref(), title.as_deref(), *provider)),
+            _ => None,
+        })
+        .collect();
+
+    assert_eq!(videos.len(), 3, "expected 3 deduplicated video blocks, got: {videos:?}");
+    assert_eq!(
+        videos[0],
+        (
+            "https://www.youtube.com/watch?v=abcDEF12345",
+            Some("https://i.ytimg.com/vi/abcDEF12345/hqdefault.jpg"),
+            Some("GPUI Demo"),
+            VideoProvider::YouTube,
+        )
+    );
+    assert_eq!(
+        videos[1],
+        (
+            "https://vimeo.com/76979871",
+            None,
+            Some("Vimeo Reel"),
+            VideoProvider::Vimeo,
+        )
+    );
+    assert_eq!(
+        videos[2],
+        (
+            "https://blog.example.org/media/clip.mp4",
+            Some("https://blog.example.org/thumbs/clip.jpg"),
+            Some("Local Clip"),
+            VideoProvider::Direct,
+        )
+    );
+    // The linked YouTube thumbnail image must not also be emitted as a duplicate Image block.
+    assert!(
+        !blocks.iter().any(|b| matches!(b, ContentBlock::Image { .. })),
+        "linked video thumbnail should not duplicate as Image block"
+    );
+}
+
+#[test]
+fn parses_youtube_atom_and_rss_video_enclosures_into_video_blocks() {
+    use omafeed::models::VideoProvider;
+
+    let yt_atom = br#"<?xml version="1.0" encoding="UTF-8"?>
+    <feed xmlns:yt="http://www.youtube.com/xml/schemas/2015"
+          xmlns:media="http://search.yahoo.com/mrss/"
+          xmlns="http://www.w3.org/2005/Atom">
+      <title>Omarchy Channel</title>
+      <link rel="alternate" href="https://www.youtube.com/channel/UC1234567890123456789012"/>
+      <entry>
+        <id>yt:video:xyz98765432</id>
+        <title>Building Omafeed in GPUI</title>
+        <link rel="alternate" href="https://www.youtube.com/watch?v=xyz98765432"/>
+        <media:group>
+          <media:title>Building Omafeed in GPUI</media:title>
+          <media:content url="https://www.youtube.com/v/xyz98765432?version=3" type="application/x-shockwave-flash"/>
+          <media:thumbnail url="https://i1.ytimg.com/vi/xyz98765432/hqdefault.jpg"/>
+          <media:description>Walkthrough of GPU-accelerated RSS reading on Linux.</media:description>
+        </media:group>
+      </entry>
+    </feed>"#;
+
+    let fetched = parse_feed_bytes(
+        yt_atom,
+        "https://www.youtube.com/feeds/videos.xml?channel_id=UC1234567890123456789012",
+    )
+    .unwrap();
+    assert_eq!(fetched.articles.len(), 1);
+    let art = &fetched.articles[0];
+    assert!(art.content_text.contains("GPU-accelerated RSS"));
+    assert_eq!(
+        art.image_url.as_deref(),
+        Some("https://i1.ytimg.com/vi/xyz98765432/hqdefault.jpg")
+    );
+
+    let blocks = parse_content_blocks(&art.content_html, &art.content_text, Some(&art.url));
+    let video_blocks: Vec<_> = blocks
+        .iter()
+        .filter(|b| matches!(b, ContentBlock::Video { .. }))
+        .collect();
+    assert_eq!(video_blocks.len(), 1, "YouTube Atom entry must emit exactly 1 video block");
+    assert!(matches!(
+        video_blocks[0],
+        ContentBlock::Video {
+            url,
+            provider: VideoProvider::YouTube,
+            ..
+        } if url == "https://www.youtube.com/watch?v=xyz98765432"
+    ));
+
+    // Standard RSS <enclosure type="video/mp4">
+    let rss = br#"<?xml version="1.0" encoding="UTF-8"?>
+    <rss version="2.0"><channel>
+      <title>Video Podcast</title>
+      <link>https://cast.example.org</link>
+      <item>
+        <guid>ep-1</guid>
+        <title>Episode 1</title>
+        <link>https://cast.example.org/ep1</link>
+        <description>Show notes for episode 1.</description>
+        <enclosure url="https://cdn.example.org/ep1.mp4" length="12345" type="video/mp4"/>
+      </item>
+    </channel></rss>"#;
+
+    let cast = parse_feed_bytes(rss, "https://cast.example.org/feed.xml").unwrap();
+    let ep = &cast.articles[0];
+    let ep_blocks = parse_content_blocks(&ep.content_html, &ep.content_text, Some(&ep.url));
+    assert!(ep_blocks.iter().any(|b| matches!(
+        b,
+        ContentBlock::Video {
+            url,
+            provider: VideoProvider::Direct,
+            ..
+        } if url == "https://cdn.example.org/ep1.mp4"
+    )));
+}
+
+#[test]
+fn discovers_youtube_channel_and_playlist_rss_feeds() {
+    use omafeed::video::{extract_youtube_feed_url_from_html, youtube_feed_url_from_url};
+
+    assert_eq!(
+        youtube_feed_url_from_url("https://www.youtube.com/channel/UC_x5XG1OV2P6uZZ5FSM9Ttw/videos")
+            .as_deref(),
+        Some("https://www.youtube.com/feeds/videos.xml?channel_id=UC_x5XG1OV2P6uZZ5FSM9Ttw")
+    );
+    assert_eq!(
+        youtube_feed_url_from_url("https://m.youtube.com/playlist?list=PL12345_abc").as_deref(),
+        Some("https://www.youtube.com/feeds/videos.xml?playlist_id=PL12345_abc")
+    );
+    assert_eq!(youtube_feed_url_from_url("https://example.com/channel/UC123456789012"), None);
+
+    let handle_html_meta = r#"<html><head>
+        <meta itemprop="channelId" content="UC_x5XG1OV2P6uZZ5FSM9Ttw" />
+    </head><body></body></html>"#;
+    assert_eq!(
+        extract_youtube_feed_url_from_html(handle_html_meta).as_deref(),
+        Some("https://www.youtube.com/feeds/videos.xml?channel_id=UC_x5XG1OV2P6uZZ5FSM9Ttw")
+    );
+
+    let handle_html_json = r#"<html><body><script>
+        var ytInitialData = {"metadata":{"channelMetadataRenderer":{"externalId":"UCuAXFkgsw1L7xaCfnd5JJOw"}}};
+    </script></body></html>"#;
+    assert_eq!(
+        extract_youtube_feed_url_from_html(handle_html_json).as_deref(),
+        Some("https://www.youtube.com/feeds/videos.xml?channel_id=UCuAXFkgsw1L7xaCfnd5JJOw")
+    );
+}
+
+#[test]
+fn mpv_pip_args_and_player_fallback_and_cleanup() {
+    use std::path::Path;
+    use omafeed::models::VideoProvider;
+    use omafeed::video::{LaunchOutcome, VideoBackends, VideoPlayer, build_mpv_pip_args};
+
+    let args = build_mpv_pip_args(
+        "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+        Some("Demo Video"),
+        Some(Path::new("/usr/bin/yt-dlp")),
+    );
+    assert!(args.iter().any(|a| a == "--hwdec=auto-safe"));
+    assert!(args.iter().any(|a| a == "--ontop"));
+    assert!(args.iter().any(|a| a == "--wayland-app-id=omafeed-pip"));
+    assert!(args.iter().any(|a| a == "--script-opts=ytdl_hook-ytdl_path=/usr/bin/yt-dlp"));
+    assert!(args.iter().any(|a| a == "--force-media-title=Demo Video"));
+    assert_eq!(args[args.len() - 2], "--");
+    assert_eq!(args[args.len() - 1], "https://www.youtube.com/watch?v=dQw4w9WgXcQ");
+
+    // Missing mpv falls back cleanly to browser.
+    let mut player = VideoPlayer::new();
+    let missing = VideoBackends {
+        mpv: None,
+        yt_dlp: None,
+    };
+    assert!(matches!(
+        player.play_with_backends(
+            "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+            None,
+            VideoProvider::YouTube,
+            &missing
+        ),
+        LaunchOutcome::FallbackToBrowser { .. }
+    ));
+
+    // Missing yt-dlp for YouTube also falls back cleanly to browser.
+    let no_ytdl = VideoBackends {
+        mpv: Some("/usr/bin/mpv".into()),
+        yt_dlp: None,
+    };
+    assert!(matches!(
+        player.play_with_backends(
+            "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+            None,
+            VideoProvider::YouTube,
+            &no_ytdl
+        ),
+        LaunchOutcome::FallbackToBrowser { .. }
+    ));
+
+    // Process spawn + clean stop reaping using /bin/sleep.
+    let outcome = player.spawn_command(Path::new("sleep"), &["10".to_string()], "https://example.org/v.mp4");
+    assert!(matches!(outcome, LaunchOutcome::Launched { .. }));
+    assert_eq!(player.active_url(), Some("https://example.org/v.mp4"));
+    assert!(player.stop());
+    assert_eq!(player.active_url(), None);
+    assert!(!player.stop());
 }
