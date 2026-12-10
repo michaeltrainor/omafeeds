@@ -1,0 +1,1095 @@
+use gpui::{Context, ObjectFit, Window, div, img, prelude::*, px};
+
+use crate::feeds::parse_content_blocks;
+use crate::models::{AiActionKind, Article, ContentBlock, NavTarget, PresentationMode};
+use crate::ui::app::OmafeedApp;
+
+impl OmafeedApp {
+    pub fn render_reader_workspace(
+        &self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let t = self.theme.clone();
+
+        let body = match self.view_mode {
+            PresentationMode::TitleOnly | PresentationMode::Magazine => div()
+                .flex()
+                .flex_row()
+                .flex_1()
+                .min_h(px(0.0))
+                .min_w(px(0.0))
+                .child(self.render_article_stream_pane(cx))
+                .child(self.render_article_reader_pane(window, cx))
+                .into_any_element(),
+            PresentationMode::Cards => {
+                if self.selected_article_id.is_some() {
+                    div()
+                        .flex()
+                        .flex_row()
+                        .flex_1()
+                        .min_h(px(0.0))
+                        .min_w(px(0.0))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(px(360.0))
+                                .h_full()
+                                .border_r_1()
+                                .border_color(t.border_subtle)
+                                .child(self.render_cards_grid(cx)),
+                        )
+                        .child(self.render_article_reader_pane(window, cx))
+                        .into_any_element()
+                } else {
+                    self.render_cards_grid(cx).into_any_element()
+                }
+            }
+            PresentationMode::Post => self.render_full_post_stream(cx).into_any_element(),
+        };
+
+        div()
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_h(px(0.0))
+            .min_w(px(0.0))
+            .child(self.render_toolbar(cx))
+            .child(body)
+    }
+
+    fn render_toolbar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let t = self.theme.clone();
+        let view_title = self.nav.title(&self.feeds);
+        let unread_in_view = self.articles.iter().filter(|a| !a.is_read).count();
+
+        let mut mode_switcher = div()
+            .flex()
+            .items_center()
+            .p_0p5()
+            .rounded(t.small_radius())
+            .bg(t.bg_dark)
+            .border_1()
+            .border_color(t.border_subtle);
+
+        for mode in PresentationMode::all() {
+            let active = self.view_mode == mode;
+            let t_m = t.clone();
+            mode_switcher = mode_switcher.child(
+                div()
+                    .id(gpui::SharedString::from(format!("view-mode-{}", mode.short_label())))
+                    .cursor_pointer()
+                    .px_2p5()
+                    .py_1()
+                    .rounded(t_m.small_radius())
+                    .text_xs()
+                    .font_weight(gpui::FontWeight::MEDIUM)
+                    .bg(if active {
+                        t_m.accent
+                    } else {
+                        gpui::transparent_black()
+                    })
+                    .text_color(if active {
+                        t_m.accent_fg
+                    } else {
+                        t_m.fg_muted
+                    })
+                    .hover(|s| {
+                        if active {
+                            s
+                        } else {
+                            s.bg(t_m.surface_hover).text_color(t_m.fg_bright)
+                        }
+                    })
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.set_view_mode(mode, cx);
+                    }))
+                    .child(mode.short_label()),
+            );
+        }
+
+        div()
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap_3()
+            .px_4()
+            .py_2p5()
+            .bg(t.bg)
+            .border_b_1()
+            .border_color(t.border_subtle)
+            // Left: title & unread pill
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2p5()
+                    .min_w(px(0.0))
+                    .child(
+                        div()
+                            .text_base()
+                            .font_weight(gpui::FontWeight::BOLD)
+                            .text_color(t.fg_bright)
+                            .truncate()
+                            .child(view_title),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .px_2()
+                            .py_0p5()
+                            .rounded(t.small_radius())
+                            .bg(t.bg_elevated)
+                            .text_color(t.fg_muted)
+                            .child(format!("{} items · {} unread", self.articles.len(), unread_in_view)),
+                    ),
+            )
+            // Right: search + presentation modes + filters + mark all read
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(div().w(px(210.0)).child(self.search_input.clone()))
+                    .child(mode_switcher)
+                    .child(
+                        div()
+                            .id("toolbar-unread-toggle")
+                            .cursor_pointer()
+                            .px_2p5()
+                            .py_1()
+                            .rounded(t.small_radius())
+                            .border_1()
+                            .border_color(if self.unread_only {
+                                t.accent
+                            } else {
+                                t.border_subtle
+                            })
+                            .bg(if self.unread_only {
+                                t.accent_soft
+                            } else {
+                                t.bg_dark
+                            })
+                            .text_xs()
+                            .text_color(if self.unread_only {
+                                t.accent
+                            } else {
+                                t.fg_muted
+                            })
+                            .hover(|s| s.bg(t.surface_hover))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.unread_only = !this.unread_only;
+                                this.reload_articles(cx);
+                            }))
+                            .child("Unread Only"),
+                    )
+                    .child(
+                        div()
+                            .id("toolbar-sort-toggle")
+                            .cursor_pointer()
+                            .px_2()
+                            .py_1()
+                            .rounded(t.small_radius())
+                            .border_1()
+                            .border_color(t.border_subtle)
+                            .bg(t.bg_dark)
+                            .text_xs()
+                            .text_color(t.fg_muted)
+                            .hover(|s| s.bg(t.surface_hover).text_color(t.fg_bright))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.sort_order = this.sort_order.toggle();
+                                this.settings.sort_order = this.sort_order;
+                                let _ = this.settings.save();
+                                this.reload_articles(cx);
+                            }))
+                            .child(format!("↕ {}", self.sort_order.label())),
+                    )
+                    .child(
+                        div()
+                            .id("toolbar-mark-all-read")
+                            .cursor_pointer()
+                            .px_2p5()
+                            .py_1()
+                            .rounded(t.small_radius())
+                            .border_1()
+                            .border_color(t.border_subtle)
+                            .bg(t.bg_dark)
+                            .text_xs()
+                            .text_color(t.fg)
+                            .hover(|s| s.bg(t.surface_hover).text_color(t.fg_bright))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.mark_all_current_read(cx);
+                            }))
+                            .child("✓ Mark Read"),
+                    ),
+            )
+    }
+
+    fn render_article_stream_pane(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let t = self.theme.clone();
+        let pane_width = match self.view_mode {
+            PresentationMode::TitleOnly => px(410.0),
+            _ => px(460.0),
+        };
+
+        let mut list = div()
+            .id("article-list-scroll")
+            .flex()
+            .flex_col()
+            .w(pane_width)
+            .flex_shrink_0()
+            .h_full()
+            .overflow_y_scroll()
+            .track_scroll(&self.list_scroll)
+            .bg(t.bg)
+            .border_r_1()
+            .border_color(t.border_subtle);
+
+        if self.articles.is_empty() {
+            list = list.child(self.render_empty_articles_state(cx));
+            return list;
+        }
+
+        for article in &self.articles {
+            let row = match self.view_mode {
+                PresentationMode::TitleOnly => self.render_title_only_row(article, cx).into_any_element(),
+                _ => self.render_magazine_row(article, cx).into_any_element(),
+            };
+            list = list.child(row);
+        }
+        list
+    }
+
+    /// Google Reader compact Title-Only list row.
+    fn render_title_only_row(&self, article: &Article, cx: &mut Context<Self>) -> impl IntoElement {
+        let t = self.theme.clone();
+        let selected = self.selected_article_id == Some(article.id);
+        let id = article.id;
+
+        div()
+            .id(("title-row", id as usize))
+            .cursor_pointer()
+            .flex()
+            .items_center()
+            .gap_2()
+            .px_3()
+            .py_2()
+            .border_b_1()
+            .border_color(t.border_subtle)
+            .bg(if selected {
+                t.selection
+            } else {
+                gpui::transparent_black()
+            })
+            .hover(|s| {
+                s.bg(if selected {
+                    t.selection
+                } else {
+                    t.surface_hover
+                })
+            })
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.select_article(id, cx);
+            }))
+            // Unread indicator dot
+            .child(
+                div()
+                    .w(px(7.0))
+                    .h(px(7.0))
+                    .flex_shrink_0()
+                    .rounded(px(99.0))
+                    .bg(if article.is_read {
+                        gpui::transparent_black()
+                    } else {
+                        t.accent
+                    }),
+            )
+            // Star button
+            .child(
+                div()
+                    .id(("star-mini", id as usize))
+                    .cursor_pointer()
+                    .text_xs()
+                    .text_color(if article.is_starred {
+                        t.yellow
+                    } else {
+                        t.fg_subtle
+                    })
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        cx.stop_propagation();
+                        this.toggle_star_for(id, cx);
+                    }))
+                    .child(if article.is_starred { "★" } else { "☆" }),
+            )
+            // Source + Headline
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .gap_0p5()
+                    .child(
+                        div()
+                            .text_sm()
+                            .when(!article.is_read, |d| d.font_weight(gpui::FontWeight::SEMIBOLD).text_color(t.fg_bright))
+                            .when(article.is_read, |d| d.text_color(t.fg_muted))
+                            .truncate()
+                            .child(article.title.clone()),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .text_xs()
+                            .text_color(t.fg_subtle)
+                            .child(article.feed_title.clone())
+                            .child("·")
+                            .child(article.relative_time()),
+                    ),
+            )
+    }
+
+    /// Feedly Magazine Style row: thumbnail + source eyebrow + bold title + excerpt + quick actions.
+    fn render_magazine_row(&self, article: &Article, cx: &mut Context<Self>) -> impl IntoElement {
+        let t = self.theme.clone();
+        let selected = self.selected_article_id == Some(article.id);
+        let id = article.id;
+
+        let thumb_path = if self.settings.show_thumbnails {
+            article
+                .image_url
+                .as_ref()
+                .and_then(|u| self.image_paths.get(u))
+                .and_then(|p| p.clone())
+        } else {
+            None
+        };
+
+        div()
+            .id(("mag-row", id as usize))
+            .cursor_pointer()
+            .relative()
+            .flex()
+            .flex_row()
+            .gap_3()
+            .px_3p5()
+            .py_3()
+            .border_b_1()
+            .border_color(t.border_subtle)
+            .bg(if selected {
+                t.selection
+            } else {
+                gpui::transparent_black()
+            })
+            .hover(|s| {
+                s.bg(if selected {
+                    t.selection
+                } else {
+                    t.surface_hover
+                })
+            })
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.select_article(id, cx);
+            }))
+            .when(selected, |el| {
+                el.child(
+                    div()
+                        .absolute()
+                        .left_0()
+                        .top_0()
+                        .bottom_0()
+                        .w(px(3.0))
+                        .bg(t.accent),
+                )
+            })
+            .when_some(thumb_path, |el, path| {
+                el.child(
+                    div()
+                        .w(px(96.0))
+                        .h(px(72.0))
+                        .flex_shrink_0()
+                        .rounded(t.small_radius())
+                        .overflow_hidden()
+                        .bg(t.bg_elevated)
+                        .child(
+                            img(path)
+                                .w(px(96.0))
+                                .h(px(72.0))
+                                .object_fit(ObjectFit::Cover),
+                        ),
+                )
+            })
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .gap_1()
+                    // Eyebrow row
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_1p5()
+                                    .min_w(px(0.0))
+                                    .when(!article.is_read, |d| {
+                                        d.child(
+                                            div()
+                                                .w(px(6.0))
+                                                .h(px(6.0))
+                                                .rounded(px(99.0))
+                                                .bg(t.accent),
+                                        )
+                                    })
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .font_weight(gpui::FontWeight::MEDIUM)
+                                            .text_color(t.accent)
+                                            .truncate()
+                                            .child(article.feed_title.clone()),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(t.fg_subtle)
+                                            .child(format!("· {}", article.relative_time())),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_1p5()
+                                    .when(article.ai_summary.is_some(), |d| {
+                                        d.child(div().text_xs().text_color(t.magenta).child("✦"))
+                                    })
+                                    .child(
+                                        div()
+                                            .id(("mag-star", id as usize))
+                                            .cursor_pointer()
+                                            .text_xs()
+                                            .text_color(if article.is_starred {
+                                                t.yellow
+                                            } else {
+                                                t.fg_subtle
+                                            })
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                cx.stop_propagation();
+                                                this.toggle_star_for(id, cx);
+                                            }))
+                                            .child(if article.is_starred { "★" } else { "☆" }),
+                                    ),
+                            ),
+                    )
+                    // Headline
+                    .child(
+                        div()
+                            .text_sm()
+                            .line_height(px(19.0))
+                            .when(!article.is_read, |d| {
+                                d.font_weight(gpui::FontWeight::SEMIBOLD).text_color(t.fg_bright)
+                            })
+                            .when(article.is_read, |d| d.text_color(t.fg_muted))
+                            .child(article.title.clone()),
+                    )
+                    // Excerpt
+                    .child(
+                        div()
+                            .text_xs()
+                            .line_height(px(17.0))
+                            .text_color(t.fg_muted)
+                            .child(article.excerpt(125)),
+                    ),
+            )
+    }
+
+    /// Feedly Card Style: visual multi-column card grid with hero covers & category badges.
+    fn render_cards_grid(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let t = self.theme.clone();
+        if self.articles.is_empty() {
+            return div()
+                .flex_1()
+                .h_full()
+                .child(self.render_empty_articles_state(cx))
+                .into_any_element();
+        }
+
+        let mut grid = div()
+            .flex()
+            .flex_row()
+            .flex_wrap()
+            .gap_4()
+            .p_5()
+            .w_full();
+
+        let accent_palette = [t.blue, t.magenta, t.cyan, t.green, t.orange, t.yellow];
+
+        for (idx, article) in self.articles.iter().enumerate() {
+            let id = article.id;
+            let selected = self.selected_article_id == Some(id);
+            let t_c = t.clone();
+            let card_accent = accent_palette[idx % accent_palette.len()];
+            let thumb_path = if self.settings.show_thumbnails {
+                article
+                    .image_url
+                    .as_ref()
+                    .and_then(|u| self.image_paths.get(u))
+                    .and_then(|p| p.clone())
+            } else {
+                None
+            };
+
+            let cover = if let Some(path) = thumb_path {
+                div()
+                    .w_full()
+                    .h(px(148.0))
+                    .bg(t_c.bg_dark)
+                    .overflow_hidden()
+                    .child(img(path).w_full().h(px(148.0)).object_fit(ObjectFit::Cover))
+                    .into_any_element()
+            } else {
+                // Tasteful typographic editorial banner when an article has no lead image.
+                div()
+                    .w_full()
+                    .h(px(88.0))
+                    .px_4()
+                    .py_3()
+                    .bg(card_accent.opacity(if t_c.is_light { 0.14 } else { 0.18 }))
+                    .border_b_1()
+                    .border_color(card_accent.opacity(0.3))
+                    .flex()
+                    .flex_col()
+                    .justify_between()
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .text_color(card_accent)
+                            .child(article.feed_category.to_uppercase()),
+                    )
+                    .child(
+                        div()
+                            .text_sm()
+                            .font_weight(gpui::FontWeight::BOLD)
+                            .text_color(t_c.fg_bright)
+                            .truncate()
+                            .child(article.feed_title.clone()),
+                    )
+                    .into_any_element()
+            };
+
+            let card = div()
+                .id(("card-item", id as usize))
+                .cursor_pointer()
+                .flex()
+                .flex_col()
+                .w(px(292.0))
+                .rounded(t_c.radius())
+                .overflow_hidden()
+                .bg(t_c.bg_dark)
+                .border_1()
+                .border_color(if selected {
+                    t_c.accent
+                } else {
+                    t_c.border_subtle
+                })
+                .hover(|s| s.border_color(t_c.accent).bg(t_c.bg_elevated))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.select_article(id, cx);
+                }))
+                .child(cover)
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .flex_1()
+                        .justify_between()
+                        .p_3p5()
+                        .gap_2()
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap_1p5()
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .justify_between()
+                                        .text_xs()
+                                        .text_color(t_c.fg_muted)
+                                        .child(article.feed_title.clone())
+                                        .child(article.relative_time()),
+                                )
+                                .child(
+                                    div()
+                                        .text_sm()
+                                        .line_height(px(20.0))
+                                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                                        .text_color(if article.is_read {
+                                            t_c.fg_muted
+                                        } else {
+                                            t_c.fg_bright
+                                        })
+                                        .child(article.title.clone()),
+                                )
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .line_height(px(17.0))
+                                        .text_color(t_c.fg_muted)
+                                        .child(article.excerpt(140)),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .pt_2()
+                                .border_t_1()
+                                .border_color(t_c.border_subtle)
+                                .text_xs()
+                                .text_color(t_c.fg_subtle)
+                                .child(format!("{} min read", article.reading_time_minutes()))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap_2()
+                                        .child(
+                                            div()
+                                                .id(("card-star", id as usize))
+                                                .cursor_pointer()
+                                                .text_color(if article.is_starred {
+                                                    t_c.yellow
+                                                } else {
+                                                    t_c.fg_subtle
+                                                })
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    cx.stop_propagation();
+                                                    this.toggle_star_for(id, cx);
+                                                }))
+                                                .child(if article.is_starred { "★" } else { "☆" }),
+                                        )
+                                        .child(
+                                            div()
+                                                .id(("card-later", id as usize))
+                                                .cursor_pointer()
+                                                .text_color(if article.is_read_later {
+                                                    t_c.accent
+                                                } else {
+                                                    t_c.fg_subtle
+                                                })
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    cx.stop_propagation();
+                                                    this.toggle_read_later_for(id, cx);
+                                                }))
+                                                .child("⚑"),
+                                        ),
+                                ),
+                        ),
+                );
+
+            grid = grid.child(card);
+        }
+
+        div()
+            .id("cards-scroll")
+            .flex_1()
+            .h_full()
+            .overflow_y_scroll()
+            .track_scroll(&self.list_scroll)
+            .child(grid)
+            .into_any_element()
+    }
+
+    /// Google Reader Expanded / Full Post Style: complete readable posts streamed inline.
+    fn render_full_post_stream(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let t = self.theme.clone();
+        if self.articles.is_empty() {
+            return div()
+                .flex_1()
+                .h_full()
+                .child(self.render_empty_articles_state(cx))
+                .into_any_element();
+        }
+
+        let max_w = px(self.settings.reader_max_width);
+        let body_size = px(self.settings.reader_font_size);
+
+        let mut stream = div()
+            .flex()
+            .flex_col()
+            .items_center()
+            .gap_6()
+            .px_6()
+            .py_6()
+            .w_full();
+
+        for article in self.articles.iter().take(40) {
+            let id = article.id;
+            let url = article.url.clone();
+            let article_clone = article.clone();
+            let t_p = t.clone();
+            let blocks = parse_content_blocks(
+                &article.content_html,
+                &article.content_text,
+                Some(&article.url),
+            );
+
+            let mut body_el = div().flex().flex_col().gap_3();
+            for block in blocks.into_iter().take(24) {
+                match block {
+                    ContentBlock::Heading { text, .. } => {
+                        body_el = body_el.child(
+                            div()
+                                .text_base()
+                                .font_weight(gpui::FontWeight::BOLD)
+                                .text_color(t_p.fg_bright)
+                                .pt_1()
+                                .child(text),
+                        );
+                    }
+                    ContentBlock::Paragraph(text) => {
+                        body_el = body_el.child(
+                            div()
+                                .text_size(body_size)
+                                .line_height(px(self.settings.reader_font_size * 1.62))
+                                .text_color(t_p.fg)
+                                .child(text),
+                        );
+                    }
+                    ContentBlock::Quote(text) => {
+                        body_el = body_el.child(
+                            div()
+                                .pl_3()
+                                .py_1()
+                                .border_l_2()
+                                .border_color(t_p.accent)
+                                .text_sm()
+                                .text_color(t_p.fg_muted)
+                                .child(text),
+                        );
+                    }
+                    ContentBlock::Code(text) => {
+                        body_el = body_el.child(
+                            div()
+                                .p_3()
+                                .rounded(t_p.small_radius())
+                                .bg(t_p.bg_darker)
+                                .border_1()
+                                .border_color(t_p.border_subtle)
+                                .text_xs()
+                                .text_color(t_p.cyan)
+                                .child(text),
+                        );
+                    }
+                    ContentBlock::ListItem(text) => {
+                        body_el = body_el.child(
+                            div()
+                                .flex()
+                                .gap_2()
+                                .pl_2()
+                                .text_size(body_size)
+                                .text_color(t_p.fg)
+                                .child(div().text_color(t_p.accent).child("•"))
+                                .child(div().flex_1().child(text)),
+                        );
+                    }
+                    ContentBlock::Image { .. } => {}
+                }
+            }
+
+            let thumb_path = if self.settings.show_thumbnails {
+                article
+                    .image_url
+                    .as_ref()
+                    .and_then(|u| self.image_paths.get(u))
+                    .and_then(|p| p.clone())
+            } else {
+                None
+            };
+
+            let post_card = div()
+                .id(("post-card", id as usize))
+                .w_full()
+                .max_w(max_w)
+                .p_6()
+                .rounded(t_p.radius())
+                .bg(t_p.bg_dark)
+                .border_1()
+                .border_color(if self.selected_article_id == Some(id) {
+                    t_p.accent
+                } else {
+                    t_p.border_subtle
+                })
+                .flex()
+                .flex_col()
+                .gap_3()
+                // Header meta
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .text_xs()
+                        .text_color(t_p.fg_muted)
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                                        .text_color(t_p.accent)
+                                        .child(article.feed_title.clone()),
+                                )
+                                .when_some(article.author.clone(), |d, a| {
+                                    d.child(format!("· {a}"))
+                                })
+                                .child(format!("· {}", article.relative_time())),
+                        )
+                        .child(format!("{} min read", article.reading_time_minutes())),
+                )
+                // Title
+                .child(
+                    div()
+                        .text_xl()
+                        .font_weight(gpui::FontWeight::BOLD)
+                        .text_color(t_p.fg_bright)
+                        .child(article.title.clone()),
+                )
+                // Optional AI Summary badge inline
+                .when_some(article.ai_summary.clone(), |el, summary| {
+                    el.child(
+                        div()
+                            .p_3()
+                            .rounded(t_p.small_radius())
+                            .bg(t_p.accent_soft)
+                            .border_l_2()
+                            .border_color(t_p.accent)
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(gpui::FontWeight::BOLD)
+                                    .text_color(t_p.accent)
+                                    .child("✦ AI SUMMARY"),
+                            )
+                            .child(div().text_sm().text_color(t_p.fg_bright).child(summary)),
+                    )
+                })
+                // Hero image
+                .when_some(thumb_path, |el, path| {
+                    el.child(
+                        div()
+                            .w_full()
+                            .max_h(px(300.0))
+                            .rounded(t_p.small_radius())
+                            .overflow_hidden()
+                            .child(
+                                img(path)
+                                    .w_full()
+                                    .max_h(px(300.0))
+                                    .object_fit(ObjectFit::Cover),
+                            ),
+                    )
+                })
+                // Body
+                .child(body_el)
+                // Inline post action bar
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .pt_3()
+                        .border_t_1()
+                        .border_color(t_p.border_subtle)
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .id(("post-read", id as usize))
+                                        .cursor_pointer()
+                                        .px_2p5()
+                                        .py_1()
+                                        .rounded(t_p.small_radius())
+                                        .bg(t_p.bg_elevated)
+                                        .text_xs()
+                                        .text_color(t_p.fg)
+                                        .hover(|s| s.bg(t_p.surface_hover))
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.toggle_read_for(id, cx);
+                                        }))
+                                        .child(if article.is_read {
+                                            "Mark Unread"
+                                        } else {
+                                            "Mark Read"
+                                        }),
+                                )
+                                .child(
+                                    div()
+                                        .id(("post-star", id as usize))
+                                        .cursor_pointer()
+                                        .px_2p5()
+                                        .py_1()
+                                        .rounded(t_p.small_radius())
+                                        .bg(t_p.bg_elevated)
+                                        .text_xs()
+                                        .text_color(if article.is_starred {
+                                            t_p.yellow
+                                        } else {
+                                            t_p.fg
+                                        })
+                                        .hover(|s| s.bg(t_p.surface_hover))
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.toggle_star_for(id, cx);
+                                        }))
+                                        .child(if article.is_starred {
+                                            "★ Starred"
+                                        } else {
+                                            "☆ Star"
+                                        }),
+                                )
+                                .child(
+                                    div()
+                                        .id(("post-ai", id as usize))
+                                        .cursor_pointer()
+                                        .px_2p5()
+                                        .py_1()
+                                        .rounded(t_p.small_radius())
+                                        .bg(t_p.accent_soft)
+                                        .text_xs()
+                                        .font_weight(gpui::FontWeight::MEDIUM)
+                                        .text_color(t_p.accent)
+                                        .hover(|s| s.opacity(0.85))
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.run_ai_on_article(
+                                                article_clone.clone(),
+                                                AiActionKind::Summarize,
+                                                cx,
+                                            );
+                                        }))
+                                        .child("✦ AI Summary"),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .id(("post-open", id as usize))
+                                .cursor_pointer()
+                                .px_2p5()
+                                .py_1()
+                                .rounded(t_p.small_radius())
+                                .bg(t_p.bg_elevated)
+                                .text_xs()
+                                .text_color(t_p.fg)
+                                .hover(|s| s.bg(t_p.surface_hover).text_color(t_p.fg_bright))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.open_article_in_browser(&url, cx);
+                                }))
+                                .child("Open Original ↗"),
+                        ),
+                );
+
+            stream = stream.child(post_card);
+        }
+
+        div()
+            .id("post-stream-scroll")
+            .flex_1()
+            .h_full()
+            .overflow_y_scroll()
+            .track_scroll(&self.list_scroll)
+            .child(stream)
+            .into_any_element()
+    }
+
+    fn render_empty_articles_state(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let t = self.theme.clone();
+        div()
+            .flex()
+            .flex_col()
+            .items_center()
+            .justify_center()
+            .gap_3()
+            .p_10()
+            .h_full()
+            .child(div().text_2xl().text_color(t.fg_subtle).child("◎"))
+            .child(
+                div()
+                    .text_base()
+                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                    .text_color(t.fg_bright)
+                    .child(if self.refreshing {
+                        "Fetching fresh stories…"
+                    } else if !self.search_query.is_empty() {
+                        "No articles match your search"
+                    } else if self.unread_only || self.nav == NavTarget::Unread {
+                        "Inbox zero — all caught up!"
+                    } else {
+                        "No articles yet"
+                    }),
+            )
+            .child(
+                div()
+                    .text_sm()
+                    .text_color(t.fg_muted)
+                    .child("Press R to sync feeds or explore Discover & Catalog to add new sources."),
+            )
+            .child(
+                div()
+                    .flex()
+                    .gap_2()
+                    .pt_2()
+                    .child(
+                        div()
+                            .id("empty-refresh")
+                            .cursor_pointer()
+                            .px_3()
+                            .py_1p5()
+                            .rounded(t.small_radius())
+                            .bg(t.accent)
+                            .text_xs()
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .text_color(t.accent_fg)
+                            .on_click(cx.listener(|this, _, _, cx| this.refresh_all_feeds(cx)))
+                            .child("↻ Sync Feeds"),
+                    )
+                    .child(
+                        div()
+                            .id("empty-discover")
+                            .cursor_pointer()
+                            .px_3()
+                            .py_1p5()
+                            .rounded(t.small_radius())
+                            .bg(t.bg_elevated)
+                            .border_1()
+                            .border_color(t.border_subtle)
+                            .text_xs()
+                            .text_color(t.fg)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.select_nav(NavTarget::Discover, cx);
+                            }))
+                            .child("◎ Discover Catalog"),
+                    ),
+            )
+    }
+}

@@ -1,0 +1,23 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#1e2233"/>
+      <stop offset="100%" stop-color="#131520"/>
+    </linearGradient>
+    <linearGradient id="wave" x1="0" y1="1" x2="1" y2="0">
+      <stop offset="0%" stop-color="#7aa2f7"/>
+      <stop offset="100%" stop-color="#bb9af7"/>
+    </linearGradient>
+    <linearGradient id="spark" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#ffd60a"/>
+      <stop offset="100%" stop-color="#ff9e64"/>
+    </linearGradient>
+  </defs>
+  <rect x="8" y="8" width="112" height="112" rx="24" fill="url(#bg)" stroke="#7aa2f7" stroke-opacity="0.35" stroke-width="3"/>
+  <!-- RSS waves -->
+  <circle cx="38" cy="90" r="9.5" fill="url(#wave)"/>
+  <path d="M 32 62 A 34 34 0 0 1 66 96" fill="none" stroke="url(#wave)" stroke-width="10" stroke-linecap="round"/>
+  <path d="M 32 38 A 58 58 0 0 1 90 96" fill="none" stroke="url(#wave)" stroke-width="10" stroke-linecap="round"/>
+  <!-- AI Spark -->
+  <path d="M 92 24 L 96 34 L 106 38 L 96 42 L 92 52 L 88 42 L 78 38 L 88 34 Z" fill="url(#spark)"/>
+</svg>

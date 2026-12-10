@@ -1,0 +1,31 @@
+[package]
+name = "omafeed"
+version = "0.1.0"
+edition = "2024"
+description = "An Omarchy-native RSS reader built with GPUI, Feedly/Google Reader workflows, and Omarchy AI agents"
+license = "MIT"
+
+[dependencies]
+anyhow = "1"
+chrono = { version = "0.4", features = ["serde"] }
+dirs = "6"
+env_logger = "0.11"
+feed-rs = "2"
+gpui = "0.3.0"
+gpui_platform = { version = "0.3.0", features = ["wayland", "x11"] }
+log = "0.4"
+notify = "7"
+open = "5"
+quick-xml = "0.37"
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "gzip", "deflate", "blocking"] }
+rusqlite = { version = "0.32", features = ["bundled"] }
+scraper = "0.22"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+toml = "0.8"
+unicode-segmentation = "1"
+url = "2"
+
+[dev-dependencies]
+tempfile = "3"

@@ -1,0 +1,317 @@
+use std::collections::HashSet;
+use std::env;
+use std::process::ExitCode;
+
+use gpui::{
+    App, Bounds, TitlebarOptions, WindowBounds, WindowOptions, prelude::*, px, size,
+};
+use gpui_platform::application;
+use omafeed::agent::{discover_agents, populate_category_with_agent, search_feeds_with_agent};
+use omafeed::config::UserSettings;
+use omafeed::feeds::fetch_and_parse_feed;
+use omafeed::models::{NavTarget, PresentationMode};
+use omafeed::storage::Storage;
+use omafeed::ui::app::{ActiveModal, LaunchOptions, OmafeedApp, bind_app_keys};
+
+fn main() -> ExitCode {
+    env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("warn")).init();
+
+    let args: Vec<String> = env::args().skip(1).collect();
+    let mut opts = LaunchOptions::default();
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "-h" | "--help" | "help" => {
+                print_help();
+                return ExitCode::SUCCESS;
+            }
+            "-V" | "--version" | "version" => {
+                println!("omafeed {}", env!("CARGO_PKG_VERSION"));
+                return ExitCode::SUCCESS;
+            }
+            "agents" => return cli_agents(&args[i + 1..]),
+            "sync" => return cli_sync(&args[i + 1..]),
+            "discover" => return cli_discover(&args[i + 1..]),
+            "fill-catalog" => return cli_fill_catalog(&args[i + 1..]),
+            "export-opml" => return cli_export_opml(),
+            "open" => {}
+            "--discover" => opts.initial_nav = Some(NavTarget::Discover),
+            "--briefing" => opts.initial_nav = Some(NavTarget::AiBriefing),
+            "--settings" => opts.initial_modal = Some(ActiveModal::Settings),
+            "--shortcuts" => opts.initial_modal = Some(ActiveModal::Shortcuts),
+            "--view" => {
+                if let Some(mode) = args.get(i + 1).map(String::as_str) {
+                    opts.initial_view = match mode {
+                        "list" | "title" => Some(PresentationMode::TitleOnly),
+                        "magazine" => Some(PresentationMode::Magazine),
+                        "cards" | "card" => Some(PresentationMode::Cards),
+                        "post" | "full" => Some(PresentationMode::Post),
+                        _ => None,
+                    };
+                    i += 1;
+                }
+            }
+            other if other.starts_with('-') => {
+                eprintln!("Unknown option: {other}\nRun `omafeed --help` for usage.");
+                return ExitCode::from(2);
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+
+    run_gui(opts);
+    ExitCode::SUCCESS
+}
+
+fn print_help() {
+    println!(
+        "Omafeed {} — GPU-accelerated Omarchy RSS reader (GPUI)\n\n\
+Usage:\n  \
+  omafeed                              Launch the desktop RSS reader\n  \
+  omafeed open                         Launch the desktop RSS reader\n  \
+  omafeed agents [--json]              List detected Omarchy AI agents\n  \
+  omafeed sync [--json]                Refresh all subscribed feeds headlessly\n  \
+  omafeed discover <topic> [--json]    Search for feeds using your Omarchy agent\n  \
+  omafeed fill-catalog <cat> [--json]  Populate a catalog category using your Omarchy agent\n  \
+  omafeed export-opml                  Print subscriptions as OPML 2.0 XML\n  \
+  omafeed --version                    Print version\n  \
+  omafeed --help                       Print this help",
+        env!("CARGO_PKG_VERSION")
+    );
+}
+
+fn cli_agents(args: &[String]) -> ExitCode {
+    let as_json = args.iter().any(|a| a == "--json");
+    let agents = discover_agents();
+    if as_json {
+        let rows: Vec<serde_json::Value> = agents
+            .iter()
+            .map(|a| {
+                serde_json::json!({
+                    "id": a.id,
+                    "name": a.name,
+                    "binary": a.binary,
+                    "available": a.available,
+                    "is_omarchy_default": a.is_omarchy_default,
+                })
+            })
+            .collect();
+        println!("{}", serde_json::to_string_pretty(&rows).unwrap_or_default());
+    } else {
+        for a in agents {
+            let status = if a.is_omarchy_default && a.available {
+                "default, installed"
+            } else if a.available {
+                "installed"
+            } else {
+                "not installed"
+            };
+            println!("{:<12} {:<20} ({status})", a.id, a.name);
+        }
+    }
+    ExitCode::SUCCESS
+}
+
+fn cli_sync(args: &[String]) -> ExitCode {
+    let as_json = args.iter().any(|a| a == "--json");
+    let db = match Storage::open_default() {
+        Ok(db) => db,
+        Err(e) => {
+            eprintln!("error: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let _ = db.seed_defaults_if_first_run();
+    let feeds = db.list_feeds().unwrap_or_default();
+    let mut new_articles = 0usize;
+    let mut failures = 0usize;
+    for feed in &feeds {
+        match fetch_and_parse_feed(&feed.url) {
+            Ok(fetched) => {
+                let _ = db.record_feed_fetch_success(
+                    feed.id,
+                    Some(&fetched.title),
+                    Some(&fetched.site_url),
+                    Some(&fetched.description),
+                    fetched.icon_url.as_deref(),
+                );
+                if let Ok(n) = db.upsert_articles(feed.id, &fetched.articles) {
+                    new_articles += n;
+                }
+            }
+            Err(err) => {
+                failures += 1;
+                let _ = db.record_feed_fetch_error(feed.id, &err.to_string());
+            }
+        }
+    }
+    if as_json {
+        println!(
+            "{}",
+            serde_json::json!({
+                "feeds": feeds.len(),
+                "new_articles": new_articles,
+                "failures": failures,
+            })
+        );
+    } else {
+        println!(
+            "Synced {} feeds: {} new articles ({} failures)",
+            feeds.len(),
+            new_articles,
+            failures
+        );
+    }
+    ExitCode::SUCCESS
+}
+
+fn cli_discover(args: &[String]) -> ExitCode {
+    let as_json = args.iter().any(|a| a == "--json");
+    let topic: Vec<&str> = args
+        .iter()
+        .filter(|a| *a != "--json")
+        .map(String::as_str)
+        .collect();
+    let query = topic.join(" ");
+    if query.is_empty() {
+        eprintln!("Usage: omafeed discover <topic> [--json]");
+        return ExitCode::from(2);
+    }
+    let settings = UserSettings::load();
+    match search_feeds_with_agent(&settings, &query, 6) {
+        Ok((agent_id, entries)) => {
+            if let Ok(db) = Storage::open_default() {
+                let _ = db.upsert_catalog_entries(&entries);
+            }
+            if as_json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "agent": agent_id,
+                        "feeds": entries,
+                    }))
+                    .unwrap_or_default()
+                );
+            } else {
+                println!("Discovered {} feeds via {agent_id}:", entries.len());
+                for e in entries {
+                    println!(
+                        "- {} [{}] ({}) {}",
+                        e.title,
+                        e.category,
+                        if e.verified { "verified" } else { "unverified" },
+                        e.url
+                    );
+                }
+            }
+            ExitCode::SUCCESS
+        }
+        Err(err) => {
+            eprintln!("error: {err}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn cli_fill_catalog(args: &[String]) -> ExitCode {
+    let as_json = args.iter().any(|a| a == "--json");
+    let cat_parts: Vec<&str> = args
+        .iter()
+        .filter(|a| *a != "--json")
+        .map(String::as_str)
+        .collect();
+    let category = cat_parts.join(" ");
+    if category.is_empty() {
+        eprintln!("Usage: omafeed fill-catalog <category> [--json]");
+        return ExitCode::from(2);
+    }
+    let settings = UserSettings::load();
+    let db = match Storage::open_default() {
+        Ok(db) => db,
+        Err(e) => {
+            eprintln!("error: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let existing: HashSet<String> = db
+        .list_catalog(None, "")
+        .unwrap_or_default()
+        .into_iter()
+        .map(|e| e.url.trim_end_matches('/').to_lowercase())
+        .collect();
+
+    match populate_category_with_agent(
+        &settings,
+        &category,
+        &existing,
+        settings.catalog_feeds_per_category,
+    ) {
+        Ok((agent_id, entries)) => {
+            let added = db.upsert_catalog_entries(&entries).unwrap_or(0);
+            if as_json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "agent": agent_id,
+                        "category": category,
+                        "added": added,
+                        "feeds": entries,
+                    }))
+                    .unwrap_or_default()
+                );
+            } else {
+                println!("Added {added} new feeds to \"{category}\" via {agent_id}");
+            }
+            ExitCode::SUCCESS
+        }
+        Err(err) => {
+            eprintln!("error: {err}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn cli_export_opml() -> ExitCode {
+    match Storage::open_default().and_then(|db| db.export_opml()) {
+        Ok(xml) => {
+            println!("{xml}");
+            ExitCode::SUCCESS
+        }
+        Err(err) => {
+            eprintln!("error: {err}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn run_gui(opts: LaunchOptions) {
+    application().run(move |cx: &mut App| {
+        bind_app_keys(cx);
+        cx.on_window_closed(|cx, _| {
+            if cx.windows().is_empty() {
+                cx.quit();
+            }
+        })
+        .detach();
+
+        let bounds = Bounds::centered(None, size(px(1400.0), px(880.0)), cx);
+        cx.open_window(
+            WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(bounds)),
+                window_min_size: Some(size(px(960.0), px(620.0))),
+                titlebar: Some(TitlebarOptions {
+                    title: Some("Omafeed".into()),
+                    ..Default::default()
+                }),
+                app_id: Some("omafeed".into()),
+                ..Default::default()
+            },
+            move |window, cx| {
+                cx.activate(true);
+                cx.new(|cx| OmafeedApp::new(opts, window, cx))
+            },
+        )
+        .detach_and_log_err(cx);
+    });
+}

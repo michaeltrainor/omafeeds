@@ -1,0 +1,1563 @@
+use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex, mpsc};
+use std::time::Duration;
+
+use gpui::{
+    App, Context, Entity, FocusHandle, Focusable, KeyBinding, ScrollHandle, Window, actions, div,
+    prelude::*, px,
+};
+
+use crate::agent::{
+    discover_agents, populate_category_with_agent, resolve_active_agent, run_article_ai_action,
+    run_daily_digest, search_feeds_with_agent,
+};
+use crate::config::UserSettings;
+use crate::feeds::{CATALOG_CATEGORIES, discover_and_fetch_feed, fetch_and_parse_feed};
+use crate::images::{cached_path_for, fetch_image_cached};
+use crate::models::{
+    AgentInfo, AiActionKind, Article, CatalogEntry, DigestRecord, Feed, NavTarget,
+    PresentationMode, SmartCounts, SortOrder,
+};
+use crate::storage::Storage;
+use crate::theme::{OmarchyTheme, spawn_theme_watcher};
+use crate::ui::text_input::{TextInput, TextInputEvent, bind_text_input_keys};
+
+actions!(
+    omafeed,
+    [
+        NextArticle,
+        PrevArticle,
+        ToggleRead,
+        ToggleStar,
+        ToggleReadLater,
+        OpenExternal,
+        RefreshAll,
+        MarkAllRead,
+        FocusSearch,
+        OpenAddFeed,
+        OpenSettings,
+        ToggleShortcuts,
+        ViewTitleList,
+        ViewMagazine,
+        ViewCards,
+        ViewPost,
+        GoAllArticles,
+        GoUnread,
+        GoStarred,
+        GoDiscover,
+        GoBriefing,
+        AiSummarizeCurrent,
+        CloseOverlay,
+        QuitApp,
+    ]
+);
+
+pub fn bind_app_keys(cx: &mut App) {
+    bind_text_input_keys(cx);
+    cx.bind_keys([
+        KeyBinding::new("ctrl-q", QuitApp, None),
+        KeyBinding::new("escape", CloseOverlay, None),
+        KeyBinding::new("j", NextArticle, Some("Reader")),
+        KeyBinding::new("down", NextArticle, Some("Reader")),
+        KeyBinding::new("n", NextArticle, Some("Reader")),
+        KeyBinding::new("k", PrevArticle, Some("Reader")),
+        KeyBinding::new("up", PrevArticle, Some("Reader")),
+        KeyBinding::new("p", PrevArticle, Some("Reader")),
+        KeyBinding::new("m", ToggleRead, Some("Reader")),
+        KeyBinding::new("s", ToggleStar, Some("Reader")),
+        KeyBinding::new("l", ToggleReadLater, Some("Reader")),
+        KeyBinding::new("v", OpenExternal, Some("Reader")),
+        KeyBinding::new("r", RefreshAll, Some("Reader")),
+        KeyBinding::new("shift-a", MarkAllRead, Some("Reader")),
+        KeyBinding::new("/", FocusSearch, Some("Reader")),
+        KeyBinding::new("ctrl-f", FocusSearch, None),
+        KeyBinding::new("a", OpenAddFeed, Some("Reader")),
+        KeyBinding::new(",", OpenSettings, Some("Reader")),
+        KeyBinding::new("?", ToggleShortcuts, Some("Reader")),
+        KeyBinding::new("shift-/", ToggleShortcuts, Some("Reader")),
+        KeyBinding::new("1", ViewTitleList, Some("Reader")),
+        KeyBinding::new("2", ViewMagazine, Some("Reader")),
+        KeyBinding::new("3", ViewCards, Some("Reader")),
+        KeyBinding::new("4", ViewPost, Some("Reader")),
+        KeyBinding::new("g a", GoAllArticles, Some("Reader")),
+        KeyBinding::new("g u", GoUnread, Some("Reader")),
+        KeyBinding::new("g s", GoStarred, Some("Reader")),
+        KeyBinding::new("g d", GoDiscover, Some("Reader")),
+        KeyBinding::new("g b", GoBriefing, Some("Reader")),
+        KeyBinding::new("i", AiSummarizeCurrent, Some("Reader")),
+    ]);
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ActiveModal {
+    AddFeed,
+    Settings,
+    Shortcuts,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SettingsTab {
+    Agents,
+    Reading,
+    Data,
+    Appearance,
+}
+
+pub struct OmafeedApp {
+    pub focus_handle: FocusHandle,
+    pub storage: Arc<Mutex<Storage>>,
+    pub theme: OmarchyTheme,
+    pub settings: UserSettings,
+    pub agents: Vec<AgentInfo>,
+
+    pub nav: NavTarget,
+    pub view_mode: PresentationMode,
+    pub sort_order: SortOrder,
+    pub unread_only: bool,
+    pub search_query: String,
+
+    pub feeds: Vec<Feed>,
+    pub collapsed_categories: HashSet<String>,
+    pub articles: Vec<Article>,
+    pub selected_article_id: Option<i64>,
+    pub counts: SmartCounts,
+    pub subscribed_urls: HashSet<String>,
+
+    // Discover & Catalog
+    pub catalog_entries: Vec<CatalogEntry>,
+    pub catalog_categories: Vec<(String, usize)>,
+    pub selected_catalog_category: String,
+    pub agent_search_results: Vec<CatalogEntry>,
+    pub discover_busy: Option<String>,
+
+    // AI workflows
+    pub ai_busy: Option<String>,
+    pub ai_ephemeral_title: Option<String>,
+    pub ai_ephemeral_output: Option<String>,
+    pub ai_ephemeral_article_id: Option<i64>,
+    pub ai_ephemeral_agent: Option<String>,
+    pub digests: Vec<DigestRecord>,
+    pub selected_digest_id: Option<i64>,
+    pub digest_busy: bool,
+
+    // Cached local image paths (None = fetch in flight / unavailable)
+    pub image_paths: HashMap<String, Option<PathBuf>>,
+
+    // Modals & notifications
+    pub active_modal: Option<ActiveModal>,
+    pub settings_tab: SettingsTab,
+    pub refreshing: bool,
+    pub add_feed_busy: bool,
+    pub status_message: Option<String>,
+    pub error_message: Option<String>,
+
+    // Reusable TextInputs
+    pub search_input: Entity<TextInput>,
+    pub ai_ask_input: Entity<TextInput>,
+    pub discover_input: Entity<TextInput>,
+    pub add_feed_url_input: Entity<TextInput>,
+    pub add_feed_category_input: Entity<TextInput>,
+    pub custom_agent_input: Entity<TextInput>,
+    pub opml_path_input: Entity<TextInput>,
+
+    // Scroll handles
+    pub sidebar_scroll: ScrollHandle,
+    pub list_scroll: ScrollHandle,
+    pub reader_scroll: ScrollHandle,
+    pub discover_scroll: ScrollHandle,
+    pub digest_scroll: ScrollHandle,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct LaunchOptions {
+    pub initial_view: Option<PresentationMode>,
+    pub initial_nav: Option<NavTarget>,
+    pub initial_modal: Option<ActiveModal>,
+}
+
+impl OmafeedApp {
+    pub fn new(opts: LaunchOptions, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let storage = Storage::open_default().unwrap_or_else(|e| {
+            log::error!("Failed opening default SQLite DB ({e}), using in-memory fallback");
+            Storage::open_in_memory().expect("in-memory sqlite")
+        });
+        let first_run = storage.seed_defaults_if_first_run().unwrap_or(false);
+        let storage = Arc::new(Mutex::new(storage));
+
+        let theme = OmarchyTheme::load_live();
+        let settings = UserSettings::load();
+        let agents = discover_agents();
+
+        let make_input = |placeholder: &'static str, cx: &mut Context<Self>| {
+            let t = theme.clone();
+            cx.new(|cx| {
+                let mut input = TextInput::new(placeholder, cx);
+                input.apply_theme(&t);
+                input
+            })
+        };
+
+        let search_input = make_input("Search articles (/)…", cx);
+        let ai_ask_input = make_input("Ask Omarchy agent about this article…", cx);
+        let discover_input = make_input("Search topic with agent or paste website / RSS URL…", cx);
+        let add_feed_url_input = make_input("https://example.com or RSS/Atom URL…", cx);
+        let add_feed_category_input = make_input("Category (e.g. Tech & Engineering)", cx);
+        let custom_agent_input = make_input("e.g. my-agent --prompt {prompt}", cx);
+        let opml_path_input = make_input("~/Downloads/subscriptions.opml", cx);
+
+        if !settings.custom_agent_command.is_empty() {
+            let cmd = settings.custom_agent_command.clone();
+            custom_agent_input.update(cx, |input, cx| input.set_text(cmd, cx));
+        }
+
+        // Subscribe to TextInput events.
+        cx.subscribe_in(&search_input, window, |this, _, event, window, cx| {
+            match event {
+                TextInputEvent::Changed(q) | TextInputEvent::Submit(q) => {
+                    this.search_query = q.clone();
+                    this.reload_articles(cx);
+                }
+                TextInputEvent::Escape => {
+                    this.focus_handle.focus(window, cx);
+                }
+            }
+        })
+        .detach();
+
+        cx.subscribe_in(&ai_ask_input, window, |this, _, event, window, cx| {
+            match event {
+                TextInputEvent::Submit(q) => {
+                    let trimmed = q.trim().to_string();
+                    if !trimmed.is_empty() {
+                        this.run_ai_on_selected(AiActionKind::Ask(trimmed), cx);
+                        this.ai_ask_input.update(cx, |inp, cx| inp.clear(window, cx));
+                    }
+                }
+                TextInputEvent::Escape => {
+                    this.focus_handle.focus(window, cx);
+                }
+                TextInputEvent::Changed(_) => {}
+            }
+        })
+        .detach();
+
+        cx.subscribe_in(&discover_input, window, |this, _, event, window, cx| {
+            match event {
+                TextInputEvent::Submit(q) => {
+                    let trimmed = q.trim().to_string();
+                    if !trimmed.is_empty() {
+                        this.search_discover_with_agent(trimmed, cx);
+                    }
+                }
+                TextInputEvent::Escape => {
+                    this.focus_handle.focus(window, cx);
+                }
+                TextInputEvent::Changed(_) => {
+                    this.reload_catalog(cx);
+                }
+            }
+        })
+        .detach();
+
+        cx.subscribe_in(&add_feed_url_input, window, |this, _, event, window, cx| {
+            match event {
+                TextInputEvent::Submit(_) => {
+                    this.submit_add_feed(cx);
+                }
+                TextInputEvent::Escape => {
+                    this.active_modal = None;
+                    this.focus_handle.focus(window, cx);
+                    cx.notify();
+                }
+                TextInputEvent::Changed(_) => {}
+            }
+        })
+        .detach();
+
+        cx.subscribe_in(&add_feed_category_input, window, |this, _, event, window, cx| {
+            match event {
+                TextInputEvent::Submit(_) => {
+                    this.submit_add_feed(cx);
+                }
+                TextInputEvent::Escape => {
+                    this.active_modal = None;
+                    this.focus_handle.focus(window, cx);
+                    cx.notify();
+                }
+                TextInputEvent::Changed(_) => {}
+            }
+        })
+        .detach();
+
+        cx.subscribe_in(&custom_agent_input, window, |this, _, event, _window, cx| {
+            if let TextInputEvent::Changed(val) | TextInputEvent::Submit(val) = event {
+                this.settings.custom_agent_command = val.clone();
+                let _ = this.settings.save();
+                cx.notify();
+            }
+        })
+        .detach();
+
+        cx.subscribe_in(&opml_path_input, window, |this, _, event, _window, cx| {
+            if let TextInputEvent::Submit(val) = event {
+                this.import_opml_from_path(val.trim(), cx);
+            }
+        })
+        .detach();
+
+        let focus_handle = cx.focus_handle();
+        focus_handle.focus(window, cx);
+
+        let mut app = Self {
+            focus_handle,
+            storage,
+            theme,
+            view_mode: opts.initial_view.unwrap_or(settings.default_view),
+            sort_order: settings.sort_order,
+            unread_only: settings.unread_only_default,
+            settings,
+            agents,
+            nav: opts.initial_nav.unwrap_or(NavTarget::AllArticles),
+            search_query: String::new(),
+            feeds: Vec::new(),
+            collapsed_categories: HashSet::new(),
+            articles: Vec::new(),
+            selected_article_id: None,
+            counts: SmartCounts::default(),
+            subscribed_urls: HashSet::new(),
+            catalog_entries: Vec::new(),
+            catalog_categories: Vec::new(),
+            selected_catalog_category: "All".into(),
+            agent_search_results: Vec::new(),
+            discover_busy: None,
+            ai_busy: None,
+            ai_ephemeral_title: None,
+            ai_ephemeral_output: None,
+            ai_ephemeral_article_id: None,
+            ai_ephemeral_agent: None,
+            digests: Vec::new(),
+            selected_digest_id: None,
+            digest_busy: false,
+            image_paths: HashMap::new(),
+            active_modal: opts.initial_modal,
+            settings_tab: SettingsTab::Agents,
+            refreshing: false,
+            add_feed_busy: false,
+            status_message: None,
+            error_message: None,
+            search_input,
+            ai_ask_input,
+            discover_input,
+            add_feed_url_input,
+            add_feed_category_input,
+            custom_agent_input,
+            opml_path_input,
+            sidebar_scroll: ScrollHandle::new(),
+            list_scroll: ScrollHandle::new(),
+            reader_scroll: ScrollHandle::new(),
+            discover_scroll: ScrollHandle::new(),
+            digest_scroll: ScrollHandle::new(),
+        };
+
+        app.reload_all_from_db(cx);
+        app.start_theme_watcher(cx);
+        app.start_auto_refresh_loop(cx);
+
+        // Fetch starter feeds automatically on first launch or if database has no articles yet.
+        if first_run || app.counts.all == 0 {
+            app.refresh_all_feeds(cx);
+        }
+
+        app
+    }
+
+    pub fn active_agent_label(&self) -> String {
+        match resolve_active_agent(&self.settings) {
+            Ok((id, _)) => id,
+            Err(_) => "none".into(),
+        }
+    }
+
+    pub fn selected_article(&self) -> Option<&Article> {
+        let id = self.selected_article_id?;
+        self.articles.iter().find(|a| a.id == id)
+    }
+
+    fn apply_theme_to_inputs(&self, cx: &mut Context<Self>) {
+        let t = self.theme.clone();
+        for inp in [
+            &self.search_input,
+            &self.ai_ask_input,
+            &self.discover_input,
+            &self.add_feed_url_input,
+            &self.add_feed_category_input,
+            &self.custom_agent_input,
+            &self.opml_path_input,
+        ] {
+            inp.update(cx, |input, cx| {
+                input.apply_theme(&t);
+                cx.notify();
+            });
+        }
+    }
+
+    fn start_theme_watcher(&self, cx: &mut Context<Self>) {
+        let (tx, rx) = mpsc::channel::<OmarchyTheme>();
+        spawn_theme_watcher(tx);
+        let rx = Arc::new(Mutex::new(rx));
+
+        cx.spawn(async move |this, cx| {
+            loop {
+                let rx_clone = rx.clone();
+                let next_theme = cx
+                    .background_executor()
+                    .spawn(async move {
+                        let guard = rx_clone.lock().ok()?;
+                        guard.recv().ok()
+                    })
+                    .await;
+
+                let Some(new_theme) = next_theme else {
+                    break;
+                };
+
+                let updated = this.update(cx, |app, cx| {
+                    app.theme = new_theme;
+                    app.apply_theme_to_inputs(cx);
+                    cx.notify();
+                });
+                if updated.is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    fn start_auto_refresh_loop(&self, cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| {
+            loop {
+                let mins = this
+                    .read_with(cx, |app, _| app.settings.refresh_interval_minutes)
+                    .unwrap_or(0);
+                let sleep_secs = if mins == 0 { 60 } else { u64::from(mins) * 60 };
+                cx.background_executor()
+                    .timer(Duration::from_secs(sleep_secs))
+                    .await;
+                let should_refresh = this
+                    .read_with(cx, |app, _| {
+                        app.settings.refresh_interval_minutes > 0 && !app.refreshing
+                    })
+                    .unwrap_or(false);
+                if should_refresh {
+                    let _ = this.update(cx, |app, cx| {
+                        app.refresh_all_feeds(cx);
+                    });
+                }
+            }
+        })
+        .detach();
+    }
+
+    pub fn reload_all_from_db(&mut self, cx: &mut Context<Self>) {
+        if let Ok(db) = self.storage.lock() {
+            self.feeds = db.list_feeds().unwrap_or_default();
+            self.counts = db.smart_counts().unwrap_or_default();
+            self.subscribed_urls = db.subscribed_urls().unwrap_or_default();
+            self.digests = db.list_digests(15).unwrap_or_default();
+            if self.selected_digest_id.is_none() {
+                self.selected_digest_id = self.digests.first().map(|d| d.id);
+            }
+        }
+        self.reload_articles(cx);
+        self.reload_catalog(cx);
+    }
+
+    pub fn reload_articles(&mut self, cx: &mut Context<Self>) {
+        if let Ok(db) = self.storage.lock() {
+            self.articles = db
+                .query_articles(
+                    &self.nav,
+                    self.unread_only,
+                    &self.search_query,
+                    self.sort_order,
+                    250,
+                )
+                .unwrap_or_default();
+            self.counts = db.smart_counts().unwrap_or_default();
+            self.feeds = db.list_feeds().unwrap_or_default();
+        }
+
+        // Preserve selection if still visible; in split views pick the first article automatically.
+        let still_present = self
+            .selected_article_id
+            .is_some_and(|id| self.articles.iter().any(|a| a.id == id));
+        if !still_present {
+            self.selected_article_id = if matches!(
+                self.view_mode,
+                PresentationMode::TitleOnly | PresentationMode::Magazine
+            ) {
+                self.articles.first().map(|a| a.id)
+            } else {
+                None
+            };
+        }
+
+        if self.settings.show_thumbnails {
+            self.prefetch_visible_images(cx);
+        }
+        cx.notify();
+    }
+
+    pub fn reload_catalog(&mut self, cx: &mut Context<Self>) {
+        let filter_query = self.discover_input.read(cx).text();
+        if let Ok(db) = self.storage.lock() {
+            self.catalog_categories = db.list_catalog_categories().unwrap_or_default();
+            let cat = if self.selected_catalog_category == "All" {
+                None
+            } else {
+                Some(self.selected_catalog_category.as_str())
+            };
+            self.catalog_entries = db.list_catalog(cat, &filter_query).unwrap_or_default();
+            self.subscribed_urls = db.subscribed_urls().unwrap_or_default();
+        }
+        cx.notify();
+    }
+
+    pub fn prefetch_visible_images(&mut self, cx: &mut Context<Self>) {
+        let mut to_fetch = Vec::new();
+        for article in self.articles.iter().take(40) {
+            if let Some(url) = &article.image_url {
+                if self.image_paths.contains_key(url) {
+                    continue;
+                }
+                if let Some(cached) = cached_path_for(url) {
+                    self.image_paths.insert(url.clone(), Some(cached));
+                } else {
+                    self.image_paths.insert(url.clone(), None);
+                    to_fetch.push(url.clone());
+                }
+            }
+        }
+        if to_fetch.is_empty() {
+            return;
+        }
+        cx.spawn(async move |this, cx| {
+            for url in to_fetch {
+                let url_for_bg = url.clone();
+                let path = cx
+                    .background_executor()
+                    .spawn(async move { fetch_image_cached(&url_for_bg) })
+                    .await;
+                if let Some(p) = path {
+                    let _ = this.update(cx, |app, cx| {
+                        app.image_paths.insert(url, Some(p));
+                        cx.notify();
+                    });
+                }
+            }
+        })
+        .detach();
+    }
+
+    pub fn select_nav(&mut self, target: NavTarget, cx: &mut Context<Self>) {
+        self.nav = target;
+        self.error_message = None;
+        self.selected_article_id = None;
+        self.reload_articles(cx);
+        if self.nav == NavTarget::Discover {
+            self.reload_catalog(cx);
+        }
+    }
+
+    pub fn set_view_mode(&mut self, mode: PresentationMode, cx: &mut Context<Self>) {
+        self.view_mode = mode;
+        self.settings.default_view = mode;
+        let _ = self.settings.save();
+        if matches!(mode, PresentationMode::TitleOnly | PresentationMode::Magazine)
+            && self.selected_article_id.is_none()
+        {
+            self.selected_article_id = self.articles.first().map(|a| a.id);
+        } else if mode == PresentationMode::Cards {
+            self.selected_article_id = None;
+        }
+        cx.notify();
+    }
+
+    pub fn select_article(&mut self, article_id: i64, cx: &mut Context<Self>) {
+        self.selected_article_id = Some(article_id);
+        if self.settings.mark_read_on_open
+            && let Some(idx) = self.articles.iter().position(|a| a.id == article_id)
+            && !self.articles[idx].is_read
+        {
+            self.articles[idx].is_read = true;
+            if let Ok(db) = self.storage.lock() {
+                let _ = db.set_article_read(article_id, true);
+                self.counts = db.smart_counts().unwrap_or_default();
+                self.feeds = db.list_feeds().unwrap_or_default();
+            }
+        }
+        cx.notify();
+    }
+
+    pub fn toggle_read_for(&mut self, article_id: i64, cx: &mut Context<Self>) {
+        if let Some(idx) = self.articles.iter().position(|a| a.id == article_id) {
+            let next = !self.articles[idx].is_read;
+            self.articles[idx].is_read = next;
+            if let Ok(db) = self.storage.lock() {
+                let _ = db.set_article_read(article_id, next);
+                self.counts = db.smart_counts().unwrap_or_default();
+                self.feeds = db.list_feeds().unwrap_or_default();
+            }
+            cx.notify();
+        }
+    }
+
+    pub fn toggle_star_for(&mut self, article_id: i64, cx: &mut Context<Self>) {
+        if let Ok(db) = self.storage.lock()
+            && let Ok(starred) = db.toggle_article_starred(article_id)
+        {
+            if let Some(a) = self.articles.iter_mut().find(|a| a.id == article_id) {
+                a.is_starred = starred;
+            }
+            self.counts = db.smart_counts().unwrap_or_default();
+            cx.notify();
+        }
+    }
+
+    pub fn toggle_read_later_for(&mut self, article_id: i64, cx: &mut Context<Self>) {
+        if let Ok(db) = self.storage.lock()
+            && let Ok(saved) = db.toggle_article_read_later(article_id)
+        {
+            if let Some(a) = self.articles.iter_mut().find(|a| a.id == article_id) {
+                a.is_read_later = saved;
+            }
+            self.counts = db.smart_counts().unwrap_or_default();
+            cx.notify();
+        }
+    }
+
+    pub fn open_article_in_browser(&mut self, url: &str, cx: &mut Context<Self>) {
+        if let Err(err) = open::that(url) {
+            self.error_message = Some(format!("Could not open browser: {err}"));
+            cx.notify();
+        }
+    }
+
+    pub fn mark_all_current_read(&mut self, cx: &mut Context<Self>) {
+        if let Ok(db) = self.storage.lock()
+            && let Ok(changed) = db.mark_all_read(&self.nav)
+        {
+            self.status_message = Some(format!("Marked {changed} articles as read"));
+        }
+        self.reload_articles(cx);
+    }
+
+    pub fn delete_feed(&mut self, feed_id: i64, cx: &mut Context<Self>) {
+        if let Ok(db) = self.storage.lock() {
+            let _ = db.delete_feed(feed_id);
+        }
+        if self.nav == NavTarget::Feed(feed_id) {
+            self.nav = NavTarget::AllArticles;
+        }
+        self.status_message = Some("Unsubscribed from feed".into());
+        self.reload_all_from_db(cx);
+    }
+
+    pub fn refresh_all_feeds(&mut self, cx: &mut Context<Self>) {
+        if self.refreshing {
+            return;
+        }
+        let feeds_snapshot = self.feeds.clone();
+        if feeds_snapshot.is_empty() {
+            self.status_message = Some("No subscribed feeds to refresh".into());
+            cx.notify();
+            return;
+        }
+
+        self.refreshing = true;
+        self.error_message = None;
+        self.status_message = Some(format!("Refreshing {} feeds…", feeds_snapshot.len()));
+        cx.notify();
+
+        let storage = self.storage.clone();
+        cx.spawn(async move |this, cx| {
+            let summary = cx
+                .background_executor()
+                .spawn(async move {
+                    let mut new_articles = 0usize;
+                    let mut failures = 0usize;
+                    let total = feeds_snapshot.len();
+
+                    for feed in feeds_snapshot {
+                        match fetch_and_parse_feed(&feed.url) {
+                            Ok(fetched) => {
+                                if let Ok(db) = storage.lock() {
+                                    let _ = db.record_feed_fetch_success(
+                                        feed.id,
+                                        Some(&fetched.title),
+                                        Some(&fetched.site_url),
+                                        Some(&fetched.description),
+                                        fetched.icon_url.as_deref(),
+                                    );
+                                    if let Ok(added) = db.upsert_articles(feed.id, &fetched.articles)
+                                    {
+                                        new_articles += added;
+                                    }
+                                }
+                            }
+                            Err(err) => {
+                                failures += 1;
+                                if let Ok(db) = storage.lock() {
+                                    let _ = db.record_feed_fetch_error(feed.id, &err.to_string());
+                                }
+                            }
+                        }
+                    }
+                    (total, new_articles, failures)
+                })
+                .await;
+
+            let _ = this.update(cx, |app, cx| {
+                app.refreshing = false;
+                let (total, new_articles, failures) = summary;
+                app.status_message = Some(if failures == 0 {
+                    format!("Synced {total} feeds · {new_articles} new articles")
+                } else {
+                    format!(
+                        "Synced {total} feeds · {new_articles} new · {failures} failed"
+                    )
+                });
+                app.reload_all_from_db(cx);
+            });
+        })
+        .detach();
+    }
+
+    pub fn submit_add_feed(&mut self, cx: &mut Context<Self>) {
+        if self.add_feed_busy {
+            return;
+        }
+        let raw_url = self.add_feed_url_input.read(cx).text().trim().to_string();
+        let raw_cat = self
+            .add_feed_category_input
+            .read(cx)
+            .text()
+            .trim()
+            .to_string();
+        if raw_url.is_empty() {
+            self.error_message = Some("Enter a feed or website URL".into());
+            cx.notify();
+            return;
+        }
+        let category = if raw_cat.is_empty() {
+            "General".into()
+        } else {
+            raw_cat
+        };
+
+        self.add_feed_busy = true;
+        self.error_message = None;
+        self.status_message = Some(format!("Discovering feed at {raw_url}…"));
+        cx.notify();
+
+        let storage = self.storage.clone();
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    let fetched = discover_and_fetch_feed(&raw_url)?;
+                    let db = storage
+                        .lock()
+                        .map_err(|_| anyhow::anyhow!("database lock poisoned"))?;
+                    let feed_id = db.add_feed(
+                        &fetched.title,
+                        &fetched.url,
+                        &fetched.site_url,
+                        &category,
+                        &fetched.description,
+                        fetched.icon_url.as_deref(),
+                    )?;
+                    let added = db.upsert_articles(feed_id, &fetched.articles)?;
+                    let _ = db.record_feed_fetch_success(
+                        feed_id,
+                        Some(&fetched.title),
+                        Some(&fetched.site_url),
+                        Some(&fetched.description),
+                        fetched.icon_url.as_deref(),
+                    );
+                    Ok::<(i64, String, usize), anyhow::Error>((feed_id, fetched.title, added))
+                })
+                .await;
+
+            let _ = this.update(cx, |app, cx| {
+                app.add_feed_busy = false;
+                match result {
+                    Ok((feed_id, title, added)) => {
+                        app.active_modal = None;
+                        app.nav = NavTarget::Feed(feed_id);
+                        app.status_message =
+                            Some(format!("Subscribed to {title} ({added} articles)"));
+                        app.error_message = None;
+                        app.reload_all_from_db(cx);
+                    }
+                    Err(err) => {
+                        app.error_message = Some(err.to_string());
+                        cx.notify();
+                    }
+                }
+            });
+        })
+        .detach();
+    }
+
+    pub fn subscribe_catalog_entry(&mut self, entry: CatalogEntry, cx: &mut Context<Self>) {
+        let storage = self.storage.clone();
+        self.status_message = Some(format!("Subscribing to {}…", entry.title));
+        cx.notify();
+
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    let fetched = discover_and_fetch_feed(&entry.url);
+                    let db = storage
+                        .lock()
+                        .map_err(|_| anyhow::anyhow!("database lock poisoned"))?;
+                    match fetched {
+                        Ok(f) => {
+                            let id = db.add_feed(
+                                if entry.title.is_empty() {
+                                    &f.title
+                                } else {
+                                    &entry.title
+                                },
+                                &f.url,
+                                if f.site_url.is_empty() {
+                                    &entry.site_url
+                                } else {
+                                    &f.site_url
+                                },
+                                &entry.category,
+                                if f.description.is_empty() {
+                                    &entry.description
+                                } else {
+                                    &f.description
+                                },
+                                f.icon_url.as_deref(),
+                            )?;
+                            let added = db.upsert_articles(id, &f.articles)?;
+                            let _ = db.record_feed_fetch_success(id, None, None, None, None);
+                            Ok::<(String, usize), anyhow::Error>((entry.title, added))
+                        }
+                        Err(err) => {
+                            // Still allow adding the feed if offline, recording error transparently.
+                            let id = db.add_feed(
+                                &entry.title,
+                                &entry.url,
+                                &entry.site_url,
+                                &entry.category,
+                                &entry.description,
+                                None,
+                            )?;
+                            let _ = db.record_feed_fetch_error(id, &err.to_string());
+                            Ok((entry.title, 0))
+                        }
+                    }
+                })
+                .await;
+
+            let _ = this.update(cx, |app, cx| {
+                match result {
+                    Ok((title, added)) => {
+                        app.status_message =
+                            Some(format!("Subscribed to {title} ({added} articles fetched)"));
+                        app.error_message = None;
+                    }
+                    Err(err) => {
+                        app.error_message = Some(format!("Subscribe failed: {err}"));
+                    }
+                }
+                app.reload_all_from_db(cx);
+            });
+        })
+        .detach();
+    }
+
+    pub fn run_ai_on_selected(&mut self, action: AiActionKind, cx: &mut Context<Self>) {
+        if self.ai_busy.is_some() {
+            return;
+        }
+        let Some(article) = self.selected_article().cloned() else {
+            self.error_message = Some("Select an article first".into());
+            cx.notify();
+            return;
+        };
+        self.run_ai_on_article(article, action, cx);
+    }
+
+    pub fn run_ai_on_article(
+        &mut self,
+        article: Article,
+        action: AiActionKind,
+        cx: &mut Context<Self>,
+    ) {
+        if self.ai_busy.is_some() {
+            return;
+        }
+        let settings = self.settings.clone();
+        let storage = self.storage.clone();
+        let agent_label = self.active_agent_label();
+        self.ai_busy = Some(format!("Running {} ({})…", action.label(), agent_label));
+        self.error_message = None;
+        cx.notify();
+
+        let article_id = article.id;
+        let action_for_ui = action.clone();
+
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move { run_article_ai_action(&settings, &article, &action) })
+                .await;
+
+            let _ = this.update(cx, |app, cx| {
+                app.ai_busy = None;
+                match result {
+                    Ok((agent_id, text)) => {
+                        match &action_for_ui {
+                            AiActionKind::Summarize => {
+                                if let Ok(db) = storage.lock() {
+                                    let _ = db.save_article_ai_summary(article_id, &text);
+                                }
+                                if let Some(a) =
+                                    app.articles.iter_mut().find(|a| a.id == article_id)
+                                {
+                                    a.ai_summary = Some(text.clone());
+                                }
+                            }
+                            AiActionKind::KeyTakeaways => {
+                                if let Ok(db) = storage.lock() {
+                                    let _ = db.save_article_ai_takeaways(article_id, &text);
+                                }
+                                if let Some(a) =
+                                    app.articles.iter_mut().find(|a| a.id == article_id)
+                                {
+                                    a.ai_takeaways = Some(text.clone());
+                                }
+                            }
+                            AiActionKind::ExplainAndCritique | AiActionKind::Ask(_) => {
+                                app.ai_ephemeral_article_id = Some(article_id);
+                                app.ai_ephemeral_title = Some(action_for_ui.label());
+                                app.ai_ephemeral_output = Some(text);
+                                app.ai_ephemeral_agent = Some(agent_id.clone());
+                            }
+                        }
+                        app.status_message = Some(format!("Completed via Omarchy agent: {agent_id}"));
+                    }
+                    Err(err) => {
+                        app.error_message = Some(err.to_string());
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub fn generate_daily_briefing(&mut self, cx: &mut Context<Self>) {
+        if self.digest_busy {
+            return;
+        }
+        let settings = self.settings.clone();
+        let storage = self.storage.clone();
+        let articles = if let Ok(db) = self.storage.lock() {
+            let unread = db
+                .query_articles(&NavTarget::Unread, true, "", SortOrder::NewestFirst, 25)
+                .unwrap_or_default();
+            if unread.len() >= 3 {
+                unread
+            } else {
+                db.query_articles(&NavTarget::AllArticles, false, "", SortOrder::NewestFirst, 25)
+                    .unwrap_or_default()
+            }
+        } else {
+            Vec::new()
+        };
+
+        if articles.is_empty() {
+            self.error_message =
+                Some("No articles yet. Refresh your feeds first, then generate a briefing.".into());
+            cx.notify();
+            return;
+        }
+
+        self.digest_busy = true;
+        self.error_message = None;
+        self.status_message = Some(format!(
+            "Building AI Daily Briefing with {}…",
+            self.active_agent_label()
+        ));
+        cx.notify();
+
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    let (agent_id, text) = run_daily_digest(&settings, &articles)?;
+                    let title = format!(
+                        "Daily Briefing · {}",
+                        chrono::Local::now().format("%b %d, %H:%M")
+                    );
+                    let db = storage
+                        .lock()
+                        .map_err(|_| anyhow::anyhow!("database lock poisoned"))?;
+                    let record = db.save_digest(&title, &text, &agent_id)?;
+                    Ok::<DigestRecord, anyhow::Error>(record)
+                })
+                .await;
+
+            let _ = this.update(cx, |app, cx| {
+                app.digest_busy = false;
+                match result {
+                    Ok(record) => {
+                        app.selected_digest_id = Some(record.id);
+                        app.status_message = Some(format!(
+                            "Daily Briefing generated by {}",
+                            record.agent_name
+                        ));
+                        app.reload_all_from_db(cx);
+                    }
+                    Err(err) => {
+                        app.error_message = Some(err.to_string());
+                        cx.notify();
+                    }
+                }
+            });
+        })
+        .detach();
+    }
+
+    pub fn search_discover_with_agent(&mut self, query: String, cx: &mut Context<Self>) {
+        if self.discover_busy.is_some() {
+            return;
+        }
+        let settings = self.settings.clone();
+        let storage = self.storage.clone();
+        let agent_label = self.active_agent_label();
+
+        self.discover_busy = Some(format!("Searching feeds for \"{query}\" with {agent_label}…"));
+        self.error_message = None;
+        cx.notify();
+
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    let (agent_id, entries) = search_feeds_with_agent(&settings, &query, 6)?;
+                    if let Ok(db) = storage.lock() {
+                        let _ = db.upsert_catalog_entries(&entries);
+                    }
+                    Ok::<(String, Vec<CatalogEntry>), anyhow::Error>((agent_id, entries))
+                })
+                .await;
+
+            let _ = this.update(cx, |app, cx| {
+                app.discover_busy = None;
+                match result {
+                    Ok((agent_id, entries)) => {
+                        let count = entries.len();
+                        app.agent_search_results = entries;
+                        app.status_message = Some(format!(
+                            "Found {count} feeds with Omarchy agent {agent_id} and added them to your catalog"
+                        ));
+                        app.reload_catalog(cx);
+                    }
+                    Err(err) => {
+                        app.error_message = Some(err.to_string());
+                        cx.notify();
+                    }
+                }
+            });
+        })
+        .detach();
+    }
+
+    pub fn fill_category_with_agent(&mut self, category: String, cx: &mut Context<Self>) {
+        if self.discover_busy.is_some() {
+            return;
+        }
+        let settings = self.settings.clone();
+        let storage = self.storage.clone();
+        let agent_label = self.active_agent_label();
+        let per_cat = settings.catalog_feeds_per_category.clamp(3, 12);
+
+        self.discover_busy = Some(format!(
+            "Curating {per_cat} feeds for \"{category}\" with {agent_label}…"
+        ));
+        self.error_message = None;
+        cx.notify();
+
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    let existing: HashSet<String> = storage
+                        .lock()
+                        .ok()
+                        .and_then(|db| db.list_catalog(None, "").ok())
+                        .unwrap_or_default()
+                        .into_iter()
+                        .map(|e| e.url.trim_end_matches('/').to_lowercase())
+                        .collect();
+
+                    let (agent_id, entries) =
+                        populate_category_with_agent(&settings, &category, &existing, per_cat)?;
+                    let inserted = if let Ok(db) = storage.lock() {
+                        db.upsert_catalog_entries(&entries).unwrap_or(0)
+                    } else {
+                        0
+                    };
+                    Ok::<(String, usize, usize), anyhow::Error>((agent_id, entries.len(), inserted))
+                })
+                .await;
+
+            let _ = this.update(cx, |app, cx| {
+                app.discover_busy = None;
+                match result {
+                    Ok((agent_id, found, inserted)) => {
+                        app.status_message = Some(format!(
+                            "Agent {agent_id} curated {found} feeds ({inserted} new added to catalog)"
+                        ));
+                        app.reload_catalog(cx);
+                    }
+                    Err(err) => {
+                        app.error_message = Some(err.to_string());
+                        cx.notify();
+                    }
+                }
+            });
+        })
+        .detach();
+    }
+
+    pub fn fill_entire_catalog_with_agent(&mut self, cx: &mut Context<Self>) {
+        if self.discover_busy.is_some() {
+            return;
+        }
+        let settings = self.settings.clone();
+        let storage = self.storage.clone();
+        let agent_label = self.active_agent_label();
+        let categories: Vec<String> = CATALOG_CATEGORIES.iter().map(|s| (*s).to_string()).collect();
+        let per_cat = settings.catalog_feeds_per_category.clamp(3, 8);
+
+        self.discover_busy = Some(format!(
+            "Populating {} categories with {}…",
+            categories.len(),
+            agent_label
+        ));
+        self.error_message = None;
+        cx.notify();
+
+        cx.spawn(async move |this, cx| {
+            let mut total_added = 0usize;
+            let mut completed = 0usize;
+            let total_cats = categories.len();
+
+            for category in categories {
+                let _ = this.update(cx, |app, cx| {
+                    app.discover_busy = Some(format!(
+                        "Populating catalog ({}/{total_cats}): {category}…",
+                        completed + 1
+                    ));
+                    cx.notify();
+                });
+
+                let s_clone = settings.clone();
+                let st_clone = storage.clone();
+                let cat_clone = category.clone();
+
+                let step_res = cx
+                    .background_executor()
+                    .spawn(async move {
+                        let existing: HashSet<String> = st_clone
+                            .lock()
+                            .ok()
+                            .and_then(|db| db.list_catalog(None, "").ok())
+                            .unwrap_or_default()
+                            .into_iter()
+                            .map(|e| e.url.trim_end_matches('/').to_lowercase())
+                            .collect();
+                        let (_agent, entries) =
+                            populate_category_with_agent(&s_clone, &cat_clone, &existing, per_cat)?;
+                        let inserted = if let Ok(db) = st_clone.lock() {
+                            db.upsert_catalog_entries(&entries).unwrap_or(0)
+                        } else {
+                            0
+                        };
+                        Ok::<usize, anyhow::Error>(inserted)
+                    })
+                    .await;
+
+                completed += 1;
+                match step_res {
+                    Ok(added) => {
+                        total_added += added;
+                        let _ = this.update(cx, |app, cx| app.reload_catalog(cx));
+                    }
+                    Err(err) => {
+                        let _ = this.update(cx, |app, cx| {
+                            app.discover_busy = None;
+                            app.error_message = Some(format!("Stopped at {category}: {err}"));
+                            cx.notify();
+                        });
+                        return;
+                    }
+                }
+            }
+
+            let _ = this.update(cx, |app, cx| {
+                app.discover_busy = None;
+                app.status_message = Some(format!(
+                    "Populated {total_cats} catalog categories · {total_added} new feeds added"
+                ));
+                app.reload_catalog(cx);
+            });
+        })
+        .detach();
+    }
+
+    pub fn export_opml_to_downloads(&mut self, cx: &mut Context<Self>) {
+        let dir = dirs::download_dir().unwrap_or_else(|| dirs::home_dir().unwrap_or_default());
+        let path = dir.join("omafeed-subscriptions.opml");
+        let xml = match self.storage.lock() {
+            Ok(db) => db.export_opml(),
+            Err(_) => Err(anyhow::anyhow!("database lock error")),
+        };
+        match xml {
+            Ok(content) => {
+                let tmp = path.with_extension("opml.tmp");
+                match std::fs::write(&tmp, content).and_then(|_| std::fs::rename(&tmp, &path)) {
+                    Ok(()) => {
+                        self.status_message = Some(format!("Exported OPML to {}", path.display()));
+                        self.error_message = None;
+                    }
+                    Err(err) => {
+                        self.error_message = Some(format!("Failed writing OPML: {err}"));
+                    }
+                }
+            }
+            Err(err) => {
+                self.error_message = Some(format!("OPML export failed: {err}"));
+            }
+        }
+        cx.notify();
+    }
+
+    pub fn import_opml_from_path(&mut self, raw_path: &str, cx: &mut Context<Self>) {
+        if raw_path.is_empty() {
+            self.error_message = Some("Enter a path to an .opml file".into());
+            cx.notify();
+            return;
+        }
+        let expanded = if let Some(rest) = raw_path.strip_prefix("~/") {
+            dirs::home_dir().unwrap_or_default().join(rest)
+        } else {
+            PathBuf::from(raw_path)
+        };
+        match std::fs::read_to_string(&expanded) {
+            Ok(xml) => {
+                let res = self
+                    .storage
+                    .lock()
+                    .map_err(|_| anyhow::anyhow!("db lock"))
+                    .and_then(|db| db.import_opml(&xml));
+                match res {
+                    Ok(count) => {
+                        self.status_message =
+                            Some(format!("Imported {count} feeds from {}", expanded.display()));
+                        self.error_message = None;
+                        self.reload_all_from_db(cx);
+                        self.refresh_all_feeds(cx);
+                    }
+                    Err(err) => {
+                        self.error_message = Some(format!("OPML parse failed: {err}"));
+                        cx.notify();
+                    }
+                }
+            }
+            Err(err) => {
+                self.error_message = Some(format!("Cannot read {}: {err}", expanded.display()));
+                cx.notify();
+            }
+        }
+    }
+
+    // --- Keyboard Action Handlers ---
+
+    fn on_next_article(&mut self, _: &NextArticle, _: &mut Window, cx: &mut Context<Self>) {
+        if self.articles.is_empty() {
+            return;
+        }
+        let next_idx = match self.selected_article_id {
+            None => 0,
+            Some(id) => self
+                .articles
+                .iter()
+                .position(|a| a.id == id)
+                .map(|i| (i + 1).min(self.articles.len() - 1))
+                .unwrap_or(0),
+        };
+        let next_id = self.articles[next_idx].id;
+        self.select_article(next_id, cx);
+    }
+
+    fn on_prev_article(&mut self, _: &PrevArticle, _: &mut Window, cx: &mut Context<Self>) {
+        if self.articles.is_empty() {
+            return;
+        }
+        let prev_idx = match self.selected_article_id {
+            None => 0,
+            Some(id) => self
+                .articles
+                .iter()
+                .position(|a| a.id == id)
+                .map(|i| i.saturating_sub(1))
+                .unwrap_or(0),
+        };
+        let prev_id = self.articles[prev_idx].id;
+        self.select_article(prev_id, cx);
+    }
+
+    fn on_toggle_read(&mut self, _: &ToggleRead, _: &mut Window, cx: &mut Context<Self>) {
+        if let Some(id) = self.selected_article_id {
+            self.toggle_read_for(id, cx);
+        }
+    }
+
+    fn on_toggle_star(&mut self, _: &ToggleStar, _: &mut Window, cx: &mut Context<Self>) {
+        if let Some(id) = self.selected_article_id {
+            self.toggle_star_for(id, cx);
+        }
+    }
+
+    fn on_toggle_read_later(
+        &mut self,
+        _: &ToggleReadLater,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(id) = self.selected_article_id {
+            self.toggle_read_later_for(id, cx);
+        }
+    }
+
+    fn on_open_external(&mut self, _: &OpenExternal, _: &mut Window, cx: &mut Context<Self>) {
+        if let Some(url) = self.selected_article().map(|a| a.url.clone()) {
+            self.open_article_in_browser(&url, cx);
+        }
+    }
+
+    fn on_refresh_all(&mut self, _: &RefreshAll, _: &mut Window, cx: &mut Context<Self>) {
+        self.refresh_all_feeds(cx);
+    }
+
+    fn on_mark_all_read(&mut self, _: &MarkAllRead, _: &mut Window, cx: &mut Context<Self>) {
+        self.mark_all_current_read(cx);
+    }
+
+    fn on_focus_search(&mut self, _: &FocusSearch, window: &mut Window, cx: &mut Context<Self>) {
+        if self.nav == NavTarget::Discover {
+            let h = self.discover_input.read(cx).focus_handle(cx);
+            h.focus(window, cx);
+        } else {
+            let h = self.search_input.read(cx).focus_handle(cx);
+            h.focus(window, cx);
+        }
+    }
+
+    fn on_open_add_feed(&mut self, _: &OpenAddFeed, window: &mut Window, cx: &mut Context<Self>) {
+        self.active_modal = Some(ActiveModal::AddFeed);
+        self.add_feed_url_input.update(cx, |i, cx| i.clear(window, cx));
+        let h = self.add_feed_url_input.read(cx).focus_handle(cx);
+        h.focus(window, cx);
+        cx.notify();
+    }
+
+    fn on_open_settings(&mut self, _: &OpenSettings, _: &mut Window, cx: &mut Context<Self>) {
+        self.agents = discover_agents();
+        self.active_modal = Some(ActiveModal::Settings);
+        cx.notify();
+    }
+
+    fn on_toggle_shortcuts(&mut self, _: &ToggleShortcuts, _: &mut Window, cx: &mut Context<Self>) {
+        self.active_modal = if self.active_modal == Some(ActiveModal::Shortcuts) {
+            None
+        } else {
+            Some(ActiveModal::Shortcuts)
+        };
+        cx.notify();
+    }
+
+    fn on_close_overlay(&mut self, _: &CloseOverlay, window: &mut Window, cx: &mut Context<Self>) {
+        if self.active_modal.is_some() {
+            self.active_modal = None;
+            self.focus_handle.focus(window, cx);
+            cx.notify();
+        } else if self.view_mode == PresentationMode::Cards && self.selected_article_id.is_some() {
+            self.selected_article_id = None;
+            cx.notify();
+        } else if !self.search_query.is_empty() {
+            self.search_query.clear();
+            self.search_input.update(cx, |i, cx| i.clear(window, cx));
+            self.reload_articles(cx);
+        }
+    }
+
+    fn on_quit(&mut self, _: &QuitApp, _: &mut Window, cx: &mut Context<Self>) {
+        cx.quit();
+    }
+}
+
+impl Focusable for OmafeedApp {
+    fn focus_handle(&self, _: &App) -> FocusHandle {
+        self.focus_handle.clone()
+    }
+}
+
+impl Render for OmafeedApp {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let t = self.theme.clone();
+
+        let workspace = match self.nav {
+            NavTarget::Discover => self.render_discover_view(window, cx).into_any_element(),
+            NavTarget::AiBriefing => self.render_briefing_view(window, cx).into_any_element(),
+            _ => self.render_reader_workspace(window, cx).into_any_element(),
+        };
+
+        let mut root = div()
+            .id("omafeed-root")
+            .key_context("Reader")
+            .track_focus(&self.focus_handle)
+            .on_action(cx.listener(Self::on_next_article))
+            .on_action(cx.listener(Self::on_prev_article))
+            .on_action(cx.listener(Self::on_toggle_read))
+            .on_action(cx.listener(Self::on_toggle_star))
+            .on_action(cx.listener(Self::on_toggle_read_later))
+            .on_action(cx.listener(Self::on_open_external))
+            .on_action(cx.listener(Self::on_refresh_all))
+            .on_action(cx.listener(Self::on_mark_all_read))
+            .on_action(cx.listener(Self::on_focus_search))
+            .on_action(cx.listener(Self::on_open_add_feed))
+            .on_action(cx.listener(Self::on_open_settings))
+            .on_action(cx.listener(Self::on_toggle_shortcuts))
+            .on_action(cx.listener(Self::on_close_overlay))
+            .on_action(cx.listener(Self::on_quit))
+            .on_action(cx.listener(|this, _: &ViewTitleList, _, cx| {
+                this.set_view_mode(PresentationMode::TitleOnly, cx);
+            }))
+            .on_action(cx.listener(|this, _: &ViewMagazine, _, cx| {
+                this.set_view_mode(PresentationMode::Magazine, cx);
+            }))
+            .on_action(cx.listener(|this, _: &ViewCards, _, cx| {
+                this.set_view_mode(PresentationMode::Cards, cx);
+            }))
+            .on_action(cx.listener(|this, _: &ViewPost, _, cx| {
+                this.set_view_mode(PresentationMode::Post, cx);
+            }))
+            .on_action(cx.listener(|this, _: &GoAllArticles, _, cx| {
+                this.select_nav(NavTarget::AllArticles, cx);
+            }))
+            .on_action(cx.listener(|this, _: &GoUnread, _, cx| {
+                this.select_nav(NavTarget::Unread, cx);
+            }))
+            .on_action(cx.listener(|this, _: &GoStarred, _, cx| {
+                this.select_nav(NavTarget::Starred, cx);
+            }))
+            .on_action(cx.listener(|this, _: &GoDiscover, _, cx| {
+                this.select_nav(NavTarget::Discover, cx);
+            }))
+            .on_action(cx.listener(|this, _: &GoBriefing, _, cx| {
+                this.select_nav(NavTarget::AiBriefing, cx);
+            }))
+            .on_action(cx.listener(|this, _: &AiSummarizeCurrent, _, cx| {
+                this.run_ai_on_selected(AiActionKind::Summarize, cx);
+            }))
+            .relative()
+            .flex()
+            .flex_row()
+            .size_full()
+            .font_family(t.ui_font.clone())
+            .bg(t.bg)
+            .text_color(t.fg)
+            .child(self.render_sidebar(window, cx))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .h_full()
+                    .bg(t.bg)
+                    .child(workspace)
+                    .when(
+                        self.status_message.is_some() || self.error_message.is_some(),
+                        |el| el.child(self.render_status_bar(cx)),
+                    ),
+            );
+
+        if let Some(modal) = self.active_modal {
+            root = root.child(self.render_modal_backdrop(modal, window, cx));
+        }
+
+        root
+    }
+}
+
+impl OmafeedApp {
+    fn render_status_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let t = &self.theme;
+        let is_err = self.error_message.is_some();
+        let text = self
+            .error_message
+            .clone()
+            .or_else(|| self.status_message.clone())
+            .unwrap_or_default();
+
+        div()
+            .flex()
+            .items_center()
+            .justify_between()
+            .px_4()
+            .py_1p5()
+            .bg(if is_err {
+                t.red.opacity(0.15)
+            } else {
+                t.bg_dark
+            })
+            .border_t_1()
+            .border_color(if is_err {
+                t.red.opacity(0.5)
+            } else {
+                t.border_subtle
+            })
+            .text_xs()
+            .text_color(if is_err { t.red } else { t.fg_muted })
+            .child(text)
+            .child(
+                div()
+                    .id("dismiss-status")
+                    .cursor_pointer()
+                    .px_1p5()
+                    .rounded(t.small_radius())
+                    .hover(|s| s.bg(t.surface_hover))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.status_message = None;
+                        this.error_message = None;
+                        cx.notify();
+                    }))
+                    .child("Dismiss"),
+            )
+    }
+}

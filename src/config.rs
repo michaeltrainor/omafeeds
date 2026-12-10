@@ -1,0 +1,86 @@
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use anyhow::{Context, Result};
+use serde::{Deserialize, Serialize};
+
+use crate::models::{PresentationMode, SortOrder};
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct UserSettings {
+    pub default_view: PresentationMode,
+    pub sort_order: SortOrder,
+    pub unread_only_default: bool,
+    pub refresh_interval_minutes: u32,
+    pub mark_read_on_open: bool,
+    pub show_thumbnails: bool,
+    pub reader_font_size: f32,
+    pub reader_max_width: f32,
+    pub preferred_agent: String,
+    pub custom_agent_command: String,
+    pub catalog_feeds_per_category: usize,
+    pub auto_verify_agent_feeds: bool,
+    pub show_ai_sidebar_hints: bool,
+}
+
+impl Default for UserSettings {
+    fn default() -> Self {
+        Self {
+            default_view: PresentationMode::Magazine,
+            sort_order: SortOrder::NewestFirst,
+            unread_only_default: false,
+            refresh_interval_minutes: 15,
+            mark_read_on_open: true,
+            show_thumbnails: true,
+            reader_font_size: 15.0,
+            reader_max_width: 740.0,
+            preferred_agent: "default".into(),
+            custom_agent_command: String::new(),
+            catalog_feeds_per_category: 6,
+            auto_verify_agent_feeds: true,
+            show_ai_sidebar_hints: true,
+        }
+    }
+}
+
+impl UserSettings {
+    pub fn config_path() -> PathBuf {
+        dirs::config_dir()
+            .unwrap_or_else(|| PathBuf::from("."))
+            .join("omafeed")
+            .join("settings.toml")
+    }
+
+    pub fn load() -> Self {
+        Self::load_from(&Self::config_path()).unwrap_or_default()
+    }
+
+    pub fn load_from(path: &Path) -> Result<Self> {
+        let content = fs::read_to_string(path)
+            .with_context(|| format!("reading settings from {}", path.display()))?;
+        let parsed: Self = toml::from_str(&content)
+            .with_context(|| format!("parsing settings from {}", path.display()))?;
+        Ok(parsed)
+    }
+
+    pub fn save(&self) -> Result<()> {
+        self.save_to(&Self::config_path())
+    }
+
+    /// Saves atomically via a temporary file in the same directory so a partial write
+    /// can never corrupt or truncate the user's configuration.
+    pub fn save_to(&self, path: &Path) -> Result<()> {
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent)
+                .with_context(|| format!("creating config directory {}", parent.display()))?;
+        }
+        let body = toml::to_string_pretty(self).context("serializing settings")?;
+        let tmp_path = path.with_extension("toml.tmp");
+        fs::write(&tmp_path, body)
+            .with_context(|| format!("writing temp settings to {}", tmp_path.display()))?;
+        fs::rename(&tmp_path, path)
+            .with_context(|| format!("renaming settings to {}", path.display()))?;
+        Ok(())
+    }
+}

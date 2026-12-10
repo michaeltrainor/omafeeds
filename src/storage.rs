@@ -1,0 +1,846 @@
+use std::collections::HashSet;
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use anyhow::{Context, Result};
+use chrono::{DateTime, Utc};
+use quick_xml::events::{BytesEnd, BytesStart, Event};
+use quick_xml::{Reader, Writer};
+use rusqlite::{Connection, OptionalExtension, params};
+
+use crate::feeds::{ParsedArticle, starter_catalog, starter_subscriptions};
+use crate::models::{Article, CatalogEntry, DigestRecord, Feed, NavTarget, SmartCounts, SortOrder};
+
+pub struct Storage {
+    conn: Connection,
+}
+
+impl Storage {
+    pub fn default_db_path() -> PathBuf {
+        dirs::data_local_dir()
+            .unwrap_or_else(|| PathBuf::from("."))
+            .join("omafeed")
+            .join("omafeed.db")
+    }
+
+    pub fn open_default() -> Result<Self> {
+        Self::open_at(&Self::default_db_path())
+    }
+
+    pub fn open_at(path: &Path) -> Result<Self> {
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent)
+                .with_context(|| format!("creating data directory {}", parent.display()))?;
+        }
+        let conn = Connection::open(path)
+            .with_context(|| format!("opening SQLite DB at {}", path.display()))?;
+        let storage = Self { conn };
+        storage.init_schema()?;
+        Ok(storage)
+    }
+
+    pub fn open_in_memory() -> Result<Self> {
+        let conn = Connection::open_in_memory().context("opening in-memory SQLite DB")?;
+        let storage = Self { conn };
+        storage.init_schema()?;
+        Ok(storage)
+    }
+
+    fn init_schema(&self) -> Result<()> {
+        self.conn.execute_batch(
+            "
+            PRAGMA journal_mode = WAL;
+            PRAGMA foreign_keys = ON;
+
+            CREATE TABLE IF NOT EXISTS feeds (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                title TEXT NOT NULL,
+                url TEXT NOT NULL UNIQUE,
+                site_url TEXT NOT NULL DEFAULT '',
+                category TEXT NOT NULL DEFAULT 'General',
+                description TEXT NOT NULL DEFAULT '',
+                icon_url TEXT,
+                last_fetched_at TEXT,
+                last_error TEXT
+            );
+
+            CREATE TABLE IF NOT EXISTS articles (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                feed_id INTEGER NOT NULL REFERENCES feeds(id) ON DELETE CASCADE,
+                guid TEXT NOT NULL,
+                title TEXT NOT NULL,
+                url TEXT NOT NULL,
+                author TEXT,
+                summary TEXT NOT NULL DEFAULT '',
+                content_html TEXT NOT NULL DEFAULT '',
+                content_text TEXT NOT NULL DEFAULT '',
+                image_url TEXT,
+                published_at TEXT NOT NULL,
+                is_read INTEGER NOT NULL DEFAULT 0,
+                is_starred INTEGER NOT NULL DEFAULT 0,
+                is_read_later INTEGER NOT NULL DEFAULT 0,
+                ai_summary TEXT,
+                ai_takeaways TEXT,
+                fetched_at TEXT NOT NULL,
+                UNIQUE(feed_id, guid)
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_articles_feed_id ON articles(feed_id);
+            CREATE INDEX IF NOT EXISTS idx_articles_published ON articles(published_at DESC);
+            CREATE INDEX IF NOT EXISTS idx_articles_flags ON articles(is_read, is_starred, is_read_later);
+
+            CREATE TABLE IF NOT EXISTS catalog_feeds (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                title TEXT NOT NULL,
+                url TEXT NOT NULL UNIQUE,
+                site_url TEXT NOT NULL DEFAULT '',
+                category TEXT NOT NULL,
+                description TEXT NOT NULL DEFAULT '',
+                tags TEXT NOT NULL DEFAULT '',
+                source TEXT NOT NULL DEFAULT 'curated',
+                verified INTEGER NOT NULL DEFAULT 1
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_catalog_category ON catalog_feeds(category);
+
+            CREATE TABLE IF NOT EXISTS digests (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                title TEXT NOT NULL,
+                content TEXT NOT NULL,
+                agent_name TEXT NOT NULL,
+                created_at TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS app_meta (
+                key TEXT PRIMARY KEY,
+                value TEXT NOT NULL
+            );
+            ",
+        )?;
+        Ok(())
+    }
+
+    /// Seeds initial catalog entries and starter subscriptions on very first launch.
+    pub fn seed_defaults_if_first_run(&self) -> Result<bool> {
+        let already_seeded: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT value FROM app_meta WHERE key = 'seeded_v1'",
+                [],
+                |row| row.get(0),
+            )
+            .optional()?;
+
+        if already_seeded.is_some() {
+            return Ok(false);
+        }
+
+        let catalog = starter_catalog();
+        self.upsert_catalog_entries(&catalog)?;
+
+        let feed_count: i64 = self
+            .conn
+            .query_row("SELECT COUNT(*) FROM feeds", [], |r| r.get(0))?;
+        if feed_count == 0 {
+            for spec in starter_subscriptions() {
+                let _ = self.add_feed(
+                    spec.title,
+                    spec.url,
+                    spec.site_url,
+                    spec.category,
+                    spec.description,
+                    None,
+                );
+            }
+        }
+
+        self.conn.execute(
+            "INSERT OR REPLACE INTO app_meta (key, value) VALUES ('seeded_v1', '1')",
+            [],
+        )?;
+        Ok(true)
+    }
+
+    pub fn add_feed(
+        &self,
+        title: &str,
+        url: &str,
+        site_url: &str,
+        category: &str,
+        description: &str,
+        icon_url: Option<&str>,
+    ) -> Result<i64> {
+        let cat = if category.trim().is_empty() {
+            "General"
+        } else {
+            category.trim()
+        };
+        self.conn.execute(
+            "INSERT INTO feeds (title, url, site_url, category, description, icon_url)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+             ON CONFLICT(url) DO UPDATE SET
+               title = excluded.title,
+               site_url = CASE WHEN excluded.site_url != '' THEN excluded.site_url ELSE feeds.site_url END,
+               category = excluded.category,
+               description = CASE WHEN excluded.description != '' THEN excluded.description ELSE feeds.description END,
+               icon_url = COALESCE(excluded.icon_url, feeds.icon_url)",
+            params![title, url, site_url, cat, description, icon_url],
+        )?;
+        let id: i64 = self
+            .conn
+            .query_row("SELECT id FROM feeds WHERE url = ?1", params![url], |r| {
+                r.get(0)
+            })?;
+        Ok(id)
+    }
+
+    pub fn delete_feed(&self, feed_id: i64) -> Result<()> {
+        self.conn
+            .execute("DELETE FROM feeds WHERE id = ?1", params![feed_id])?;
+        Ok(())
+    }
+
+    pub fn update_feed_category(&self, feed_id: i64, category: &str) -> Result<()> {
+        let cat = if category.trim().is_empty() {
+            "General"
+        } else {
+            category.trim()
+        };
+        self.conn.execute(
+            "UPDATE feeds SET category = ?1 WHERE id = ?2",
+            params![cat, feed_id],
+        )?;
+        Ok(())
+    }
+
+    pub fn record_feed_fetch_success(
+        &self,
+        feed_id: i64,
+        title: Option<&str>,
+        site_url: Option<&str>,
+        description: Option<&str>,
+        icon_url: Option<&str>,
+    ) -> Result<()> {
+        let now = Utc::now().to_rfc3339();
+        self.conn.execute(
+            "UPDATE feeds SET
+               last_fetched_at = ?1,
+               last_error = NULL,
+               title = COALESCE(NULLIF(?2, ''), title),
+               site_url = COALESCE(NULLIF(?3, ''), site_url),
+               description = COALESCE(NULLIF(?4, ''), description),
+               icon_url = COALESCE(?5, icon_url)
+             WHERE id = ?6",
+            params![now, title, site_url, description, icon_url, feed_id],
+        )?;
+        Ok(())
+    }
+
+    pub fn record_feed_fetch_error(&self, feed_id: i64, error: &str) -> Result<()> {
+        let now = Utc::now().to_rfc3339();
+        self.conn.execute(
+            "UPDATE feeds SET last_fetched_at = ?1, last_error = ?2 WHERE id = ?3",
+            params![now, error, feed_id],
+        )?;
+        Ok(())
+    }
+
+    pub fn list_feeds(&self) -> Result<Vec<Feed>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT
+                f.id, f.title, f.url, f.site_url, f.category, f.description,
+                f.icon_url, f.last_fetched_at, f.last_error,
+                COALESCE(SUM(CASE WHEN a.is_read = 0 THEN 1 ELSE 0 END), 0) AS unread_count,
+                COUNT(a.id) AS total_count
+             FROM feeds f
+             LEFT JOIN articles a ON a.feed_id = f.id
+             GROUP BY f.id
+             ORDER BY f.category COLLATE NOCASE ASC, f.title COLLATE NOCASE ASC",
+        )?;
+
+        let rows = stmt.query_map([], |row| {
+            let last_fetched_raw: Option<String> = row.get(7)?;
+            let last_fetched_at = last_fetched_raw
+                .and_then(|s| DateTime::parse_from_rfc3339(&s).ok())
+                .map(|dt| dt.with_timezone(&Utc));
+            Ok(Feed {
+                id: row.get(0)?,
+                title: row.get(1)?,
+                url: row.get(2)?,
+                site_url: row.get(3)?,
+                category: row.get(4)?,
+                description: row.get(5)?,
+                icon_url: row.get(6)?,
+                last_fetched_at,
+                last_error: row.get(8)?,
+                unread_count: row.get::<_, i64>(9)? as usize,
+                total_count: row.get::<_, i64>(10)? as usize,
+            })
+        })?;
+
+        let mut feeds = Vec::new();
+        for r in rows {
+            feeds.push(r?);
+        }
+        Ok(feeds)
+    }
+
+    pub fn subscribed_urls(&self) -> Result<HashSet<String>> {
+        let mut stmt = self.conn.prepare("SELECT url FROM feeds")?;
+        let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
+        let mut set = HashSet::new();
+        for r in rows {
+            set.insert(r?.trim_end_matches('/').to_lowercase());
+        }
+        Ok(set)
+    }
+
+    pub fn upsert_articles(&self, feed_id: i64, articles: &[ParsedArticle]) -> Result<usize> {
+        let now = Utc::now().to_rfc3339();
+        let mut added = 0usize;
+        let tx = self.conn.unchecked_transaction()?;
+        {
+            let mut stmt = tx.prepare(
+                "INSERT INTO articles (
+                    feed_id, guid, title, url, author, summary, content_html, content_text,
+                    image_url, published_at, fetched_at
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
+                 ON CONFLICT(feed_id, guid) DO UPDATE SET
+                    title = excluded.title,
+                    summary = CASE WHEN excluded.summary != '' THEN excluded.summary ELSE articles.summary END,
+                    content_html = CASE WHEN length(excluded.content_html) > length(articles.content_html) THEN excluded.content_html ELSE articles.content_html END,
+                    content_text = CASE WHEN length(excluded.content_text) > length(articles.content_text) THEN excluded.content_text ELSE articles.content_text END,
+                    image_url = COALESCE(excluded.image_url, articles.image_url)",
+            )?;
+
+            for a in articles {
+                let existed: i64 = tx.query_row(
+                    "SELECT COUNT(*) FROM articles WHERE feed_id = ?1 AND guid = ?2",
+                    params![feed_id, a.guid],
+                    |r| r.get(0),
+                )?;
+                stmt.execute(params![
+                    feed_id,
+                    a.guid,
+                    a.title,
+                    a.url,
+                    a.author,
+                    a.summary,
+                    a.content_html,
+                    a.content_text,
+                    a.image_url,
+                    a.published_at.to_rfc3339(),
+                    now,
+                ])?;
+                if existed == 0 {
+                    added += 1;
+                }
+            }
+        }
+        tx.commit()?;
+        Ok(added)
+    }
+
+    pub fn query_articles(
+        &self,
+        nav: &NavTarget,
+        unread_only: bool,
+        search_query: &str,
+        sort: SortOrder,
+        limit: usize,
+    ) -> Result<Vec<Article>> {
+        let mut sql = String::from(
+            "SELECT
+                a.id, a.feed_id, f.title, f.category, a.guid, a.title, a.url, a.author,
+                a.summary, a.content_html, a.content_text, a.image_url, a.published_at,
+                a.is_read, a.is_starred, a.is_read_later, a.ai_summary, a.ai_takeaways
+             FROM articles a
+             JOIN feeds f ON f.id = a.feed_id
+             WHERE 1=1",
+        );
+
+        let mut dyn_params: Vec<rusqlite::types::Value> = Vec::new();
+
+        match nav {
+            NavTarget::AllArticles | NavTarget::AiBriefing | NavTarget::Discover => {}
+            NavTarget::Unread => {
+                sql.push_str(" AND a.is_read = 0");
+            }
+            NavTarget::Starred => {
+                sql.push_str(" AND a.is_starred = 1");
+            }
+            NavTarget::ReadLater => {
+                sql.push_str(" AND a.is_read_later = 1");
+            }
+            NavTarget::Category(cat) => {
+                sql.push_str(" AND f.category = ?");
+                dyn_params.push(rusqlite::types::Value::Text(cat.clone()));
+            }
+            NavTarget::Feed(id) => {
+                sql.push_str(" AND a.feed_id = ?");
+                dyn_params.push(rusqlite::types::Value::Integer(*id));
+            }
+        }
+
+        if unread_only && !matches!(nav, NavTarget::Starred | NavTarget::ReadLater) {
+            sql.push_str(" AND a.is_read = 0");
+        }
+
+        let trimmed_search = search_query.trim();
+        if !trimmed_search.is_empty() {
+            let pattern = format!("%{}%", trimmed_search.to_lowercase());
+            sql.push_str(
+                " AND (lower(a.title) LIKE ? OR lower(a.summary) LIKE ? OR lower(a.content_text) LIKE ? OR lower(f.title) LIKE ? OR lower(COALESCE(a.author, '')) LIKE ?)",
+            );
+            for _ in 0..5 {
+                dyn_params.push(rusqlite::types::Value::Text(pattern.clone()));
+            }
+        }
+
+        let order = match sort {
+            SortOrder::NewestFirst => "DESC",
+            SortOrder::OldestFirst => "ASC",
+        };
+        sql.push_str(&format!(" ORDER BY a.published_at {order} LIMIT ?"));
+        dyn_params.push(rusqlite::types::Value::Integer(limit as i64));
+
+        let mut stmt = self.conn.prepare(&sql)?;
+        let rows = stmt.query_map(rusqlite::params_from_iter(dyn_params.iter()), |row| {
+            let pub_raw: String = row.get(12)?;
+            let published_at = DateTime::parse_from_rfc3339(&pub_raw)
+                .map(|dt| dt.with_timezone(&Utc))
+                .unwrap_or_else(|_| Utc::now());
+            Ok(Article {
+                id: row.get(0)?,
+                feed_id: row.get(1)?,
+                feed_title: row.get(2)?,
+                feed_category: row.get(3)?,
+                guid: row.get(4)?,
+                title: row.get(5)?,
+                url: row.get(6)?,
+                author: row.get(7)?,
+                summary: row.get(8)?,
+                content_html: row.get(9)?,
+                content_text: row.get(10)?,
+                image_url: row.get(11)?,
+                published_at,
+                is_read: row.get::<_, i64>(13)? != 0,
+                is_starred: row.get::<_, i64>(14)? != 0,
+                is_read_later: row.get::<_, i64>(15)? != 0,
+                ai_summary: row.get(16)?,
+                ai_takeaways: row.get(17)?,
+            })
+        })?;
+
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    pub fn smart_counts(&self) -> Result<SmartCounts> {
+        let (all, unread, starred, read_later): (i64, i64, i64, i64) = self.conn.query_row(
+            "SELECT
+                COUNT(*),
+                COALESCE(SUM(CASE WHEN is_read = 0 THEN 1 ELSE 0 END), 0),
+                COALESCE(SUM(CASE WHEN is_starred = 1 THEN 1 ELSE 0 END), 0),
+                COALESCE(SUM(CASE WHEN is_read_later = 1 THEN 1 ELSE 0 END), 0)
+             FROM articles",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        )?;
+        Ok(SmartCounts {
+            all: all as usize,
+            unread: unread as usize,
+            starred: starred as usize,
+            read_later: read_later as usize,
+        })
+    }
+
+    pub fn set_article_read(&self, article_id: i64, is_read: bool) -> Result<()> {
+        self.conn.execute(
+            "UPDATE articles SET is_read = ?1 WHERE id = ?2",
+            params![i64::from(is_read), article_id],
+        )?;
+        Ok(())
+    }
+
+    pub fn toggle_article_starred(&self, article_id: i64) -> Result<bool> {
+        self.conn.execute(
+            "UPDATE articles SET is_starred = CASE WHEN is_starred = 0 THEN 1 ELSE 0 END WHERE id = ?1",
+            params![article_id],
+        )?;
+        let val: i64 = self.conn.query_row(
+            "SELECT is_starred FROM articles WHERE id = ?1",
+            params![article_id],
+            |r| r.get(0),
+        )?;
+        Ok(val != 0)
+    }
+
+    pub fn toggle_article_read_later(&self, article_id: i64) -> Result<bool> {
+        self.conn.execute(
+            "UPDATE articles SET is_read_later = CASE WHEN is_read_later = 0 THEN 1 ELSE 0 END WHERE id = ?1",
+            params![article_id],
+        )?;
+        let val: i64 = self.conn.query_row(
+            "SELECT is_read_later FROM articles WHERE id = ?1",
+            params![article_id],
+            |r| r.get(0),
+        )?;
+        Ok(val != 0)
+    }
+
+    pub fn mark_all_read(&self, nav: &NavTarget) -> Result<usize> {
+        let changed = match nav {
+            NavTarget::Category(cat) => self.conn.execute(
+                "UPDATE articles SET is_read = 1 WHERE is_read = 0 AND feed_id IN (SELECT id FROM feeds WHERE category = ?1)",
+                params![cat],
+            )?,
+            NavTarget::Feed(id) => self.conn.execute(
+                "UPDATE articles SET is_read = 1 WHERE is_read = 0 AND feed_id = ?1",
+                params![id],
+            )?,
+            NavTarget::Starred => self.conn.execute(
+                "UPDATE articles SET is_read = 1 WHERE is_read = 0 AND is_starred = 1",
+                [],
+            )?,
+            NavTarget::ReadLater => self.conn.execute(
+                "UPDATE articles SET is_read = 1 WHERE is_read = 0 AND is_read_later = 1",
+                [],
+            )?,
+            _ => self
+                .conn
+                .execute("UPDATE articles SET is_read = 1 WHERE is_read = 0", [])?,
+        };
+        Ok(changed)
+    }
+
+    pub fn save_article_ai_summary(&self, article_id: i64, summary: &str) -> Result<()> {
+        self.conn.execute(
+            "UPDATE articles SET ai_summary = ?1 WHERE id = ?2",
+            params![summary, article_id],
+        )?;
+        Ok(())
+    }
+
+    pub fn save_article_ai_takeaways(&self, article_id: i64, takeaways: &str) -> Result<()> {
+        self.conn.execute(
+            "UPDATE articles SET ai_takeaways = ?1 WHERE id = ?2",
+            params![takeaways, article_id],
+        )?;
+        Ok(())
+    }
+
+    // --- Catalog ---
+
+    pub fn upsert_catalog_entries(&self, entries: &[CatalogEntry]) -> Result<usize> {
+        let mut inserted = 0usize;
+        let tx = self.conn.unchecked_transaction()?;
+        {
+            let mut stmt = tx.prepare(
+                "INSERT INTO catalog_feeds (title, url, site_url, category, description, tags, source, verified)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+                 ON CONFLICT(url) DO UPDATE SET
+                    title = excluded.title,
+                    site_url = CASE WHEN excluded.site_url != '' THEN excluded.site_url ELSE catalog_feeds.site_url END,
+                    category = excluded.category,
+                    description = CASE WHEN excluded.description != '' THEN excluded.description ELSE catalog_feeds.description END,
+                    tags = CASE WHEN excluded.tags != '' THEN excluded.tags ELSE catalog_feeds.tags END,
+                    verified = MAX(catalog_feeds.verified, excluded.verified)",
+            )?;
+
+            for e in entries {
+                let existed: i64 = tx.query_row(
+                    "SELECT COUNT(*) FROM catalog_feeds WHERE url = ?1",
+                    params![e.url],
+                    |r| r.get(0),
+                )?;
+                let tags_str = e.tags.join(",");
+                stmt.execute(params![
+                    e.title,
+                    e.url,
+                    e.site_url,
+                    e.category,
+                    e.description,
+                    tags_str,
+                    e.source,
+                    i64::from(e.verified),
+                ])?;
+                if existed == 0 {
+                    inserted += 1;
+                }
+            }
+        }
+        tx.commit()?;
+        Ok(inserted)
+    }
+
+    pub fn list_catalog(
+        &self,
+        category: Option<&str>,
+        query: &str,
+    ) -> Result<Vec<CatalogEntry>> {
+        let mut sql = String::from(
+            "SELECT id, title, url, site_url, category, description, tags, source, verified
+             FROM catalog_feeds
+             WHERE 1=1",
+        );
+        let mut dyn_params: Vec<rusqlite::types::Value> = Vec::new();
+        if let Some(cat) = category
+            && !cat.is_empty()
+            && cat != "All"
+        {
+            sql.push_str(" AND category = ?");
+            dyn_params.push(rusqlite::types::Value::Text(cat.to_string()));
+        }
+        let q = query.trim();
+        if !q.is_empty() {
+            let pat = format!("%{}%", q.to_lowercase());
+            sql.push_str(
+                " AND (lower(title) LIKE ? OR lower(description) LIKE ? OR lower(tags) LIKE ? OR lower(category) LIKE ?)",
+            );
+            for _ in 0..4 {
+                dyn_params.push(rusqlite::types::Value::Text(pat.clone()));
+            }
+        }
+        sql.push_str(" ORDER BY category COLLATE NOCASE ASC, source != 'curated' DESC, title COLLATE NOCASE ASC");
+
+        let mut stmt = self.conn.prepare(&sql)?;
+        let rows = stmt.query_map(rusqlite::params_from_iter(dyn_params.iter()), |row| {
+            let tags_raw: String = row.get(6)?;
+            let tags = tags_raw
+                .split(',')
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .collect();
+            Ok(CatalogEntry {
+                id: row.get(0)?,
+                title: row.get(1)?,
+                url: row.get(2)?,
+                site_url: row.get(3)?,
+                category: row.get(4)?,
+                description: row.get(5)?,
+                tags,
+                source: row.get(7)?,
+                verified: row.get::<_, i64>(8)? != 0,
+            })
+        })?;
+
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    pub fn list_catalog_categories(&self) -> Result<Vec<(String, usize)>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT category, COUNT(*) FROM catalog_feeds GROUP BY category ORDER BY category COLLATE NOCASE ASC",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)? as usize))
+        })?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    // --- Digests ---
+
+    pub fn save_digest(&self, title: &str, content: &str, agent_name: &str) -> Result<DigestRecord> {
+        let now = Utc::now();
+        self.conn.execute(
+            "INSERT INTO digests (title, content, agent_name, created_at) VALUES (?1, ?2, ?3, ?4)",
+            params![title, content, agent_name, now.to_rfc3339()],
+        )?;
+        let id = self.conn.last_insert_rowid();
+        Ok(DigestRecord {
+            id,
+            title: title.to_string(),
+            content: content.to_string(),
+            agent_name: agent_name.to_string(),
+            created_at: now,
+        })
+    }
+
+    pub fn list_digests(&self, limit: usize) -> Result<Vec<DigestRecord>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, title, content, agent_name, created_at FROM digests ORDER BY created_at DESC LIMIT ?1",
+        )?;
+        let rows = stmt.query_map(params![limit as i64], |row| {
+            let raw: String = row.get(4)?;
+            let created_at = DateTime::parse_from_rfc3339(&raw)
+                .map(|d| d.with_timezone(&Utc))
+                .unwrap_or_else(|_| Utc::now());
+            Ok(DigestRecord {
+                id: row.get(0)?,
+                title: row.get(1)?,
+                content: row.get(2)?,
+                agent_name: row.get(3)?,
+                created_at,
+            })
+        })?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    // --- OPML Import / Export ---
+
+    pub fn export_opml(&self) -> Result<String> {
+        let feeds = self.list_feeds()?;
+        let mut by_category: std::collections::BTreeMap<String, Vec<Feed>> =
+            std::collections::BTreeMap::new();
+        for f in feeds {
+            by_category.entry(f.category.clone()).or_default().push(f);
+        }
+
+        let mut writer = Writer::new_with_indent(Vec::new(), b' ', 2);
+        writer.write_event(Event::Decl(quick_xml::events::BytesDecl::new(
+            "1.0",
+            Some("UTF-8"),
+            None,
+        )))?;
+
+        let mut opml = BytesStart::new("opml");
+        opml.push_attribute(("version", "2.0"));
+        writer.write_event(Event::Start(opml))?;
+
+        writer.write_event(Event::Start(BytesStart::new("head")))?;
+        writer.write_event(Event::Start(BytesStart::new("title")))?;
+        writer.write_event(Event::Text(quick_xml::events::BytesText::new(
+            "Omafeed Subscriptions",
+        )))?;
+        writer.write_event(Event::End(BytesEnd::new("title")))?;
+        writer.write_event(Event::End(BytesEnd::new("head")))?;
+
+        writer.write_event(Event::Start(BytesStart::new("body")))?;
+        for (category, cat_feeds) in by_category {
+            let mut folder = BytesStart::new("outline");
+            folder.push_attribute(("text", category.as_str()));
+            folder.push_attribute(("title", category.as_str()));
+            writer.write_event(Event::Start(folder))?;
+
+            for feed in cat_feeds {
+                let mut item = BytesStart::new("outline");
+                item.push_attribute(("type", "rss"));
+                item.push_attribute(("text", feed.title.as_str()));
+                item.push_attribute(("title", feed.title.as_str()));
+                item.push_attribute(("xmlUrl", feed.url.as_str()));
+                if !feed.site_url.is_empty() {
+                    item.push_attribute(("htmlUrl", feed.site_url.as_str()));
+                }
+                writer.write_event(Event::Empty(item))?;
+            }
+
+            writer.write_event(Event::End(BytesEnd::new("outline")))?;
+        }
+        writer.write_event(Event::End(BytesEnd::new("body")))?;
+        writer.write_event(Event::End(BytesEnd::new("opml")))?;
+
+        let xml = String::from_utf8(writer.into_inner()).context("encoding OPML UTF-8")?;
+        Ok(xml)
+    }
+
+    pub fn import_opml(&self, xml: &str) -> Result<usize> {
+        let mut reader = Reader::from_str(xml);
+        let mut category_stack: Vec<String> = Vec::new();
+        let mut count = 0usize;
+
+        loop {
+            match reader.read_event() {
+                Ok(Event::Start(ref e)) if e.name().as_ref().eq_ignore_ascii_case(b"outline") => {
+                    let (xml_url, html_url, title, text) = extract_outline_attrs(e);
+                    if let Some(feed_url) = xml_url {
+                        let cat = category_stack
+                            .last()
+                            .cloned()
+                            .unwrap_or_else(|| "General".into());
+                        let name = title
+                            .or(text)
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or_else(|| feed_url.clone());
+                        self.add_feed(
+                            &name,
+                            &feed_url,
+                            html_url.as_deref().unwrap_or(""),
+                            &cat,
+                            "",
+                            None,
+                        )?;
+                        count += 1;
+                    } else {
+                        let folder = title
+                            .or(text)
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or_else(|| "General".into());
+                        category_stack.push(folder);
+                    }
+                }
+                Ok(Event::Empty(ref e)) if e.name().as_ref().eq_ignore_ascii_case(b"outline") => {
+                    let (xml_url, html_url, title, text) = extract_outline_attrs(e);
+                    if let Some(feed_url) = xml_url {
+                        let cat = category_stack
+                            .last()
+                            .cloned()
+                            .unwrap_or_else(|| "General".into());
+                        let name = title
+                            .or(text)
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or_else(|| feed_url.clone());
+                        self.add_feed(
+                            &name,
+                            &feed_url,
+                            html_url.as_deref().unwrap_or(""),
+                            &cat,
+                            "",
+                            None,
+                        )?;
+                        count += 1;
+                    }
+                }
+                Ok(Event::End(ref e)) if e.name().as_ref().eq_ignore_ascii_case(b"outline") => {
+                    category_stack.pop();
+                }
+                Ok(Event::Eof) => break,
+                Err(e) => return Err(anyhow::anyhow!("invalid OPML XML: {e}")),
+                _ => {}
+            }
+        }
+        Ok(count)
+    }
+}
+
+fn extract_outline_attrs(
+    e: &BytesStart<'_>,
+) -> (Option<String>, Option<String>, Option<String>, Option<String>) {
+    let mut xml_url = None;
+    let mut html_url = None;
+    let mut title = None;
+    let mut text = None;
+    for attr in e.attributes().flatten() {
+        let key = String::from_utf8_lossy(attr.key.as_ref()).to_lowercase();
+        let val = attr
+            .unescape_value()
+            .map(|v| v.trim().to_string())
+            .unwrap_or_default();
+        if val.is_empty() {
+            continue;
+        }
+        match key.as_str() {
+            "xmlurl" => xml_url = Some(val),
+            "htmlurl" => html_url = Some(val),
+            "title" => title = Some(val),
+            "text" => text = Some(val),
+            _ => {}
+        }
+    }
+    (xml_url, html_url, title, text)
+}
