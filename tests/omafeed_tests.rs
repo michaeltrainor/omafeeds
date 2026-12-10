@@ -954,4 +954,302 @@ fn systemd_calendar_normalization_and_unit_rendering() {
     assert!(!svc_path.exists());
     assert!(!tmr_path.exists());
     assert!(!remove_unit_files(dir.path()).unwrap());
+fn command_palette_fuzzy_matching_and_ranking() {
+    use omafeed::ui::command_palette::fuzzy_match;
+
+    // Exact > prefix > word boundary > scattered subsequence.
+    let exact = fuzzy_match("rust", "Rust").expect("exact match");
+    let prefix = fuzzy_match("rust", "Rust Weekly").expect("prefix match");
+    let boundary = fuzzy_match("rb", "Refresh Brief").expect("word boundary match");
+    let scattered = fuzzy_match("rb", "ReaXdingXBar").expect("scattered match");
+
+    assert!(exact.score > prefix.score);
+    assert!(boundary.score > scattered.score);
+    assert_eq!(exact.indices, vec![0, 1, 2, 3]);
+    assert_eq!(boundary.indices, vec![0, 8]);
+
+    // Non-matching queries return None.
+    assert!(fuzzy_match("zzz", "Refresh Brief").is_none());
+    assert!(fuzzy_match("longerquery", "short").is_none());
+
+    // Empty query matches cleanly with score 0.
+    let empty = fuzzy_match("   ", "Anything").expect("empty query matches");
+    assert_eq!(empty.score, 0);
+    assert!(empty.indices.is_empty());
+}
+
+#[test]
+fn command_palette_builder_prefix_filters_and_dedup() {
+    use std::collections::HashSet;
+
+    use chrono::Utc;
+    use omafeed::models::{AgentInfo, CatalogEntry, Feed, SmartCounts};
+    use omafeed::ui::command_palette::{
+        PaletteAction, PaletteContext, PaletteKind, build_palette_items, filter_palette_items,
+    };
+
+    let feeds = vec![
+        Feed {
+            id: 1,
+            title: "Rust Blog".into(),
+            url: "https://blog.rust-lang.org/feed.xml".into(),
+            site_url: "https://blog.rust-lang.org".into(),
+            category: "Tech & Engineering".into(),
+            description: "Official Rust language blog".into(),
+            icon_url: None,
+            last_fetched_at: None,
+            last_error: None,
+            unread_count: 3,
+            total_count: 10,
+        },
+        Feed {
+            id: 2,
+            title: "LWN.net".into(),
+            url: "https://lwn.net/headlines/rss".into(),
+            site_url: "https://lwn.net".into(),
+            category: "Tech & Engineering".into(),
+            description: "Linux kernel and free software news".into(),
+            icon_url: None,
+            last_fetched_at: None,
+            last_error: None,
+            unread_count: 2,
+            total_count: 8,
+        },
+    ];
+
+    let articles = vec![Article {
+        id: 42,
+        feed_id: 1,
+        feed_title: "Rust Blog".into(),
+        feed_category: "Tech & Engineering".into(),
+        guid: "g-42".into(),
+        title: "Announcing Rust 1.90".into(),
+        url: "https://blog.rust-lang.org/1.90".into(),
+        author: Some("Rust Team".into()),
+        summary: "Release notes".into(),
+        content_html: String::new(),
+        content_text: "Release notes for Rust".into(),
+        image_url: None,
+        published_at: Utc::now(),
+        is_read: false,
+        is_starred: true,
+        is_read_later: false,
+        ai_summary: None,
+        ai_takeaways: None,
+    }];
+
+    let catalog = vec![
+        CatalogEntry {
+            id: 100,
+            title: "Rust Blog".into(),
+            url: "https://blog.rust-lang.org/feed.xml".into(),
+            site_url: "https://blog.rust-lang.org".into(),
+            category: "Tech & Engineering".into(),
+            description: "Official Rust blog".into(),
+            tags: vec!["rust".into()],
+            source: "curated".into(),
+            verified: true,
+        },
+        CatalogEntry {
+            id: 101,
+            title: "Quanta Magazine".into(),
+            url: "https://www.quantamagazine.org/feed/".into(),
+            site_url: "https://www.quantamagazine.org".into(),
+            category: "Science".into(),
+            description: "Math, physics, and CS reporting".into(),
+            tags: vec!["science".into(), "physics".into()],
+            source: "curated".into(),
+            verified: true,
+        },
+    ];
+
+    let agents = vec![AgentInfo {
+        id: "claude".into(),
+        name: "Claude Code".into(),
+        binary: "claude".into(),
+        available: true,
+        is_omarchy_default: true,
+        description: "Anthropic Claude CLI".into(),
+    }];
+
+    let mut subscribed_urls = HashSet::new();
+    subscribed_urls.insert("https://blog.rust-lang.org/feed.xml".into());
+
+    let counts = SmartCounts {
+        all: 18,
+        unread: 5,
+        starred: 1,
+        read_later: 0,
+    };
+
+    let pctx = PaletteContext {
+        feeds: &feeds,
+        articles: &articles,
+        catalog: &catalog,
+        agents: &agents,
+        subscribed_urls: &subscribed_urls,
+        preferred_agent: "claude",
+        show_breaking_wire: true,
+        show_digest_history: false,
+        unread_only: false,
+        sort_order: SortOrder::NewestFirst,
+        view_mode: PresentationMode::Magazine,
+        has_selected_article: true,
+        counts: &counts,
+    };
+
+    let items = build_palette_items(&pctx);
+
+    // Core app actions are searchable.
+    let brief_hits = filter_palette_items(&items, "ref brief", 10);
+    assert!(
+        brief_hits
+            .iter()
+            .any(|m| matches!(m.item.action, PaletteAction::RefreshDailyBrief))
+    );
+
+    let dir_hits = filter_palette_items(&items, "sync free dir", 10);
+    assert!(
+        dir_hits
+            .iter()
+            .any(|m| matches!(m.item.action, PaletteAction::SyncFreeDirectory))
+    );
+
+    let wire_hits = filter_palette_items(&items, "breaking wire", 10);
+    assert!(
+        wire_hits
+            .iter()
+            .any(|m| matches!(m.item.action, PaletteAction::ToggleBreakingWire))
+    );
+
+    let opml_hits = filter_palette_items(&items, "opml", 10);
+    assert!(
+        opml_hits
+            .iter()
+            .any(|m| matches!(m.item.action, PaletteAction::ExportOpml))
+    );
+
+    let agent_hits = filter_palette_items(&items, "switch claude", 10);
+    assert!(agent_hits.iter().any(|m| matches!(
+        &m.item.action,
+        PaletteAction::SwitchAgent { id, .. } if id == "claude"
+    )));
+
+    // Prefix filters restrict results strictly to their target kinds.
+    let actions_only = filter_palette_items(&items, ">", 100);
+    assert!(!actions_only.is_empty());
+    assert!(actions_only.iter().all(|m| m.item.kind == PaletteKind::Action));
+
+    let feeds_and_cats = filter_palette_items(&items, "@", 100);
+    assert!(!feeds_and_cats.is_empty());
+    assert!(
+        feeds_and_cats
+            .iter()
+            .all(|m| matches!(m.item.kind, PaletteKind::Feed | PaletteKind::Category))
+    );
+
+    let catalog_only = filter_palette_items(&items, "+quanta", 10);
+    assert_eq!(catalog_only.len(), 1);
+    assert!(matches!(
+        catalog_only[0].item.action,
+        PaletteAction::SubscribeCatalog(_)
+    ));
+
+    // Already-subscribed catalog entry navigates to the existing feed instead of re-subscribing.
+    let subscribed_cat = filter_palette_items(&items, "+rust", 10);
+    assert_eq!(subscribed_cat.len(), 1);
+    assert!(matches!(
+        subscribed_cat[0].item.action,
+        PaletteAction::Navigate(NavTarget::Feed(1))
+    ));
+
+    // Recent article matching works.
+    let art_hits = filter_palette_items(&items, "1.90", 10);
+    assert!(
+        art_hits
+            .iter()
+            .any(|m| matches!(m.item.action, PaletteAction::OpenArticle(42)))
+    );
+}
+
+#[test]
+fn command_palette_selection_step_wraps_cleanly() {
+    use omafeed::ui::command_palette::step_selection;
+
+    assert_eq!(step_selection(0, 0, 1), 0);
+    assert_eq!(step_selection(0, 0, -1), 0);
+    assert_eq!(step_selection(0, 5, 1), 1);
+    assert_eq!(step_selection(4, 5, 1), 0);
+    assert_eq!(step_selection(0, 5, -1), 4);
+    assert_eq!(step_selection(2, 5, -1), 1);
+}
+
+#[test]
+fn command_palette_keybindings_do_not_leak_to_reader() {
+    use gpui::{KeyBinding, KeyContext, Keymap, Keystroke};
+    use omafeed::ui::app::{
+        CloseOverlay, NextArticle, PaletteClose, PaletteConfirm, PaletteDown, PaletteUp,
+        PrevArticle, ToggleCommandPalette,
+    };
+    use omafeed::ui::text_input::{InputEscape, InputSubmit};
+
+    let reader = Some("Reader && !TextInput && !CommandPalette");
+    let mut keymap = Keymap::default();
+    keymap.add_bindings([
+        KeyBinding::new("ctrl-k", ToggleCommandPalette, None),
+        KeyBinding::new("up", PaletteUp, Some("CommandPalette")),
+        KeyBinding::new("down", PaletteDown, Some("CommandPalette")),
+        KeyBinding::new("enter", PaletteConfirm, Some("CommandPalette && !TextInput")),
+        KeyBinding::new("escape", PaletteClose, Some("CommandPalette && !TextInput")),
+        KeyBinding::new("escape", CloseOverlay, Some("!TextInput && !CommandPalette")),
+        KeyBinding::new("enter", InputSubmit, Some("TextInput")),
+        KeyBinding::new("escape", InputEscape, Some("TextInput")),
+        KeyBinding::new("up", PrevArticle, reader),
+        KeyBinding::new("down", NextArticle, reader),
+        KeyBinding::new("j", NextArticle, reader),
+        KeyBinding::new("k", PrevArticle, reader),
+    ]);
+
+    let mut reader_ctx = KeyContext::default();
+    reader_ctx.add("Reader");
+    let mut palette_ctx = KeyContext::default();
+    palette_ctx.add("CommandPalette");
+    let mut input_ctx = KeyContext::default();
+    input_ctx.add("TextInput");
+
+    // Stack when palette input is focused: Reader -> CommandPalette -> TextInput.
+    let stack = vec![reader_ctx, palette_ctx, input_ctx];
+
+    // Up/Down route to PaletteUp/PaletteDown (NOT PrevArticle/NextArticle).
+    let (up_matched, _) = keymap.bindings_for_input(&[Keystroke::parse("up").unwrap()], &stack);
+    assert_eq!(up_matched.len(), 1);
+    assert!(up_matched[0].action().partial_eq(&PaletteUp));
+
+    let (down_matched, _) =
+        keymap.bindings_for_input(&[Keystroke::parse("down").unwrap()], &stack);
+    assert_eq!(down_matched.len(), 1);
+    assert!(down_matched[0].action().partial_eq(&PaletteDown));
+
+    // Enter/Escape route to TextInput (never leaking to Reader).
+    let (enter_matched, _) =
+        keymap.bindings_for_input(&[Keystroke::parse("enter").unwrap()], &stack);
+    assert_eq!(enter_matched.len(), 1);
+    assert!(enter_matched[0].action().partial_eq(&InputSubmit));
+
+    let (esc_matched, _) =
+        keymap.bindings_for_input(&[Keystroke::parse("escape").unwrap()], &stack);
+    assert_eq!(esc_matched.len(), 1);
+    assert!(esc_matched[0].action().partial_eq(&InputEscape));
+
+    // Ctrl+K toggles the palette from inside the input too.
+    let (ctrl_k, _) = keymap.bindings_for_input(&[Keystroke::parse("ctrl-k").unwrap()], &stack);
+    assert_eq!(ctrl_k.len(), 1);
+    assert!(ctrl_k[0].action().partial_eq(&ToggleCommandPalette));
+
+    // Reader single-key shortcuts do not fire while palette is open.
+    for key in ["j", "k"] {
+        let (matched, pending) =
+            keymap.bindings_for_input(&[Keystroke::parse(key).unwrap()], &stack);
+        assert!(matched.is_empty() && !pending);
+    }
 }

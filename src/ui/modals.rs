@@ -11,10 +11,14 @@ impl OmafeedApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
+        let is_palette = modal == ActiveModal::CommandPalette;
         let dialog = match modal {
             ActiveModal::AddFeed => self.render_add_feed_modal(window, cx).into_any_element(),
             ActiveModal::Settings => self.render_settings_modal(window, cx).into_any_element(),
             ActiveModal::Shortcuts => self.render_shortcuts_modal(cx).into_any_element(),
+            ActiveModal::CommandPalette => self
+                .render_command_palette_modal(window, cx)
+                .into_any_element(),
         };
 
         div()
@@ -23,7 +27,8 @@ impl OmafeedApp {
             .inset_0()
             .bg(gpui::black().opacity(0.55))
             .flex()
-            .items_center()
+            .when(is_palette, |el| el.items_start().pt(px(80.0)))
+            .when(!is_palette, |el| el.items_center())
             .justify_center()
             .p_6()
             .on_click(cx.listener(|this, _, window, cx| {
@@ -893,6 +898,7 @@ impl OmafeedApp {
             ("G then D / B", "Go to Discover / AI Briefing"),
             (",", "Open Settings"),
             ("? / Esc", "Toggle shortcuts / close overlay"),
+            ("Ctrl + K", "Command Palette"),
             ("Ctrl + Q", "Quit Omafeed"),
         ];
 
