@@ -20,6 +20,7 @@ use crate::models::{
     AgentInfo, AiActionKind, Article, CatalogEntry, DailyBriefEdition, DigestRecord, Feed,
     NavTarget, PresentationMode, SmartCounts, SortOrder,
 };
+use crate::readability::{fetch_full_article, is_likely_truncated_teaser};
 use crate::storage::Storage;
 use crate::theme::{OmarchyTheme, spawn_theme_watcher};
 use crate::ui::text_input::{TextInput, TextInputEvent, bind_text_input_keys};
@@ -33,6 +34,7 @@ actions!(
         ToggleStar,
         ToggleReadLater,
         OpenExternal,
+        FetchFullArticle,
         RefreshAll,
         MarkAllRead,
         FocusSearch,
@@ -70,6 +72,7 @@ pub fn bind_app_keys(cx: &mut App) {
         KeyBinding::new("s", ToggleStar, reader),
         KeyBinding::new("l", ToggleReadLater, reader),
         KeyBinding::new("v", OpenExternal, reader),
+        KeyBinding::new("f", FetchFullArticle, reader),
         KeyBinding::new("r", RefreshAll, reader),
         KeyBinding::new("shift-a", MarkAllRead, reader),
         KeyBinding::new("/", FocusSearch, reader),
@@ -148,6 +151,12 @@ pub struct OmafeedApp {
 
     // Cached local image paths (None = fetch in flight / unavailable)
     pub image_paths: HashMap<String, Option<PathBuf>>,
+
+    // Full-article reader mode state
+    pub full_fetch_busy: HashSet<i64>,
+    pub full_fetch_errors: HashMap<i64, String>,
+    pub full_fetch_auto_attempted: HashSet<i64>,
+    pub show_rss_fallback_ids: HashSet<i64>,
 
     // Modals & notifications
     pub active_modal: Option<ActiveModal>,
@@ -350,6 +359,10 @@ impl OmafeedApp {
             show_breaking_wire: true,
             breaking_articles: Vec::new(),
             image_paths: HashMap::new(),
+            full_fetch_busy: HashSet::new(),
+            full_fetch_errors: HashMap::new(),
+            full_fetch_auto_attempted: HashSet::new(),
+            show_rss_fallback_ids: HashSet::new(),
             active_modal: opts.initial_modal,
             settings_tab: SettingsTab::Agents,
             refreshing: false,
@@ -628,18 +641,163 @@ impl OmafeedApp {
 
     pub fn select_article(&mut self, article_id: i64, cx: &mut Context<Self>) {
         self.selected_article_id = Some(article_id);
-        if self.settings.mark_read_on_open
-            && let Some(idx) = self.articles.iter().position(|a| a.id == article_id)
-            && !self.articles[idx].is_read
-        {
-            self.articles[idx].is_read = true;
-            if let Ok(db) = self.storage.lock() {
-                let _ = db.set_article_read(article_id, true);
-                self.counts = db.smart_counts().unwrap_or_default();
-                self.feeds = db.list_feeds().unwrap_or_default();
+        let mut should_auto_fetch = false;
+        if let Some(idx) = self.articles.iter().position(|a| a.id == article_id) {
+            if self.settings.mark_read_on_open && !self.articles[idx].is_read {
+                self.articles[idx].is_read = true;
+                if let Ok(db) = self.storage.lock() {
+                    let _ = db.set_article_read(article_id, true);
+                    self.counts = db.smart_counts().unwrap_or_default();
+                    self.feeds = db.list_feeds().unwrap_or_default();
+                }
+            }
+            if self.settings.auto_fetch_full_articles
+                && !self.full_fetch_auto_attempted.contains(&article_id)
+                && is_likely_truncated_teaser(&self.articles[idx])
+            {
+                should_auto_fetch = true;
             }
         }
+        if should_auto_fetch {
+            self.full_fetch_auto_attempted.insert(article_id);
+            self.fetch_full_article_for(article_id, false, cx);
+        } else {
+            cx.notify();
+        }
+    }
+
+    pub fn prefetch_image_urls(&mut self, urls: Vec<String>, cx: &mut Context<Self>) {
+        if !self.settings.show_thumbnails {
+            return;
+        }
+        let mut to_fetch = Vec::new();
+        for url in urls {
+            if self.image_paths.contains_key(&url) {
+                continue;
+            }
+            if let Some(cached) = cached_path_for(&url) {
+                self.image_paths.insert(url, Some(cached));
+            } else {
+                self.image_paths.insert(url.clone(), None);
+                to_fetch.push(url);
+            }
+        }
+        if to_fetch.is_empty() {
+            return;
+        }
+        cx.spawn(async move |this, cx| {
+            for url in to_fetch {
+                let url_for_bg = url.clone();
+                let path = cx
+                    .background_executor()
+                    .spawn(async move { fetch_image_cached(&url_for_bg) })
+                    .await;
+                if let Some(p) = path {
+                    let _ = this.update(cx, |app, cx| {
+                        app.image_paths.insert(url, Some(p));
+                        cx.notify();
+                    });
+                }
+            }
+        })
+        .detach();
+    }
+
+    pub fn fetch_full_article_for(
+        &mut self,
+        article_id: i64,
+        force_refetch: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if self.full_fetch_busy.contains(&article_id) {
+            return;
+        }
+        let Some(article) = self.articles.iter().find(|a| a.id == article_id).cloned() else {
+            return;
+        };
+
+        // If full content is already cached and not forcing a re-fetch, toggle Full / RSS view.
+        if article.has_full_content() && !force_refetch {
+            if !self.show_rss_fallback_ids.remove(&article_id) {
+                self.show_rss_fallback_ids.insert(article_id);
+            }
+            cx.notify();
+            return;
+        }
+
+        let url = article.url.clone();
+        if !url.starts_with("http://") && !url.starts_with("https://") {
+            self.full_fetch_errors.insert(
+                article_id,
+                "This article does not have a valid HTTP(S) URL to fetch.".into(),
+            );
+            cx.notify();
+            return;
+        }
+
+        self.full_fetch_busy.insert(article_id);
+        self.full_fetch_errors.remove(&article_id);
         cx.notify();
+
+        let storage = self.storage.clone();
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    let extracted = fetch_full_article(&url)?;
+                    let db = storage
+                        .lock()
+                        .map_err(|_| anyhow::anyhow!("database lock poisoned"))?;
+                    let fetched_at = db.save_article_full_content(
+                        article_id,
+                        &extracted.content_html,
+                        &extracted.content_text,
+                        extracted.hero_image_url.as_deref(),
+                    )?;
+                    Ok::<_, anyhow::Error>((extracted, fetched_at))
+                })
+                .await;
+
+            let _ = this.update(cx, |app, cx| {
+                app.full_fetch_busy.remove(&article_id);
+                match result {
+                    Ok((extracted, fetched_at)) => {
+                        let words = extracted.content_text.split_whitespace().count();
+                        let mut imgs_to_prefetch = Vec::new();
+                        if let Some(hero) = &extracted.hero_image_url {
+                            imgs_to_prefetch.push(hero.clone());
+                        }
+                        for inline in &extracted.inline_image_urls {
+                            imgs_to_prefetch.push(inline.clone());
+                        }
+
+                        for list in [&mut app.articles, &mut app.breaking_articles] {
+                            if let Some(a) = list.iter_mut().find(|a| a.id == article_id) {
+                                a.full_content_html = Some(extracted.content_html.clone());
+                                a.full_content_text = Some(extracted.content_text.clone());
+                                if extracted.hero_image_url.is_some() {
+                                    a.full_image_url = extracted.hero_image_url.clone();
+                                    if a.image_url.is_none() {
+                                        a.image_url = extracted.hero_image_url.clone();
+                                    }
+                                }
+                                a.full_fetched_at = Some(fetched_at);
+                            }
+                        }
+
+                        app.show_rss_fallback_ids.remove(&article_id);
+                        app.full_fetch_errors.remove(&article_id);
+                        app.status_message = Some(format!("Loaded full article ({words} words)"));
+                        app.prefetch_image_urls(imgs_to_prefetch, cx);
+                    }
+                    Err(err) => {
+                        app.full_fetch_errors.insert(article_id, err.to_string());
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     pub fn toggle_read_for(&mut self, article_id: i64, cx: &mut Context<Self>) {
@@ -1633,6 +1791,17 @@ impl OmafeedApp {
         }
     }
 
+    fn on_fetch_full_article(
+        &mut self,
+        _: &FetchFullArticle,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(id) = self.selected_article_id {
+            self.fetch_full_article_for(id, false, cx);
+        }
+    }
+
     fn on_refresh_all(&mut self, _: &RefreshAll, _: &mut Window, cx: &mut Context<Self>) {
         self.refresh_all_feeds(cx);
     }
@@ -1720,6 +1889,7 @@ impl Render for OmafeedApp {
             .on_action(cx.listener(Self::on_toggle_star))
             .on_action(cx.listener(Self::on_toggle_read_later))
             .on_action(cx.listener(Self::on_open_external))
+            .on_action(cx.listener(Self::on_fetch_full_article))
             .on_action(cx.listener(Self::on_refresh_all))
             .on_action(cx.listener(Self::on_mark_all_read))
             .on_action(cx.listener(Self::on_focus_search))

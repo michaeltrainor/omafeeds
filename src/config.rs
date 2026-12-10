@@ -22,6 +22,8 @@ pub struct UserSettings {
     pub catalog_feeds_per_category: usize,
     pub auto_verify_agent_feeds: bool,
     pub show_ai_sidebar_hints: bool,
+    #[serde(default)]
+    pub auto_fetch_full_articles: bool,
 }
 
 impl Default for UserSettings {
@@ -40,6 +42,7 @@ impl Default for UserSettings {
             catalog_feeds_per_category: 6,
             auto_verify_agent_feeds: true,
             show_ai_sidebar_hints: true,
+            auto_fetch_full_articles: false,
         }
     }
 }

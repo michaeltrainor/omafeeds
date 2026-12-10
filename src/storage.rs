@@ -82,6 +82,10 @@ impl Storage {
                 is_read_later INTEGER NOT NULL DEFAULT 0,
                 ai_summary TEXT,
                 ai_takeaways TEXT,
+                full_content_html TEXT,
+                full_content_text TEXT,
+                full_image_url TEXT,
+                full_fetched_at TEXT,
                 fetched_at TEXT NOT NULL,
                 UNIQUE(feed_id, guid)
             );
@@ -118,6 +122,30 @@ impl Storage {
             );
             ",
         )?;
+        self.migrate_articles_full_content_columns()?;
+        Ok(())
+    }
+
+    fn migrate_articles_full_content_columns(&self) -> Result<()> {
+        let mut stmt = self.conn.prepare("PRAGMA table_info(articles)")?;
+        let existing: HashSet<String> = stmt
+            .query_map([], |row| row.get::<_, String>(1))?
+            .filter_map(Result::ok)
+            .collect();
+
+        for (col, ty) in [
+            ("full_content_html", "TEXT"),
+            ("full_content_text", "TEXT"),
+            ("full_image_url", "TEXT"),
+            ("full_fetched_at", "TEXT"),
+        ] {
+            if !existing.contains(col) {
+                self.conn.execute(
+                    &format!("ALTER TABLE articles ADD COLUMN {col} {ty}"),
+                    [],
+                )?;
+            }
+        }
         Ok(())
     }
 
@@ -371,7 +399,8 @@ impl Storage {
             "SELECT
                 a.id, a.feed_id, f.title, f.category, a.guid, a.title, a.url, a.author,
                 a.summary, a.content_html, a.content_text, a.image_url, a.published_at,
-                a.is_read, a.is_starred, a.is_read_later, a.ai_summary, a.ai_takeaways
+                a.is_read, a.is_starred, a.is_read_later, a.ai_summary, a.ai_takeaways,
+                a.full_content_html, a.full_content_text, a.full_image_url, a.full_fetched_at
              FROM articles a
              JOIN feeds f ON f.id = a.feed_id
              WHERE 1=1",
@@ -408,9 +437,9 @@ impl Storage {
         if !trimmed_search.is_empty() {
             let pattern = format!("%{}%", trimmed_search.to_lowercase());
             sql.push_str(
-                " AND (lower(a.title) LIKE ? OR lower(a.summary) LIKE ? OR lower(a.content_text) LIKE ? OR lower(f.title) LIKE ? OR lower(COALESCE(a.author, '')) LIKE ?)",
+                " AND (lower(a.title) LIKE ? OR lower(a.summary) LIKE ? OR lower(a.content_text) LIKE ? OR lower(COALESCE(a.full_content_text, '')) LIKE ? OR lower(f.title) LIKE ? OR lower(COALESCE(a.author, '')) LIKE ?)",
             );
-            for _ in 0..5 {
+            for _ in 0..6 {
                 dyn_params.push(rusqlite::types::Value::Text(pattern.clone()));
             }
         }
@@ -447,6 +476,13 @@ impl Storage {
                 is_read_later: row.get::<_, i64>(15)? != 0,
                 ai_summary: row.get(16)?,
                 ai_takeaways: row.get(17)?,
+                full_content_html: row.get(18)?,
+                full_content_text: row.get(19)?,
+                full_image_url: row.get(20)?,
+                full_fetched_at: row
+                    .get::<_, Option<String>>(21)?
+                    .and_then(|s| DateTime::parse_from_rfc3339(&s).ok())
+                    .map(|dt| dt.with_timezone(&Utc)),
             })
         })?;
 
@@ -549,6 +585,27 @@ impl Storage {
             params![takeaways, article_id],
         )?;
         Ok(())
+    }
+
+    pub fn save_article_full_content(
+        &self,
+        article_id: i64,
+        full_html: &str,
+        full_text: &str,
+        hero_image_url: Option<&str>,
+    ) -> Result<DateTime<Utc>> {
+        let now = Utc::now();
+        self.conn.execute(
+            "UPDATE articles SET
+                full_content_html = ?1,
+                full_content_text = ?2,
+                full_image_url = COALESCE(?3, full_image_url),
+                image_url = COALESCE(image_url, ?3),
+                full_fetched_at = ?4
+             WHERE id = ?5",
+            params![full_html, full_text, hero_image_url, now.to_rfc3339(), article_id],
+        )?;
+        Ok(now)
     }
 
     // --- Catalog ---

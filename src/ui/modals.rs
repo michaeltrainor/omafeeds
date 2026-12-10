@@ -715,6 +715,61 @@ impl OmafeedApp {
                             .child(if self.settings.show_thumbnails { "On" } else { "Off" }),
                     ),
             )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .text_color(t.fg_bright)
+                                    .child("Auto-Fetch Full Articles"),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(t.fg_muted)
+                                    .child("Automatically extract full web pages for truncated RSS teasers when opened."),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .id("toggle-auto-fetch-full")
+                            .cursor_pointer()
+                            .px_3()
+                            .py_1()
+                            .rounded(t.small_radius())
+                            .bg(if self.settings.auto_fetch_full_articles {
+                                t.accent
+                            } else {
+                                t.bg_elevated
+                            })
+                            .text_xs()
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .text_color(if self.settings.auto_fetch_full_articles {
+                                t.accent_fg
+                            } else {
+                                t.fg_muted
+                            })
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.settings.auto_fetch_full_articles =
+                                    !this.settings.auto_fetch_full_articles;
+                                let _ = this.settings.save();
+                                cx.notify();
+                            }))
+                            .child(if self.settings.auto_fetch_full_articles {
+                                "On"
+                            } else {
+                                "Off"
+                            }),
+                    ),
+            )
     }
 
     fn render_settings_data_tab(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -883,6 +938,7 @@ impl OmafeedApp {
             ("S", "Star / unstar article"),
             ("L", "Save to Read Later"),
             ("V", "Open article in browser"),
+            ("F", "Fetch / toggle full article"),
             ("I", "AI summarize current article"),
             ("1 / 2 / 3 / 4", "List / Magazine / Cards / Full Post"),
             ("R", "Refresh all feeds"),
