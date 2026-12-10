@@ -591,6 +591,32 @@ fn sqlite_wal_concurrency_handles_parallel_cli_and_gui_access() {
             "Concurrent Feed",
             "https://example.org/rss.xml",
             "https://example.org",
+fn feed_health_metrics_and_classification_across_all_statuses() {
+    use chrono::{Duration, Utc};
+    use omafeed::feeds::ParsedArticle;
+    use omafeed::models::FeedHealthStatus;
+
+    let db = Storage::open_in_memory().unwrap();
+    let now = Utc::now();
+
+    let make_article = |guid: &str, days_ago: i64| ParsedArticle {
+        guid: guid.to_string(),
+        title: format!("Post {guid}"),
+        url: format!("https://example.org/{guid}"),
+        author: None,
+        summary: "Summary".into(),
+        content_html: "<p>Body</p>".into(),
+        content_text: "Body".into(),
+        image_url: None,
+        published_at: now - Duration::days(days_ago),
+    };
+
+    // 1. Healthy feed: fetched cleanly, moderate volume, high read ratio.
+    let healthy_id = db
+        .add_feed(
+            "Healthy Weekly",
+            "https://healthy.example/rss.xml",
+            "https://healthy.example",
             "Tech",
             "",
             None,
@@ -681,6 +707,179 @@ fn headless_brief_generates_deduplicated_edition_and_persists_to_db() {
         .unwrap();
     let feed_c = db
         .add_feed("LWN", "https://lwn.example/rss", "", "Linux", "", None)
+    db.record_feed_fetch_success(healthy_id, None, None, None, None)
+        .unwrap();
+    let healthy_arts = vec![make_article("h1", 2), make_article("h2", 9), make_article("h3", 16)];
+    db.upsert_articles(healthy_id, &healthy_arts).unwrap();
+    let stored_healthy = db
+        .query_articles(&NavTarget::Feed(healthy_id), false, "", SortOrder::NewestFirst, 10)
+        .unwrap();
+    db.set_article_read(stored_healthy[0].id, true).unwrap();
+    db.set_article_read(stored_healthy[1].id, true).unwrap();
+
+    // 2. Failing feed: two consecutive fetch errors.
+    let failing_id = db
+        .add_feed(
+            "Broken Feed",
+            "https://broken.example/old-rss.xml",
+            "https://broken.example",
+            "Tech",
+            "",
+            None,
+        )
+        .unwrap();
+    db.record_feed_fetch_error(failing_id, "HTTP 404 Not Found")
+        .unwrap();
+    db.record_feed_fetch_error(failing_id, "HTTP 410 Gone")
+        .unwrap();
+
+    // 3. Noisy feed: 90 articles in last 30 days (~21/wk), all unread.
+    let noisy_id = db
+        .add_feed(
+            "Firehose News",
+            "https://noisy.example/feed.xml",
+            "https://noisy.example",
+            "News",
+            "",
+            None,
+        )
+        .unwrap();
+    db.record_feed_fetch_success(noisy_id, None, None, None, None)
+        .unwrap();
+    let noisy_arts: Vec<_> = (0..90)
+        .map(|i| make_article(&format!("n{i}"), (i % 25) as i64))
+        .collect();
+    db.upsert_articles(noisy_id, &noisy_arts).unwrap();
+
+    // 4. Dormant feed: fetched cleanly, last article published 95 days ago.
+    let dormant_id = db
+        .add_feed(
+            "Sleepy Blog",
+            "https://dormant.example/atom.xml",
+            "https://dormant.example",
+            "Essays",
+            "",
+            None,
+        )
+        .unwrap();
+    db.record_feed_fetch_success(dormant_id, None, None, None, None)
+        .unwrap();
+    db.upsert_articles(dormant_id, &[make_article("d1", 95)])
+        .unwrap();
+
+    let reports = db.list_feed_health_at(now).unwrap();
+    assert_eq!(reports.len(), 4);
+
+    // Sorted by severity: Failing -> Noisy -> Dormant -> Healthy.
+    assert_eq!(reports[0].feed_id, failing_id);
+    assert_eq!(reports[0].status, FeedHealthStatus::Failing);
+    assert_eq!(reports[0].consecutive_failures, 2);
+    assert_eq!(reports[0].last_error.as_deref(), Some("HTTP 410 Gone"));
+
+    assert_eq!(reports[1].feed_id, noisy_id);
+    assert_eq!(reports[1].status, FeedHealthStatus::Noisy);
+    assert_eq!(reports[1].total_articles, 90);
+    assert_eq!(reports[1].unread_articles, 90);
+    assert!((reports[1].posts_per_week - 21.0).abs() < 0.05);
+    assert_eq!(reports[1].read_ratio, 0.0);
+
+    assert_eq!(reports[2].feed_id, dormant_id);
+    assert_eq!(reports[2].status, FeedHealthStatus::Dormant);
+    assert_eq!(reports[2].recent_articles_30d, 0);
+    assert_eq!(reports[2].posts_per_week, 0.0);
+
+    assert_eq!(reports[3].feed_id, healthy_id);
+    assert_eq!(reports[3].status, FeedHealthStatus::Healthy);
+    assert_eq!(reports[3].read_articles, 2);
+    assert_eq!(reports[3].unread_articles, 1);
+    assert!((reports[3].read_ratio - (2.0 / 3.0)).abs() < 0.01);
+
+    // Fetch recovery clears last_error and resets consecutive_failures.
+    db.record_feed_fetch_success(failing_id, None, None, None, None)
+        .unwrap();
+    let after = db.list_feed_health_at(now).unwrap();
+    let recovered = after.iter().find(|r| r.feed_id == failing_id).unwrap();
+    assert_eq!(recovered.consecutive_failures, 0);
+    assert!(recovered.last_error.is_none());
+}
+
+#[test]
+fn feed_health_classification_edge_cases() {
+    use chrono::{Duration, Utc};
+    use omafeed::models::{FeedHealthStatus, classify_feed_health};
+
+    let now = Utc::now();
+
+    // Brand-new never-fetched feed is not falsely marked Dormant.
+    assert_eq!(
+        classify_feed_health(None, None, 0, 0, 0, 0.0, 0.0, None, now),
+        FeedHealthStatus::Healthy
+    );
+
+    // Fetched feed with zero articles is Dormant.
+    assert_eq!(
+        classify_feed_health(Some(now), None, 0, 0, 0, 0.0, 0.0, None, now),
+        FeedHealthStatus::Dormant
+    );
+
+    // Failing takes precedence over Noisy and Dormant.
+    assert_eq!(
+        classify_feed_health(
+            Some(now),
+            Some("timeout"),
+            1,
+            100,
+            95,
+            0.05,
+            30.0,
+            Some(now - Duration::days(120)),
+            now
+        ),
+        FeedHealthStatus::Failing
+    );
+
+    // High unread backlog with very low read ratio triggers Noisy even at moderate volume.
+    assert_eq!(
+        classify_feed_health(
+            Some(now),
+            None,
+            0,
+            60,
+            55,
+            5.0 / 60.0,
+            6.0,
+            Some(now - Duration::days(1)),
+            now
+        ),
+        FeedHealthStatus::Noisy
+    );
+}
+
+#[test]
+fn feed_auto_repair_updates_url_preserves_articles_and_rejects_conflicts() {
+    use chrono::Utc;
+    use omafeed::feeds::ParsedArticle;
+
+    let db = Storage::open_in_memory().unwrap();
+    let feed_a = db
+        .add_feed(
+            "Old Feed",
+            "https://site.example/broken.xml",
+            "https://site.example",
+            "Engineering",
+            "",
+            None,
+        )
+        .unwrap();
+    let _feed_b = db
+        .add_feed(
+            "Other Feed",
+            "https://other.example/rss.xml",
+            "https://other.example",
+            "News",
+            "",
+            None,
+        )
         .unwrap();
 
     db.upsert_articles(
@@ -693,6 +892,12 @@ fn headless_brief_generates_deduplicated_edition_and_persists_to_db() {
             summary: "Major Rust milestone".into(),
             content_html: "<p>Details</p>".into(),
             content_text: "Details".into(),
+            title: "Existing Post".into(),
+            url: "https://site.example/post-1".into(),
+            author: None,
+            summary: "Kept".into(),
+            content_html: String::new(),
+            content_text: "Kept".into(),
             image_url: None,
             published_at: Utc::now(),
         }],
@@ -1252,4 +1457,73 @@ fn command_palette_keybindings_do_not_leak_to_reader() {
             keymap.bindings_for_input(&[Keystroke::parse(key).unwrap()], &stack);
         assert!(matched.is_empty() && !pending);
     }
+    let art_id = db
+        .query_articles(&NavTarget::Feed(feed_a), false, "", SortOrder::NewestFirst, 10)
+        .unwrap()[0]
+        .id;
+    db.toggle_article_starred(art_id).unwrap();
+    db.record_feed_fetch_error(feed_a, "HTTP 404").unwrap();
+
+    // Updating to a URL already owned by another feed must fail cleanly.
+    let conflict = db.update_feed_url(
+        feed_a,
+        "https://other.example/rss.xml",
+        None,
+        None,
+        None,
+        None,
+    );
+    assert!(conflict.is_err());
+
+    // Updating to a new URL clears error, resets failures, and preserves category + starred article.
+    db.update_feed_url(
+        feed_a,
+        "https://site.example/new-feed.xml",
+        Some("Repaired Feed"),
+        Some("https://site.example"),
+        Some("Fresh description"),
+        None,
+    )
+    .unwrap();
+
+    let feeds = db.list_feeds().unwrap();
+    let repaired = feeds.iter().find(|f| f.id == feed_a).unwrap();
+    assert_eq!(repaired.url, "https://site.example/new-feed.xml");
+    assert_eq!(repaired.title, "Repaired Feed");
+    assert_eq!(repaired.category, "Engineering");
+    assert!(repaired.last_error.is_none());
+
+    let starred = db
+        .query_articles(&NavTarget::Starred, false, "", SortOrder::NewestFirst, 10)
+        .unwrap();
+    assert_eq!(starred.len(), 1);
+    assert_eq!(starred[0].id, art_id);
+}
+
+#[test]
+fn repair_candidate_urls_prioritizes_site_url_and_deduplicates() {
+    use omafeed::feeds::repair_candidate_urls;
+
+    let candidates = repair_candidate_urls(
+        "https://feeds.example.org/old/rss.xml",
+        "https://blog.example.org/",
+    );
+    assert_eq!(
+        candidates,
+        vec![
+            "https://blog.example.org/".to_string(),
+            "https://feeds.example.org/".to_string(),
+        ]
+    );
+
+    // Same origin deduplicates cleanly.
+    let deduped = repair_candidate_urls(
+        "https://blog.example.org/old-feed.xml",
+        "blog.example.org",
+    );
+    assert_eq!(deduped, vec!["https://blog.example.org/".to_string()]);
+
+    // Empty site_url falls back to feed origin.
+    let fallback = repair_candidate_urls("https://kernel.example.org/rss/all.xml", "");
+    assert_eq!(fallback, vec!["https://kernel.example.org/".to_string()]);
 }

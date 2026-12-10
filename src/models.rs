@@ -315,3 +315,101 @@ impl AiActionKind {
         }
     }
 }
+
+// --- Feed Health & Noise Doctor ---
+
+pub const NOISY_POSTS_PER_WEEK_THRESHOLD: f32 = 20.0;
+pub const NOISY_MODERATE_POSTS_PER_WEEK: f32 = 10.0;
+pub const NOISY_MODERATE_UNREAD_THRESHOLD: usize = 20;
+pub const NOISY_MODERATE_READ_RATIO: f32 = 0.25;
+pub const NOISY_BACKLOG_UNREAD_THRESHOLD: usize = 50;
+pub const NOISY_BACKLOG_READ_RATIO: f32 = 0.15;
+pub const DORMANT_DAYS_THRESHOLD: i64 = 60;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FeedHealthStatus {
+    Failing,
+    Noisy,
+    Dormant,
+    Healthy,
+}
+
+impl FeedHealthStatus {
+    pub fn label(&self) -> &'static str {
+        match self {
+            Self::Failing => "Failing",
+            Self::Noisy => "Noisy",
+            Self::Dormant => "Dormant",
+            Self::Healthy => "Healthy",
+        }
+    }
+
+    pub fn sort_priority(&self) -> u8 {
+        match self {
+            Self::Failing => 0,
+            Self::Noisy => 1,
+            Self::Dormant => 2,
+            Self::Healthy => 3,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FeedHealthReport {
+    pub feed_id: i64,
+    pub title: String,
+    pub url: String,
+    pub site_url: String,
+    pub category: String,
+    pub last_fetched_at: Option<DateTime<Utc>>,
+    pub last_error: Option<String>,
+    pub consecutive_failures: u32,
+    pub total_articles: usize,
+    pub read_articles: usize,
+    pub unread_articles: usize,
+    pub read_ratio: f32,
+    pub recent_articles_30d: usize,
+    pub posts_per_week: f32,
+    pub last_published_at: Option<DateTime<Utc>>,
+    pub status: FeedHealthStatus,
+}
+
+/// Classifies a feed's health status deterministically for a given reference timestamp `now`.
+pub fn classify_feed_health(
+    last_fetched_at: Option<DateTime<Utc>>,
+    last_error: Option<&str>,
+    consecutive_failures: u32,
+    total_articles: usize,
+    unread_articles: usize,
+    read_ratio: f32,
+    posts_per_week: f32,
+    last_published_at: Option<DateTime<Utc>>,
+    now: DateTime<Utc>,
+) -> FeedHealthStatus {
+    if consecutive_failures > 0 || last_error.is_some_and(|e| !e.trim().is_empty()) {
+        return FeedHealthStatus::Failing;
+    }
+
+    if last_fetched_at.is_some() {
+        let is_stale = match last_published_at {
+            None => total_articles == 0,
+            Some(ts) => now.signed_duration_since(ts).num_days() > DORMANT_DAYS_THRESHOLD,
+        };
+        if is_stale {
+            return FeedHealthStatus::Dormant;
+        }
+    }
+
+    let is_noisy = posts_per_week >= NOISY_POSTS_PER_WEEK_THRESHOLD
+        || (posts_per_week >= NOISY_MODERATE_POSTS_PER_WEEK
+            && unread_articles >= NOISY_MODERATE_UNREAD_THRESHOLD
+            && read_ratio < NOISY_MODERATE_READ_RATIO)
+        || (unread_articles >= NOISY_BACKLOG_UNREAD_THRESHOLD
+            && read_ratio < NOISY_BACKLOG_READ_RATIO);
+    if is_noisy {
+        return FeedHealthStatus::Noisy;
+    }
+
+    FeedHealthStatus::Healthy
+}
