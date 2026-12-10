@@ -1,5 +1,5 @@
 [package]
-name = "omafeed"
+name = "omafeeds"
 version = "0.1.0"
 edition = "2024"
 description = "An Omarchy-native RSS reader built with GPUI, Feedly/Google Reader workflows, and Omarchy AI agents"

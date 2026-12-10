@@ -1,16 +1,16 @@
 {
   "schemaVersion": 1,
-  "id": "mtd3v.omafeed",
-  "name": "Omafeed",
+  "id": "mtd3v.omafeeds",
+  "name": "Omafeeds",
   "version": "1.0.0",
   "author": "mtd3v",
-  "description": "Top stories briefing card and unread/breaking news indicator for Omafeed",
+  "description": "Top stories briefing card and unread/breaking news indicator for Omafeeds",
   "kinds": ["bar-widget"],
   "entryPoints": {
     "barWidget": "BarWidget.qml"
   },
   "barWidget": {
-    "displayName": "Omafeed",
+    "displayName": "Omafeeds",
     "description": "Top 5 news briefing cards and unread/breaking status",
     "category": "Tools",
     "allowMultiple": false,

@@ -4,9 +4,9 @@ use gpui::{Context, Focusable, Window, div, prelude::*, px};
 
 use crate::agent::discover_agents;
 use crate::models::{Feed, NavTarget};
-use crate::ui::app::{ActiveModal, OmafeedApp};
+use crate::ui::app::{ActiveModal, OmafeedsApp};
 
-impl OmafeedApp {
+impl OmafeedsApp {
     pub fn render_sidebar(&self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t = self.theme.clone();
         let active_agent = self.active_agent_label();
@@ -376,7 +376,7 @@ impl OmafeedApp {
                                             .text_sm()
                                             .font_weight(gpui::FontWeight::BOLD)
                                             .text_color(t.fg_bright)
-                                            .child("Omafeed"),
+                                            .child("Omafeeds"),
                                     )
                                     .child(
                                         div()

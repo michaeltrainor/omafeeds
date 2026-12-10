@@ -470,7 +470,7 @@ const COMMUNITY_OPML_SOURCES: &[CommunityOpmlSource] = &[
 pub fn fetch_community_directories() -> (Vec<CatalogEntry>, usize, usize) {
     let client = reqwest::blocking::Client::builder()
         .timeout(Duration::from_secs(12))
-        .user_agent("Omafeed/0.1 (+https://omarchy.org)")
+        .user_agent("Omafeeds/0.1 (+https://omarchy.org)")
         .build()
         .unwrap_or_else(|_| reqwest::blocking::Client::new());
 

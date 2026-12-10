@@ -37,7 +37,7 @@ use crate::ui::text_input::{TextInput, TextInputEvent, bind_text_input_keys};
 use crate::video::{LaunchOutcome, PlaybackPoll, VideoPlayer};
 
 actions!(
-    omafeed,
+    omafeeds,
     [
         NextArticle,
         PrevArticle,
@@ -139,7 +139,7 @@ pub enum SettingsTab {
     Appearance,
 }
 
-pub struct OmafeedApp {
+pub struct OmafeedsApp {
     pub focus_handle: FocusHandle,
     pub storage: Arc<Mutex<Storage>>,
     pub theme: OmarchyTheme,
@@ -255,7 +255,7 @@ pub struct LaunchOptions {
     pub initial_article_id: Option<i64>,
 }
 
-impl OmafeedApp {
+impl OmafeedsApp {
     pub fn new(opts: LaunchOptions, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let storage = Storage::open_default().unwrap_or_else(|e| {
             log::error!("Failed opening default SQLite DB ({e}), using in-memory fallback");
@@ -699,7 +699,7 @@ impl OmafeedApp {
         self.focus_handle.focus(window, cx);
         if std::env::var_os("HYPRLAND_INSTANCE_SIGNATURE").is_some() {
             let _ = std::process::Command::new("hyprctl")
-                .args(["dispatch", "focuswindow", "class:omafeed"])
+                .args(["dispatch", "focuswindow", "class:omafeeds"])
                 .stdout(std::process::Stdio::null())
                 .stderr(std::process::Stdio::null())
                 .spawn();
@@ -2368,7 +2368,7 @@ impl OmafeedApp {
 
     pub fn export_opml_to_downloads(&mut self, cx: &mut Context<Self>) {
         let dir = dirs::download_dir().unwrap_or_else(|| dirs::home_dir().unwrap_or_default());
-        let path = dir.join("omafeed-subscriptions.opml");
+        let path = dir.join("omafeeds-subscriptions.opml");
         let xml = match self.storage.lock() {
             Ok(db) => db.export_opml(),
             Err(_) => Err(anyhow::anyhow!("database lock error")),
@@ -2615,13 +2615,13 @@ impl OmafeedApp {
     }
 }
 
-impl Focusable for OmafeedApp {
+impl Focusable for OmafeedsApp {
     fn focus_handle(&self, _: &App) -> FocusHandle {
         self.focus_handle.clone()
     }
 }
 
-impl Render for OmafeedApp {
+impl Render for OmafeedsApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t = self.theme.clone();
 
@@ -2632,7 +2632,7 @@ impl Render for OmafeedApp {
         };
 
         let mut root = div()
-            .id("omafeed-root")
+            .id("omafeeds-root")
             .key_context("Reader")
             .track_focus(&self.focus_handle)
             .on_action(cx.listener(Self::on_next_article))
@@ -2716,7 +2716,7 @@ impl Render for OmafeedApp {
     }
 }
 
-impl OmafeedApp {
+impl OmafeedsApp {
     fn render_status_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let t = &self.theme;
         let is_err = self.error_message.is_some();

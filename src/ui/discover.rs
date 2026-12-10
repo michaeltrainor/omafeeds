@@ -4,9 +4,9 @@ use gpui::{Context, FontWeight, Window, div, prelude::*, px};
 
 use crate::catalog::CATALOG_GROUPS;
 use crate::models::CatalogEntry;
-use crate::ui::app::OmafeedApp;
+use crate::ui::app::OmafeedsApp;
 
-impl OmafeedApp {
+impl OmafeedsApp {
     pub fn render_discover_view(
         &self,
         _window: &mut Window,

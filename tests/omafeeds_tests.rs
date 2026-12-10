@@ -1,29 +1,29 @@
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 
-use omafeed::agent::{
+use omafeeds::agent::{
     extract_json_array, parse_daily_brief_json, parse_suggested_feeds_json, run_agent_prompt,
     search_feeds_with_agent,
 };
-use omafeed::config::UserSettings;
-use omafeed::feeds::{
+use omafeeds::config::UserSettings;
+use omafeeds::feeds::{
     extract_feed_links_from_html, parse_content_blocks, parse_feed_bytes,
 };
-use omafeed::models::{
+use omafeeds::models::{
     Article, ContentBlock, DailyBriefEdition, NavTarget, PresentationMode, SortOrder,
 };
-use omafeed::storage::Storage;
-use omafeed::theme::{OmarchyTheme, parse_colors_toml, read_shell_base_font_size};
+use omafeeds::storage::Storage;
+use omafeeds::theme::{OmarchyTheme, parse_colors_toml, read_shell_base_font_size};
 use tempfile::TempDir;
-use omafeed::agent::{
+use omafeeds::agent::{
     build_daily_brief_prompt, parse_coverage_comparison_json, parse_daily_brief_json_with_meta,
     run_article_ai_action, run_coverage_comparison,
 };
-use omafeed::feeds::ParsedArticle;
-use omafeed::models::{
+use omafeeds::feeds::ParsedArticle;
+use omafeeds::models::{
     AiActionKind, BriefCoverage, BriefScope, BriefStory, BriefWindow,
 };
-use omafeed::readability::{extract_readable_article, is_likely_truncated_teaser};
+use omafeeds::readability::{extract_readable_article, is_likely_truncated_teaser};
 
 #[test]
 fn theme_parses_quoted_bare_and_commented_colors_toml() {
@@ -479,7 +479,7 @@ fn parses_community_opml_directory_and_prunes_dead_urls() {
       </body>
     </opml>"#;
 
-    let entries = omafeed::catalog::parse_opml_catalog_entries(
+    let entries = omafeeds::catalog::parse_opml_catalog_entries(
         opml,
         "Programming & Software",
         &["engineering"],
@@ -509,13 +509,13 @@ fn reader_shortcuts_do_not_capture_typing_in_text_inputs() {
     let reader = Some("Reader && !TextInput");
     let mut keymap = Keymap::default();
     keymap.add_bindings([
-        KeyBinding::new("j", omafeed::ui::app::NextArticle, reader),
-        KeyBinding::new("a", omafeed::ui::app::OpenAddFeed, reader),
-        KeyBinding::new("g a", omafeed::ui::app::GoAllArticles, reader),
-        KeyBinding::new("/", omafeed::ui::app::FocusSearch, reader),
-        KeyBinding::new("shift-a", omafeed::ui::app::MarkAllRead, reader),
-        KeyBinding::new("?", omafeed::ui::app::ToggleShortcuts, reader),
-        KeyBinding::new("1", omafeed::ui::app::ViewTitleList, reader),
+        KeyBinding::new("j", omafeeds::ui::app::NextArticle, reader),
+        KeyBinding::new("a", omafeeds::ui::app::OpenAddFeed, reader),
+        KeyBinding::new("g a", omafeeds::ui::app::GoAllArticles, reader),
+        KeyBinding::new("/", omafeeds::ui::app::FocusSearch, reader),
+        KeyBinding::new("shift-a", omafeeds::ui::app::MarkAllRead, reader),
+        KeyBinding::new("?", omafeeds::ui::app::ToggleShortcuts, reader),
+        KeyBinding::new("1", omafeeds::ui::app::ViewTitleList, reader),
     ]);
 
     let mut reader_ctx = KeyContext::default();
@@ -547,8 +547,8 @@ fn reader_shortcuts_do_not_capture_typing_in_text_inputs() {
 fn curated_catalog_is_rich_unique_and_searchable() {
     use std::collections::{HashMap, HashSet};
 
-    let categories = omafeed::catalog::all_catalog_categories();
-    let entries = omafeed::catalog::curated_catalog();
+    let categories = omafeeds::catalog::all_catalog_categories();
+    let entries = omafeeds::catalog::curated_catalog();
 
     assert!(categories.len() >= 25, "expected at least 25 topic categories");
     assert!(entries.len() >= 150, "expected at least 150 curated feeds");
@@ -594,10 +594,10 @@ fn curated_catalog_is_rich_unique_and_searchable() {
 #[test]
 fn sqlite_wal_concurrency_handles_parallel_cli_and_gui_access() {
     use chrono::Utc;
-    use omafeed::feeds::ParsedArticle;
+    use omafeeds::feeds::ParsedArticle;
 
     let dir = TempDir::new().unwrap();
-    let db_path = dir.path().join("omafeed.db");
+    let db_path = dir.path().join("omafeeds.db");
 
     // Initialize DB and verify WAL + busy_timeout pragmas.
     let init_db = Storage::open_at(&db_path).unwrap();
@@ -681,11 +681,11 @@ fn sqlite_wal_concurrency_handles_parallel_cli_and_gui_access() {
 #[test]
 fn headless_brief_generates_deduplicated_edition_and_persists_to_db() {
     use chrono::Utc;
-    use omafeed::feeds::ParsedArticle;
-    use omafeed::service::{BriefOptions, edition_story_count, run_headless_brief};
+    use omafeeds::feeds::ParsedArticle;
+    use omafeeds::service::{BriefOptions, edition_story_count, run_headless_brief};
 
     let dir = TempDir::new().unwrap();
-    let db_path = dir.path().join("omafeed.db");
+    let db_path = dir.path().join("omafeeds.db");
     let db = Storage::open_at(&db_path).unwrap();
 
     let feed_a = db
@@ -835,8 +835,8 @@ fn headless_brief_generates_deduplicated_edition_and_persists_to_db() {
 #[test]
 fn brief_notification_formats_lead_headline_and_duplicate_count() {
     use chrono::Utc;
-    use omafeed::models::{BriefStory, DigestRecord};
-    use omafeed::service::format_brief_notification;
+    use omafeeds::models::{BriefStory, DigestRecord};
+    use omafeeds::service::format_brief_notification;
 
     let record = DigestRecord {
         id: 1,
@@ -862,7 +862,7 @@ fn brief_notification_formats_lead_headline_and_duplicate_count() {
     };
 
     let edition = DailyBriefEdition {
-        masthead: "OMAFEED DAILY".into(),
+        masthead: "OMAFEEDS DAILY".into(),
         edition_summary: "Busy morning.".into(),
         lead_story: Some(story("Linux 7.0 Adds Native GPUI Acceleration")),
         top_stories: vec![story("Rust 2.0 Ships")],
@@ -875,14 +875,14 @@ fn brief_notification_formats_lead_headline_and_duplicate_count() {
     };
 
     let (title, body) = format_brief_notification(Some(&edition), &record);
-    assert_eq!(title, "Omafeed Morning Brief");
+    assert_eq!(title, "Omafeeds Morning Brief");
     assert!(body.contains("Linux 7.0 Adds Native GPUI Acceleration"));
     assert!(body.contains("4 duplicates merged"));
     assert!(body.contains("2 stories"));
 
     // Singular grammar check & fallback when lead_story is None.
     let single_edition = DailyBriefEdition {
-        masthead: "OMAFEED DAILY".into(),
+        masthead: "OMAFEEDS DAILY".into(),
         edition_summary: String::new(),
         lead_story: None,
         top_stories: vec![story("Single Top Story")],
@@ -906,7 +906,7 @@ fn brief_notification_formats_lead_headline_and_duplicate_count() {
 #[test]
 fn systemd_calendar_normalization_and_unit_rendering() {
     use std::path::PathBuf;
-    use omafeed::service::{
+    use omafeeds::service::{
         SERVICE_UNIT_NAME, ServiceUnitConfig, TIMER_UNIT_NAME, install_unit_files,
         normalize_calendar_spec, query_service_status_in, remove_unit_files, render_service_unit,
         render_timer_unit,
@@ -929,7 +929,7 @@ fn systemd_calendar_normalization_and_unit_rendering() {
     assert!(normalize_calendar_spec("07:00\nExecStart=/bin/sh").is_err());
 
     let cfg = ServiceUnitConfig {
-        exec_path: PathBuf::from("/usr/local/bin/omafeed"),
+        exec_path: PathBuf::from("/usr/local/bin/omafeeds"),
         schedule: "*-*-* 07:00:00".into(),
         notify: true,
         agent_override: Some("grok".into()),
@@ -938,16 +938,16 @@ fn systemd_calendar_normalization_and_unit_rendering() {
     assert!(service.contains("Type=oneshot"));
     assert!(service.contains("After=network-online.target"));
     assert!(service.contains("agent-accounts/bin"));
-    assert!(service.contains("ExecStart=/usr/local/bin/omafeed brief --sync --notify --agent grok"));
+    assert!(service.contains("ExecStart=/usr/local/bin/omafeeds brief --sync --notify --agent grok"));
 
     let no_notify_cfg = ServiceUnitConfig {
-        exec_path: PathBuf::from("/opt/my apps/omafeed"),
+        exec_path: PathBuf::from("/opt/my apps/omafeeds"),
         schedule: "Mon..Fri 07:30".into(),
         notify: false,
         agent_override: None,
     };
     let service_no_notify = render_service_unit(&no_notify_cfg);
-    assert!(service_no_notify.contains("ExecStart=\"/opt/my apps/omafeed\" brief --sync\n"));
+    assert!(service_no_notify.contains("ExecStart=\"/opt/my apps/omafeeds\" brief --sync\n"));
     assert!(!service_no_notify.contains("--notify"));
 
     let timer = render_timer_unit(&cfg);
@@ -968,7 +968,7 @@ fn systemd_calendar_normalization_and_unit_rendering() {
     assert_eq!(status.schedule.as_deref(), Some("*-*-* 07:00:00"));
     assert_eq!(
         status.exec_start.as_deref(),
-        Some("/usr/local/bin/omafeed brief --sync --notify --agent grok")
+        Some("/usr/local/bin/omafeeds brief --sync --notify --agent grok")
     );
 
     assert!(remove_unit_files(dir.path()).unwrap());
@@ -981,7 +981,7 @@ fn systemd_calendar_normalization_and_unit_rendering() {
 // === Tests from feat/command-palette ===
 #[test]
 fn command_palette_fuzzy_matching_and_ranking() {
-    use omafeed::ui::command_palette::fuzzy_match;
+    use omafeeds::ui::command_palette::fuzzy_match;
 
     // Exact > prefix > word boundary > scattered subsequence.
     let exact = fuzzy_match("rust", "Rust").expect("exact match");
@@ -1009,8 +1009,8 @@ fn command_palette_builder_prefix_filters_and_dedup() {
     use std::collections::HashSet;
 
     use chrono::Utc;
-    use omafeed::models::{AgentInfo, CatalogEntry, Feed, SmartCounts};
-    use omafeed::ui::command_palette::{
+    use omafeeds::models::{AgentInfo, CatalogEntry, Feed, SmartCounts};
+    use omafeeds::ui::command_palette::{
         PaletteAction, PaletteContext, PaletteKind, build_palette_items, filter_palette_items,
     };
 
@@ -1204,7 +1204,7 @@ fn command_palette_builder_prefix_filters_and_dedup() {
 
 #[test]
 fn command_palette_selection_step_wraps_cleanly() {
-    use omafeed::ui::command_palette::step_selection;
+    use omafeeds::ui::command_palette::step_selection;
 
     assert_eq!(step_selection(0, 0, 1), 0);
     assert_eq!(step_selection(0, 0, -1), 0);
@@ -1217,11 +1217,11 @@ fn command_palette_selection_step_wraps_cleanly() {
 #[test]
 fn command_palette_keybindings_do_not_leak_to_reader() {
     use gpui::{KeyBinding, KeyContext, Keymap, Keystroke};
-    use omafeed::ui::app::{
+    use omafeeds::ui::app::{
         CloseOverlay, NextArticle, PaletteClose, PaletteConfirm, PaletteDown, PaletteUp,
         PrevArticle, ToggleCommandPalette,
     };
-    use omafeed::ui::text_input::{InputEscape, InputSubmit};
+    use omafeeds::ui::text_input::{InputEscape, InputSubmit};
 
     let reader = Some("Reader && !TextInput && !CommandPalette");
     let mut keymap = Keymap::default();
@@ -1289,8 +1289,8 @@ fn command_palette_keybindings_do_not_leak_to_reader() {
 #[test]
 fn feed_health_metrics_and_classification_across_all_statuses() {
     use chrono::{Duration, Utc};
-    use omafeed::feeds::ParsedArticle;
-    use omafeed::models::FeedHealthStatus;
+    use omafeeds::feeds::ParsedArticle;
+    use omafeeds::models::FeedHealthStatus;
 
     let db = Storage::open_in_memory().unwrap();
     let now = Utc::now();
@@ -1417,7 +1417,7 @@ fn feed_health_metrics_and_classification_across_all_statuses() {
 #[test]
 fn feed_health_classification_edge_cases() {
     use chrono::{Duration, Utc};
-    use omafeed::models::{FeedHealthStatus, classify_feed_health};
+    use omafeeds::models::{FeedHealthStatus, classify_feed_health};
 
     let now = Utc::now();
 
@@ -1469,7 +1469,7 @@ fn feed_health_classification_edge_cases() {
 #[test]
 fn feed_auto_repair_updates_url_preserves_articles_and_rejects_conflicts() {
     use chrono::Utc;
-    use omafeed::feeds::ParsedArticle;
+    use omafeeds::feeds::ParsedArticle;
 
     let db = Storage::open_in_memory().unwrap();
     let feed_a = db
@@ -1553,7 +1553,7 @@ fn feed_auto_repair_updates_url_preserves_articles_and_rejects_conflicts() {
 
 #[test]
 fn repair_candidate_urls_prioritizes_site_url_and_deduplicates() {
-    use omafeed::feeds::repair_candidate_urls;
+    use omafeeds::feeds::repair_candidate_urls;
 
     let candidates = repair_candidate_urls(
         "https://feeds.example.org/old/rss.xml",
@@ -1606,7 +1606,7 @@ fn signal_control_settings_default_and_roundtrip() {
 
 #[test]
 fn signal_control_matching_precedence_and_word_boundaries() {
-    use omafeed::signals::{
+    use omafeeds::signals::{
         add_rule, build_watchlist_notifications, filter_daily_brief_edition, is_article_muted,
         matched_watchlist_topics, matches_keyword, remove_rule,
     };
@@ -1672,7 +1672,7 @@ fn signal_control_matching_precedence_and_word_boundaries() {
     assert!(matched_watchlist_topics(&plain, &watch, &muted).is_empty());
 
     // Daily Brief filtering promotes from top_stories when lead is muted and drops empty sections.
-    let story = |id: i64, headline: &str| omafeed::models::BriefStory {
+    let story = |id: i64, headline: &str| omafeeds::models::BriefStory {
         article_id: id,
         headline: headline.into(),
         summary: format!("Summary of {headline}"),
@@ -1685,11 +1685,11 @@ fn signal_control_matching_precedence_and_word_boundaries() {
         also_covered_by: vec![],
     };
     let edition = DailyBriefEdition {
-        masthead: "OMAFEED DAILY".into(),
+        masthead: "OMAFEEDS DAILY".into(),
         edition_summary: "Today".into(),
         lead_story: Some(story(1, "Sponsored Crypto Giveaway")),
         top_stories: vec![story(2, "Linux 7.0 Released"), story(3, "GPUI Updates")],
-        sections: vec![omafeed::models::BriefSection {
+        sections: vec![omafeeds::models::BriefSection {
             title: "Promo".into(),
             stories: vec![story(4, "Sponsored Deal")],
         }],
@@ -2333,7 +2333,7 @@ fn focus_mode_shortcut_binds_z_only_outside_text_inputs() {
 
     let reader = Some("Reader && !TextInput");
     let mut keymap = Keymap::default();
-    keymap.add_bindings([KeyBinding::new("z", omafeed::ui::app::ToggleFocusMode, reader)]);
+    keymap.add_bindings([KeyBinding::new("z", omafeeds::ui::app::ToggleFocusMode, reader)]);
 
     let mut reader_ctx = KeyContext::default();
     reader_ctx.add("Reader");
@@ -2467,7 +2467,7 @@ fn scoped_digest_metadata_persists_and_legacy_json_defaults() {
 
     // Legacy DailyBriefEdition JSON without `scope` or `window` fields deserializes with defaults.
     let legacy_json = r#"{
-      "masthead": "OMAFEED DAILY",
+      "masthead": "OMAFEEDS DAILY",
       "edition_summary": "Legacy summary.",
       "lead_story": null,
       "top_stories": [],
@@ -2552,9 +2552,9 @@ fn scoped_brief_prompt_and_hydration_include_window_and_category() {
 #[test]
 fn top_stories_snapshot_from_brief_and_fallback() {
     use chrono::{Duration, Utc};
-    use omafeed::feeds::ParsedArticle;
-    use omafeed::models::{BriefCoverage, BriefStory, DailyBriefEdition};
-    use omafeed::top_stories::{
+    use omafeeds::feeds::ParsedArticle;
+    use omafeeds::models::{BriefCoverage, BriefStory, DailyBriefEdition};
+    use omafeeds::top_stories::{
         TopStoriesSnapshot, build_top_stories_snapshot, write_snapshot_atomic,
     };
 
@@ -2667,7 +2667,7 @@ fn top_stories_snapshot_from_brief_and_fallback() {
 
     // Atomic file write & JSON round-trip.
     let tmp = tempfile::tempdir().unwrap();
-    let status_path = tmp.path().join("omafeed").join("bar-status.json");
+    let status_path = tmp.path().join("omafeeds").join("bar-status.json");
     write_snapshot_atomic(&snap, &status_path).unwrap();
     let raw = std::fs::read_to_string(&status_path).unwrap();
     let roundtrip: TopStoriesSnapshot = serde_json::from_str(&raw).unwrap();
@@ -2677,12 +2677,12 @@ fn top_stories_snapshot_from_brief_and_fallback() {
 
 #[test]
 fn ipc_unix_socket_roundtrip_and_stale_cleanup() {
-    use omafeed::ipc::{IpcCommand, spawn_ipc_server_at, try_send_to_socket};
+    use omafeeds::ipc::{IpcCommand, spawn_ipc_server_at, try_send_to_socket};
     use std::sync::mpsc;
     use std::time::Duration;
 
     let tmp = tempfile::tempdir().unwrap();
-    let sock_path = tmp.path().join("omafeed-test.sock");
+    let sock_path = tmp.path().join("omafeeds-test.sock");
 
     // No server running yet -> returns false.
     assert!(!try_send_to_socket(&sock_path, &IpcCommand::Focus));
@@ -2724,8 +2724,8 @@ fn ipc_unix_socket_roundtrip_and_stale_cleanup() {
 // === Tests from feat/video-playback ===
 #[test]
 fn detects_youtube_vimeo_peertube_and_html5_videos_in_content_blocks() {
-    use omafeed::models::VideoProvider;
-    use omafeed::video::detect_video_url;
+    use omafeeds::models::VideoProvider;
+    use omafeeds::video::detect_video_url;
 
     // Canonical URL + thumbnail synthesis across YouTube URL shapes.
     for raw in [
@@ -2824,7 +2824,7 @@ fn detects_youtube_vimeo_peertube_and_html5_videos_in_content_blocks() {
 
 #[test]
 fn parses_youtube_atom_and_rss_video_enclosures_into_video_blocks() {
-    use omafeed::models::VideoProvider;
+    use omafeeds::models::VideoProvider;
 
     let yt_atom = br#"<?xml version="1.0" encoding="UTF-8"?>
     <feed xmlns:yt="http://www.youtube.com/xml/schemas/2015"
@@ -2834,10 +2834,10 @@ fn parses_youtube_atom_and_rss_video_enclosures_into_video_blocks() {
       <link rel="alternate" href="https://www.youtube.com/channel/UC1234567890123456789012"/>
       <entry>
         <id>yt:video:xyz98765432</id>
-        <title>Building Omafeed in GPUI</title>
+        <title>Building Omafeeds in GPUI</title>
         <link rel="alternate" href="https://www.youtube.com/watch?v=xyz98765432"/>
         <media:group>
-          <media:title>Building Omafeed in GPUI</media:title>
+          <media:title>Building Omafeeds in GPUI</media:title>
           <media:content url="https://www.youtube.com/v/xyz98765432?version=3" type="application/x-shockwave-flash"/>
           <media:thumbnail url="https://i1.ytimg.com/vi/xyz98765432/hqdefault.jpg"/>
           <media:description>Walkthrough of GPU-accelerated RSS reading on Linux.</media:description>
@@ -2902,7 +2902,7 @@ fn parses_youtube_atom_and_rss_video_enclosures_into_video_blocks() {
 
 #[test]
 fn discovers_youtube_channel_and_playlist_rss_feeds() {
-    use omafeed::video::{extract_youtube_feed_url_from_html, youtube_feed_url_from_url};
+    use omafeeds::video::{extract_youtube_feed_url_from_html, youtube_feed_url_from_url};
 
     assert_eq!(
         youtube_feed_url_from_url("https://www.youtube.com/channel/UC_x5XG1OV2P6uZZ5FSM9Ttw/videos")
@@ -2935,8 +2935,8 @@ fn discovers_youtube_channel_and_playlist_rss_feeds() {
 #[test]
 fn mpv_pip_args_and_player_fallback_and_cleanup() {
     use std::path::Path;
-    use omafeed::models::VideoProvider;
-    use omafeed::video::{LaunchOutcome, VideoBackends, VideoPlayer, build_mpv_pip_args};
+    use omafeeds::models::VideoProvider;
+    use omafeeds::video::{LaunchOutcome, VideoBackends, VideoPlayer, build_mpv_pip_args};
 
     let args = build_mpv_pip_args(
         "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
@@ -2945,7 +2945,7 @@ fn mpv_pip_args_and_player_fallback_and_cleanup() {
     );
     assert!(args.iter().any(|a| a == "--hwdec=auto-safe"));
     assert!(args.iter().any(|a| a == "--ontop"));
-    assert!(args.iter().any(|a| a == "--wayland-app-id=omafeed-pip"));
+    assert!(args.iter().any(|a| a == "--wayland-app-id=omafeeds-pip"));
     assert!(args.iter().any(|a| a == "--script-opts=ytdl_hook-ytdl_path=/usr/bin/yt-dlp"));
     assert!(args.iter().any(|a| a == "--force-media-title=Demo Video"));
     assert_eq!(args[args.len() - 2], "--");

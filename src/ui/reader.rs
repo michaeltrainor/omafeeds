@@ -7,9 +7,9 @@ use crate::models::{
 };
 use crate::readability::is_likely_truncated_teaser;
 use crate::signals::{filter_daily_brief_edition, matched_watchlist_topics};
-use crate::ui::app::OmafeedApp;
+use crate::ui::app::OmafeedsApp;
 
-impl OmafeedApp {
+impl OmafeedsApp {
     pub fn render_article_reader_pane(
         &self,
         _window: &mut Window,
@@ -1414,7 +1414,7 @@ impl OmafeedApp {
                         .text_xl()
                         .font_weight(gpui::FontWeight::BOLD)
                         .text_color(t.fg_bright)
-                        .child("Omafeed Daily Front Page"),
+                        .child("Omafeeds Daily Front Page"),
                 )
                 .child(
                     div()
@@ -1531,7 +1531,7 @@ impl OmafeedApp {
                                     .text_base()
                                     .font_weight(gpui::FontWeight::BOLD)
                                     .text_color(t.fg_bright)
-                                    .child("✦ Omafeed Daily"),
+                                    .child("✦ Omafeeds Daily"),
                             )
                             .child(
                                 div()
@@ -1949,7 +1949,7 @@ impl OmafeedApp {
                                             .font_weight(gpui::FontWeight::EXTRA_BOLD)
                                             .text_color(t.fg_bright)
                                             .child(if edition.masthead.is_empty() {
-                                                "OMAFEED DAILY".to_string()
+                                                "OMAFEEDS DAILY".to_string()
                                             } else {
                                                 edition.masthead.clone()
                                             }),
@@ -2293,7 +2293,7 @@ impl OmafeedApp {
                                             .text_xs()
                                             .font_weight(gpui::FontWeight::SEMIBOLD)
                                             .text_color(t.accent)
-                                            .child("Read in Omafeed →"),
+                                            .child("Read in Omafeeds →"),
                                     )
                                     .when(!url_open.is_empty(), |el| {
                                         let u = url_open.clone();

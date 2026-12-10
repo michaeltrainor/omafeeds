@@ -635,8 +635,8 @@ pub fn build_mpv_pip_args(
         "--ontop".into(),
         "--autofit=640x360".into(),
         "--geometry=-24-24".into(),
-        "--wayland-app-id=omafeed-pip".into(),
-        "--x11-name=omafeed-pip".into(),
+        "--wayland-app-id=omafeeds-pip".into(),
+        "--x11-name=omafeeds-pip".into(),
         "--force-window=immediate".into(),
         "--keep-open=no".into(),
         "--ytdl-format=bestvideo[height<=1080]+bestaudio/best[height<=1080]/best".into(),
@@ -648,9 +648,9 @@ pub fn build_mpv_pip_args(
 
     if let Some(t) = title.map(str::trim).filter(|t| !t.is_empty()) {
         args.push(format!("--force-media-title={t}"));
-        args.push(format!("--title=Omafeed PiP — {t}"));
+        args.push(format!("--title=Omafeeds PiP — {t}"));
     } else {
-        args.push("--title=Omafeed PiP".into());
+        args.push("--title=Omafeeds PiP".into());
     }
 
     args.push("--".into());

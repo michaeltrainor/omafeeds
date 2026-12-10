@@ -40,7 +40,7 @@ pub fn http_client() -> Result<reqwest::blocking::Client> {
         .timeout(Duration::from_secs(12))
         .connect_timeout(Duration::from_secs(6))
         .redirect(reqwest::redirect::Policy::limited(6))
-        .user_agent("Omafeed/0.1 (+https://omarchy.org; RSS/Atom Reader)")
+        .user_agent("Omafeeds/0.1 (+https://omarchy.org; RSS/Atom Reader)")
         .build()
         .context("creating HTTP client")
 }

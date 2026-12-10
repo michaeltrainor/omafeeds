@@ -25,8 +25,8 @@ impl Storage {
     pub fn default_db_path() -> PathBuf {
         dirs::data_local_dir()
             .unwrap_or_else(|| PathBuf::from("."))
-            .join("omafeed")
-            .join("omafeed.db")
+            .join("omafeeds")
+            .join("omafeeds.db")
     }
 
     pub fn open_default() -> Result<Self> {
@@ -1434,7 +1434,7 @@ impl Storage {
         writer.write_event(Event::Start(BytesStart::new("head")))?;
         writer.write_event(Event::Start(BytesStart::new("title")))?;
         writer.write_event(Event::Text(quick_xml::events::BytesText::new(
-            "Omafeed Subscriptions",
+            "Omafeeds Subscriptions",
         )))?;
         writer.write_event(Event::End(BytesEnd::new("title")))?;
         writer.write_event(Event::End(BytesEnd::new("head")))?;

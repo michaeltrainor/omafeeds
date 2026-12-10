@@ -96,7 +96,7 @@ pub fn fetch_full_article(url: &str) -> Result<ExtractedArticle> {
         .timeout(Duration::from_secs(15))
         .connect_timeout(Duration::from_secs(8))
         .redirect(reqwest::redirect::Policy::limited(6))
-        .user_agent("Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Omafeed/0.1 Chrome/126.0 Safari/537.36")
+        .user_agent("Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Omafeeds/0.1 Chrome/126.0 Safari/537.36")
         .build()
         .context("creating HTTP client for full-article fetch")?;
 

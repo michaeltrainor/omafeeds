@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="docs/banner.jpg" alt="Omafeed — GPU-Accelerated RSS & AI Daily Newsroom · Made with Omarchy" width="100%" />
+  <img src="docs/banner.jpg" alt="Omafeeds — GPU-Accelerated RSS & AI Daily Newsroom · Made with Omarchy" width="100%" />
 </p>
 
 <p align="center">
@@ -17,12 +17,12 @@
 ---
 
 <p align="center">
-  <img src="docs/screenshot.png" alt="Omafeed Desktop Screenshot" width="100%" />
+  <img src="docs/screenshot.png" alt="Omafeeds Desktop Screenshot" width="100%" />
 </p>
 
 ## Highlights
 
-- **Omafeed Daily (Deduplicated AI Front Page):** Opens directly to a newspaper-style front page with a Lead Story hero, Top Stories grid, thematic news desks, and Worth a Deep Read. Powered by structured JSON output from your Omarchy AI agent (`grok`, `agy`, `claude`, `codex`, `pi`, `ollama`, etc.), overlapping stories across feeds are automatically clustered into a single card with clickable **"Also covered by"** source chips.
+- **Omafeeds Daily (Deduplicated AI Front Page):** Opens directly to a newspaper-style front page with a Lead Story hero, Top Stories grid, thematic news desks, and Worth a Deep Read. Powered by structured JSON output from your Omarchy AI agent (`grok`, `agy`, `claude`, `codex`, `pi`, `ollama`, etc.), overlapping stories across feeds are automatically clustered into a single card with clickable **"Also covered by"** source chips.
 - **Breaking News Live Wire:** A toggleable right-hand ticker on the Daily Front Page showing the freshest incoming stories across all subscriptions with zero AI token overhead.
 - **980+ Local Feed Directory (Cache-First):** Pre-populated with 20 free open-source community OPML directories (`engineering-blogs`, `awesome-tech-rss`, `awesome-rss-feeds`) plus 178 hand-curated feeds across 28 topics. Searches verify live feeds concurrently in Rust and prune dead links before ever spending AI tokens.
 - **Four Presentation Modes:** Switch instantaneously between **Title List** (`1`), **Magazine** (`2`), **Cards** (`3`), and **Full Post** (`4`).
@@ -46,7 +46,7 @@
 | `/` or `Ctrl + F` | Focus search |
 | `A` | Subscribe to new feed (with URL autodiscovery) |
 | `G` then `A` / `U` / `S` | Go to All / Unread / Starred |
-| `G` then `D` / `B` | Go to Discover & Catalog / Omafeed Daily |
+| `G` then `D` / `B` | Go to Discover & Catalog / Omafeeds Daily |
 | `,` | Open Settings |
 | `?` | Toggle shortcuts overlay |
 | `Esc` | Close overlay / clear search |
@@ -55,12 +55,12 @@
 ## Headless CLI
 
 ```bash
-omafeed agents [--json]                 # List detected Omarchy AI agents
-omafeed sync [--json]                   # Refresh all subscribed feeds
-omafeed sync-catalog [--json]           # Cache 980+ feeds from free OPML directories
-omafeed discover "rust gpu" [--json]    # Search feeds (cache-first, then Omarchy agent)
-omafeed fill-catalog "AI & Machine Learning" [--json]
-omafeed export-opml                     # Print subscriptions as OPML 2.0
+omafeeds agents [--json]                 # List detected Omarchy AI agents
+omafeeds sync [--json]                   # Refresh all subscribed feeds
+omafeeds sync-catalog [--json]           # Cache 980+ feeds from free OPML directories
+omafeeds discover "rust gpu" [--json]    # Search feeds (cache-first, then Omarchy agent)
+omafeeds fill-catalog "AI & Machine Learning" [--json]
+omafeeds export-opml                     # Print subscriptions as OPML 2.0
 ```
 
 ## Build & Test
@@ -72,6 +72,6 @@ omafeed export-opml                     # Print subscriptions as OPML 2.0
 
 ## Made with Omarchy
 
-Omafeed was designed, built, and themed natively on **[Omarchy](https://omarchy.org)** — Arch Linux + Hyprland + live theme sync + Omarchy AI agent integration.
+Omafeeds was designed, built, and themed natively on **[Omarchy](https://omarchy.org)** — Arch Linux + Hyprland + live theme sync + Omarchy AI agent integration.
 
 > Social preview graphic included at [`docs/social-preview.jpg`](docs/social-preview.jpg) for GitHub repository settings.

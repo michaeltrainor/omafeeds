@@ -80,7 +80,7 @@ function parseStatusJson(raw) {
 
     stories.push({
       articleId: articleId,
-      sourceName: sanitizePlain(item.source_name || "Omafeed", 48),
+      sourceName: sanitizePlain(item.source_name || "Omafeeds", 48),
       headline: headline,
       summary: sanitizePlain(item.summary || "", 220),
       mergedCount: mergedCount,

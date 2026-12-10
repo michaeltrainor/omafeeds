@@ -2,7 +2,7 @@ use chrono::{DateTime, Utc};
 use gpui::{Context, div, prelude::*, px};
 
 use crate::models::{FeedHealthStatus, truncate_clean};
-use crate::ui::app::OmafeedApp;
+use crate::ui::app::OmafeedsApp;
 
 fn format_relative_ts(ts: Option<DateTime<Utc>>) -> String {
     let Some(dt) = ts else {
@@ -22,7 +22,7 @@ fn format_relative_ts(ts: Option<DateTime<Utc>>) -> String {
     }
 }
 
-impl OmafeedApp {
+impl OmafeedsApp {
     pub fn render_settings_health_tab(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let t = self.theme.clone();
 

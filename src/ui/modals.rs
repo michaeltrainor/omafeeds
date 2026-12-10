@@ -2,9 +2,9 @@ use gpui::{Context, Window, div, prelude::*, px};
 
 use crate::catalog::all_catalog_categories;
 use crate::models::PresentationMode;
-use crate::ui::app::{ActiveModal, OmafeedApp, SettingsTab};
+use crate::ui::app::{ActiveModal, OmafeedsApp, SettingsTab};
 
-impl OmafeedApp {
+impl OmafeedsApp {
     pub fn render_modal_backdrop(
         &self,
         modal: ActiveModal,
@@ -113,7 +113,7 @@ impl OmafeedApp {
                 div()
                     .text_xs()
                     .text_color(t.fg_muted)
-                    .child("Paste any RSS, Atom, JSON Feed, YouTube channel, or website URL — Omafeed automatically discovers the feed."),
+                    .child("Paste any RSS, Atom, JSON Feed, YouTube channel, or website URL — Omafeeds automatically discovers the feed."),
             )
             .child(
                 div()
@@ -1134,7 +1134,7 @@ impl OmafeedApp {
                             .flex_col()
                             .gap_0p5()
                             .child(div().text_xs().font_weight(gpui::FontWeight::SEMIBOLD).text_color(t.fg_bright).child("Export Subscriptions (OPML 2.0)"))
-                            .child(div().text_xs().text_color(t.fg_muted).child("Saves all feeds and folders to ~/Downloads/omafeed-subscriptions.opml")),
+                            .child(div().text_xs().text_color(t.fg_muted).child("Saves all feeds and folders to ~/Downloads/omafeeds-subscriptions.opml")),
                     )
                     .child(
                         div()
@@ -1263,7 +1263,7 @@ impl OmafeedApp {
                         div()
                             .text_xs()
                             .text_color(t.fg_subtle)
-                            .child("Omafeed watches ~/.local/state/omarchy/current/theme/colors.toml and Hyprland events to update colors and corners instantly when you switch themes."),
+                            .child("Omafeeds watches ~/.local/state/omarchy/current/theme/colors.toml and Hyprland events to update colors and corners instantly when you switch themes."),
                     ),
             )
             .child(swatch_row)
@@ -1292,7 +1292,7 @@ impl OmafeedApp {
             (",", "Open Settings"),
             ("? / Esc", "Toggle shortcuts / close overlay"),
             ("Ctrl + K", "Command Palette"),
-            ("Ctrl + Q", "Quit Omafeed"),
+            ("Ctrl + Q", "Quit Omafeeds"),
         ];
 
         let mut list = div().flex().flex_col().gap_1p5();

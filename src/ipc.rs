@@ -51,14 +51,14 @@ pub fn default_socket_path() -> PathBuf {
     if let Ok(runtime_dir) = std::env::var("XDG_RUNTIME_DIR") {
         let trimmed = runtime_dir.trim();
         if !trimmed.is_empty() {
-            return PathBuf::from(trimmed).join("omafeed.sock");
+            return PathBuf::from(trimmed).join("omafeeds.sock");
         }
     }
     let user = std::env::var("USER").unwrap_or_else(|_| "user".into());
-    PathBuf::from(format!("/tmp/omafeed-{user}.sock"))
+    PathBuf::from(format!("/tmp/omafeeds-{user}.sock"))
 }
 
-/// Attempts to deliver an IPC command to an already-running Omafeed instance.
+/// Attempts to deliver an IPC command to an already-running Omafeeds instance.
 /// Returns `true` if the running instance accepted and acknowledged the command.
 pub fn try_send_to_running_instance(cmd: &IpcCommand) -> bool {
     try_send_to_socket(&default_socket_path(), cmd)
@@ -124,7 +124,7 @@ pub fn spawn_ipc_server_at(
         // If another live instance is listening, do not hijack its socket.
         if UnixStream::connect(&socket_path).is_ok() {
             anyhow::bail!(
-                "another Omafeed instance is already listening on {}",
+                "another Omafeeds instance is already listening on {}",
                 socket_path.display()
             );
         }
@@ -140,7 +140,7 @@ pub fn spawn_ipc_server_at(
     let path_for_log = socket_path.clone();
 
     thread::Builder::new()
-        .name("omafeed-ipc".into())
+        .name("omafeeds-ipc".into())
         .spawn(move || {
             for stream_res in listener.incoming() {
                 if shutdown_bg.load(Ordering::SeqCst) {

@@ -373,9 +373,9 @@ impl BriefScope {
     pub fn masthead(&self, window: BriefWindow) -> String {
         match self {
             Self::AllFeeds => match window {
-                BriefWindow::Today => "OMAFEED DAILY".into(),
-                BriefWindow::CatchUp48h => "OMAFEED · 48H CATCH-UP".into(),
-                BriefWindow::ThisWeek => "OMAFEED WEEKLY".into(),
+                BriefWindow::Today => "OMAFEEDS DAILY".into(),
+                BriefWindow::CatchUp48h => "OMAFEEDS · 48H CATCH-UP".into(),
+                BriefWindow::ThisWeek => "OMAFEEDS WEEKLY".into(),
             },
             Self::Category(cat) => match window {
                 BriefWindow::Today => format!("{} · DAILY BRIEF", cat.to_uppercase()),

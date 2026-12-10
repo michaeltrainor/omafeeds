@@ -8,7 +8,7 @@ use crate::models::{
     SortOrder, truncate_clean,
 };
 use crate::ui::app::{
-    ActiveModal, OmafeedApp, PaletteClose, PaletteConfirm, PaletteDown, PaletteUp,
+    ActiveModal, OmafeedsApp, PaletteClose, PaletteConfirm, PaletteDown, PaletteUp,
     ToggleCommandPalette,
 };
 
@@ -375,7 +375,7 @@ pub fn build_palette_items(ctx: &PaletteContext<'_>) -> Vec<PaletteItem> {
         id: "act-export-opml".into(),
         kind: PaletteKind::Action,
         title: "Export OPML".into(),
-        subtitle: "Save all subscriptions to ~/Downloads/omafeed-subscriptions.opml".into(),
+        subtitle: "Save all subscriptions to ~/Downloads/omafeeds-subscriptions.opml".into(),
         keywords: "backup export opml subscriptions xml".into(),
         shortcut: None,
         badge: None,
@@ -514,7 +514,7 @@ pub fn build_palette_items(ctx: &PaletteContext<'_>) -> Vec<PaletteItem> {
     items.push(PaletteItem {
         id: "act-quit".into(),
         kind: PaletteKind::Action,
-        title: "Quit Omafeed".into(),
+        title: "Quit Omafeeds".into(),
         subtitle: "Exit the application".into(),
         keywords: "exit close quit".into(),
         shortcut: Some("Ctrl+Q"),
@@ -829,7 +829,7 @@ pub fn filter_palette_items(
 
 // --- GPUI Integration & Modal Rendering ---
 
-impl OmafeedApp {
+impl OmafeedsApp {
     pub fn open_command_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.agents = discover_agents();
 

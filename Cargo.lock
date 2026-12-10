@@ -4091,7 +4091,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "omafeed"
+name = "omafeeds"
 version = "0.1.0"
 dependencies = [
  "anyhow",

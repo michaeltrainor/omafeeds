@@ -3,9 +3,9 @@ use gpui::{Context, ObjectFit, Window, div, img, prelude::*, px};
 use crate::feeds::parse_content_blocks;
 use crate::models::{AiActionKind, Article, ContentBlock, NavTarget, PresentationMode};
 use crate::signals::matched_watchlist_topics;
-use crate::ui::app::{ActiveModal, OmafeedApp, SettingsTab};
+use crate::ui::app::{ActiveModal, OmafeedsApp, SettingsTab};
 
-impl OmafeedApp {
+impl OmafeedsApp {
     pub fn render_reader_workspace(
         &self,
         window: &mut Window,

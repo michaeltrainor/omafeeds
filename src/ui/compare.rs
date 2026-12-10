@@ -1,9 +1,9 @@
 use gpui::{Context, Window, div, prelude::*, px};
 
 use crate::models::{BriefCoverage, CoverageComparison};
-use crate::ui::app::OmafeedApp;
+use crate::ui::app::OmafeedsApp;
 
-impl OmafeedApp {
+impl OmafeedsApp {
     pub fn render_compare_coverage_modal(
         &self,
         _window: &mut Window,

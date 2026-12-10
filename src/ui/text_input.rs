@@ -10,7 +10,7 @@ use gpui::{
 use unicode_segmentation::UnicodeSegmentation;
 
 actions!(
-    omafeed_input,
+    omafeeds_input,
     [
         InputBackspace,
         InputDelete,

@@ -8,12 +8,12 @@ import "BriefModel.js" as Model
 
 BarWidget {
   id: root
-  moduleName: "mtd3v.omafeed"
+  moduleName: "mtd3v.omafeeds"
 
   implicitWidth: button.implicitWidth
   implicitHeight: button.implicitHeight
 
-  // State hydrated from ~/.local/state/omafeed/bar-status.json (overridable via --set for look checks)
+  // State hydrated from ~/.local/state/omafeeds/bar-status.json (overridable via --set for look checks)
   property int unreadCount: 0
   property int breakingCount: 0
   property bool hasBreaking: false
@@ -44,22 +44,22 @@ BarWidget {
     var articleId = Model.parseArticleId(rawId)
     if (articleId <= 0 || !root.bar) return
     root.close()
-    root.bar.run("omafeed open --article " + String(articleId))
+    root.bar.run("omafeeds open --article " + String(articleId))
   }
 
-  function openOmafeed(extraArg) {
+  function openOmafeeds(extraArg) {
     if (!root.bar) return
     root.close()
     if (extraArg === "briefing") {
-      root.bar.run("omafeed open --briefing")
+      root.bar.run("omafeeds open --briefing")
     } else {
-      root.bar.run("omafeed open")
+      root.bar.run("omafeeds open")
     }
   }
 
   function triggerSync() {
     if (!root.bar) return
-    root.bar.run("omafeed sync")
+    root.bar.run("omafeeds sync")
   }
 
   function formattedUpdatedTime() {
@@ -104,7 +104,7 @@ BarWidget {
     path: {
       var xdg = Quickshell.env("XDG_STATE_HOME")
       var base = xdg && xdg.length > 0 ? xdg : (Quickshell.env("HOME") + "/.local/state")
-      return base + "/omafeed/bar-status.json"
+      return base + "/omafeeds/bar-status.json"
     }
     watchChanges: true
     printErrors: false
@@ -175,7 +175,7 @@ BarWidget {
       hoverOpenTimer.stop()
       hoverCloseTimer.stop()
       if (mouseButton === Qt.RightButton) {
-        root.openOmafeed("briefing")
+        root.openOmafeeds("briefing")
       } else if (root.popupOpen && root.popupPinned) {
         root.close()
       } else {
@@ -280,7 +280,7 @@ BarWidget {
             foreground: Commons.Color.popups.text
             horizontalPadding: Style.space(10)
             verticalPadding: Style.space(5)
-            onClicked: root.openOmafeed("")
+            onClicked: root.openOmafeeds("")
           }
         }
       }
@@ -486,7 +486,7 @@ BarWidget {
           foreground: Commons.Color.popups.text
           horizontalPadding: Style.space(10)
           verticalPadding: Style.space(4)
-          onClicked: root.openOmafeed("briefing")
+          onClicked: root.openOmafeeds("briefing")
         }
       }
     }

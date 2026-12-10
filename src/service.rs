@@ -14,8 +14,8 @@ use crate::models::{
 };
 use crate::storage::Storage;
 
-pub const SERVICE_UNIT_NAME: &str = "omafeed-brief.service";
-pub const TIMER_UNIT_NAME: &str = "omafeed-brief.timer";
+pub const SERVICE_UNIT_NAME: &str = "omafeeds-brief.service";
+pub const TIMER_UNIT_NAME: &str = "omafeeds-brief.timer";
 pub const DEFAULT_BRIEF_SCHEDULE: &str = "07:00";
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -194,7 +194,7 @@ pub fn format_brief_notification(
     edition: Option<&DailyBriefEdition>,
     record: &DigestRecord,
 ) -> (String, String) {
-    let summary = "Omafeed Morning Brief".to_string();
+    let summary = "Omafeeds Morning Brief".to_string();
     let Some(edition) = edition else {
         let first_line = record
             .content
@@ -240,8 +240,8 @@ pub fn format_brief_notification(
 pub fn send_desktop_notification(summary: &str, body: &str) -> Result<()> {
     let output = Command::new("notify-send")
         .args([
-            "--app-name=Omafeed",
-            "--icon=omafeed",
+            "--app-name=Omafeeds",
+            "--icon=omafeeds",
             "--urgency=normal",
             "--",
             summary,
@@ -363,7 +363,7 @@ pub fn render_service_unit(cfg: &ServiceUnitConfig) -> String {
 
     format!(
         "[Unit]\n\
-Description=Omafeed Pre-Baked Morning Brief\n\
+Description=Omafeeds Pre-Baked Morning Brief\n\
 After=network-online.target\n\
 Wants=network-online.target\n\
 \n\
@@ -377,7 +377,7 @@ ExecStart={exec_start}\n"
 pub fn render_timer_unit(cfg: &ServiceUnitConfig) -> String {
     format!(
         "[Unit]\n\
-Description=Run Omafeed Morning Brief on schedule\n\
+Description=Run Omafeeds Morning Brief on schedule\n\
 \n\
 [Timer]\n\
 OnCalendar={}\n\

@@ -9,7 +9,7 @@ const MAX_IMAGE_BYTES: usize = 4 * 1024 * 1024;
 pub fn cache_dir() -> PathBuf {
     dirs::cache_dir()
         .unwrap_or_else(std::env::temp_dir)
-        .join("omafeed")
+        .join("omafeeds")
         .join("images")
 }
 
@@ -38,7 +38,7 @@ pub fn fetch_image_cached(url: &str) -> Option<PathBuf> {
 
     let client = reqwest::blocking::Client::builder()
         .timeout(Duration::from_secs(10))
-        .user_agent("Omafeed/0.1 (+https://omarchy.org)")
+        .user_agent("Omafeeds/0.1 (+https://omarchy.org)")
         .build()
         .ok()?;
 

@@ -38,13 +38,13 @@ pub struct TopStoriesSnapshot {
 }
 
 /// Returns the default path for the Omarchy bar plugin's watched JSON snapshot:
-/// `$XDG_STATE_HOME/omafeed/bar-status.json` or `~/.local/state/omafeed/bar-status.json`.
+/// `$XDG_STATE_HOME/omafeeds/bar-status.json` or `~/.local/state/omafeeds/bar-status.json`.
 pub fn default_bar_status_path() -> PathBuf {
     if let Ok(state_home) = std::env::var("XDG_STATE_HOME") {
         let trimmed = state_home.trim();
         if !trimmed.is_empty() {
             return PathBuf::from(trimmed)
-                .join("omafeed")
+                .join("omafeeds")
                 .join("bar-status.json");
         }
     }
@@ -52,7 +52,7 @@ pub fn default_bar_status_path() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("."))
         .join(".local")
         .join("state")
-        .join("omafeed")
+        .join("omafeeds")
         .join("bar-status.json")
 }
 
@@ -105,7 +105,7 @@ pub fn build_top_stories_snapshot(db: &Storage, limit: usize) -> Result<TopStori
                 db_article
                     .as_ref()
                     .map(|a| a.feed_title.clone())
-                    .unwrap_or_else(|| "Omafeed".into())
+                    .unwrap_or_else(|| "Omafeeds".into())
             };
 
             let published_label = if !story.published_label.trim().is_empty() {

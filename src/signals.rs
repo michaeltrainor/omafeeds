@@ -212,7 +212,7 @@ pub fn build_watchlist_notifications(matches: &[(&Article, Vec<String>)]) -> Vec
             .iter()
             .map(|(article, topics)| {
                 let topic_label = topics.join(", ");
-                let summary = format!("Omafeed · ★ {topic_label}");
+                let summary = format!("Omafeeds · ★ {topic_label}");
                 let body = format!("{} — {}", article.feed_title, article.title);
                 (summary, body)
             })
@@ -220,7 +220,7 @@ pub fn build_watchlist_notifications(matches: &[(&Article, Vec<String>)]) -> Vec
     }
 
     let count = matches.len();
-    let summary = format!("Omafeed Watchlist · {count} new stories");
+    let summary = format!("Omafeeds Watchlist · {count} new stories");
     let mut lines: Vec<String> = matches
         .iter()
         .take(3)
@@ -241,7 +241,7 @@ pub fn dispatch_watchlist_notifications(matches: &[(&Article, Vec<String>)]) {
     let payloads = build_watchlist_notifications(matches);
     for (summary, body) in payloads {
         match Command::new("notify-send")
-            .args(["--app-name=Omafeed", &summary, &body])
+            .args(["--app-name=Omafeeds", &summary, &body])
             .status()
         {
             Ok(status) if !status.success() => {

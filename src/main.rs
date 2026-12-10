@@ -6,26 +6,26 @@ use gpui::{
     App, Bounds, TitlebarOptions, WindowBounds, WindowOptions, prelude::*, px, size,
 };
 use gpui_platform::application;
-use omafeed::agent::{
+use omafeeds::agent::{
     discover_agents, populate_category_with_agent, search_feeds_with_agent,
     verify_catalog_entries_parallel,
 };
-use omafeed::catalog::fetch_community_directories;
-use omafeed::config::UserSettings;
-use omafeed::feeds::fetch_and_parse_feed;
-use omafeed::ipc::{IpcCommand, try_send_to_running_instance};
-use omafeed::models::{NavTarget, PresentationMode};
-use omafeed::service::{
+use omafeeds::catalog::fetch_community_directories;
+use omafeeds::config::UserSettings;
+use omafeeds::feeds::fetch_and_parse_feed;
+use omafeeds::ipc::{IpcCommand, try_send_to_running_instance};
+use omafeeds::models::{NavTarget, PresentationMode};
+use omafeeds::service::{
     BriefOptions, DEFAULT_BRIEF_SCHEDULE, ServiceUnitConfig, disable_user_service,
     edition_story_count, enable_user_service, normalize_calendar_spec, query_service_status,
     run_headless_brief,
 };
-use omafeed::storage::Storage;
-use omafeed::top_stories::{
+use omafeeds::storage::Storage;
+use omafeeds::top_stories::{
     DEFAULT_TOP_STORIES_LIMIT, build_top_stories_snapshot, default_bar_status_path,
     refresh_bar_status_file, write_snapshot_atomic,
 };
-use omafeed::ui::app::{ActiveModal, LaunchOptions, OmafeedApp, bind_app_keys};
+use omafeeds::ui::app::{ActiveModal, LaunchOptions, OmafeedsApp, bind_app_keys};
 
 fn main() -> ExitCode {
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("warn")).init();
@@ -40,7 +40,7 @@ fn main() -> ExitCode {
                 return ExitCode::SUCCESS;
             }
             "-V" | "--version" | "version" => {
-                println!("omafeed {}", env!("CARGO_PKG_VERSION"));
+                println!("omafeeds {}", env!("CARGO_PKG_VERSION"));
                 return ExitCode::SUCCESS;
             }
             "agents" => return cli_agents(&args[i + 1..]),
@@ -86,7 +86,7 @@ fn main() -> ExitCode {
                 }
             }
             other if other.starts_with('-') => {
-                eprintln!("Unknown option: {other}\nRun `omafeed --help` for usage.");
+                eprintln!("Unknown option: {other}\nRun `omafeeds --help` for usage.");
                 return ExitCode::from(2);
             }
             _ => {}
@@ -94,7 +94,7 @@ fn main() -> ExitCode {
         i += 1;
     }
 
-    // Single-instance IPC: if Omafeed is already running, forward the request and exit.
+    // Single-instance IPC: if Omafeeds is already running, forward the request and exit.
     let ipc_cmd = if let Some(article_id) = opts.initial_article_id {
         IpcCommand::OpenArticle { article_id }
     } else if let Some(nav) = &opts.initial_nav {
@@ -122,22 +122,22 @@ fn main() -> ExitCode {
 
 fn print_help() {
     println!(
-        "Omafeed {} — GPU-accelerated Omarchy RSS reader (GPUI)\n\n\
+        "Omafeeds {} — GPU-accelerated Omarchy RSS reader (GPUI)\n\n\
 Usage:\n  \
-  omafeed                              Launch the desktop RSS reader\n  \
-  omafeed open                         Launch the desktop RSS reader\n  \
-  omafeed open --article <id>          Deep-link to an article (uses running instance via IPC)\n  \
-  omafeed top-stories [--json]         Print top 5 stories & unread/breaking status\n  \
-  omafeed agents [--json]              List detected Omarchy AI agents\n  \
-  omafeed sync [--json]                Refresh all subscribed feeds headlessly\n  \
-  omafeed brief [--sync] [--notify] [--json]\n                                       Generate & save a deduplicated Daily Brief headlessly\n  \
-  omafeed service <enable|disable|status> [--at <time>] [--json]\n                                       Manage the user systemd Morning Brief timer\n  \
-  omafeed discover <topic> [--json]    Search feeds (cache-first, then Omarchy agent)\n  \
-  omafeed sync-catalog [--json]        Cache 1,000+ feeds from free OPML directories\n  \
-  omafeed fill-catalog <cat> [--json]  Populate a catalog category using your Omarchy agent\n  \
-  omafeed export-opml                  Print subscriptions as OPML 2.0 XML\n  \
-  omafeed --version                    Print version\n  \
-  omafeed --help                       Print this help",
+  omafeeds                              Launch the desktop RSS reader\n  \
+  omafeeds open                         Launch the desktop RSS reader\n  \
+  omafeeds open --article <id>          Deep-link to an article (uses running instance via IPC)\n  \
+  omafeeds top-stories [--json]         Print top 5 stories & unread/breaking status\n  \
+  omafeeds agents [--json]              List detected Omarchy AI agents\n  \
+  omafeeds sync [--json]                Refresh all subscribed feeds headlessly\n  \
+  omafeeds brief [--sync] [--notify] [--json]\n                                       Generate & save a deduplicated Daily Brief headlessly\n  \
+  omafeeds service <enable|disable|status> [--at <time>] [--json]\n                                       Manage the user systemd Morning Brief timer\n  \
+  omafeeds discover <topic> [--json]    Search feeds (cache-first, then Omarchy agent)\n  \
+  omafeeds sync-catalog [--json]        Cache 1,000+ feeds from free OPML directories\n  \
+  omafeeds fill-catalog <cat> [--json]  Populate a catalog category using your Omarchy agent\n  \
+  omafeeds export-opml                  Print subscriptions as OPML 2.0 XML\n  \
+  omafeeds --version                    Print version\n  \
+  omafeeds --help                       Print this help",
         env!("CARGO_PKG_VERSION")
     );
 }
@@ -276,7 +276,7 @@ fn cli_discover(args: &[String]) -> ExitCode {
         .collect();
     let query = topic.join(" ");
     if query.is_empty() {
-        eprintln!("Usage: omafeed discover <topic> [--json] [--force-agent]");
+        eprintln!("Usage: omafeeds discover <topic> [--json] [--force-agent]");
         return ExitCode::from(2);
     }
     let settings = UserSettings::load();
@@ -375,7 +375,7 @@ fn cli_fill_catalog(args: &[String]) -> ExitCode {
         .collect();
     let category = cat_parts.join(" ");
     if category.is_empty() {
-        eprintln!("Usage: omafeed fill-catalog <category> [--json]");
+        eprintln!("Usage: omafeeds fill-catalog <category> [--json]");
         return ExitCode::from(2);
     }
     let settings = UserSettings::load();
@@ -456,7 +456,7 @@ fn cli_brief(args: &[String]) -> ExitCode {
             }
             "-h" | "--help" => {
                 println!(
-                    "Usage: omafeed brief [--sync] [--notify] [--json] [--agent <id>]\n\n\
+                    "Usage: omafeeds brief [--sync] [--notify] [--json] [--agent <id>]\n\n\
 Options:\n  \
   --sync         Refresh all subscribed feeds before generating the brief\n  \
   --notify       Send a desktop notification via notify-send\n  \
@@ -467,8 +467,8 @@ Options:\n  \
             }
             other => {
                 eprintln!(
-                    "Unknown option for `omafeed brief`: {other}\n\
-Usage: omafeed brief [--sync] [--notify] [--json] [--agent <id>]"
+                    "Unknown option for `omafeeds brief`: {other}\n\
+Usage: omafeeds brief [--sync] [--notify] [--json] [--agent <id>]"
                 );
                 return ExitCode::from(2);
             }
@@ -488,7 +488,7 @@ Usage: omafeed brief [--sync] [--notify] [--json] [--agent <id>]"
 
     match run_headless_brief(&db, &settings, &opts) {
         Ok(res) => {
-            let _ = omafeed::top_stories::refresh_bar_status_file(&db);
+            let _ = omafeeds::top_stories::refresh_bar_status_file(&db);
             if let Some(ref notify_err) = res.notification_error {
                 eprintln!("warning: desktop notification failed: {notify_err}");
             }
@@ -553,16 +553,16 @@ Usage: omafeed brief [--sync] [--notify] [--json] [--agent <id>]"
 fn cli_service(args: &[String]) -> ExitCode {
     let Some(action) = args.first().map(String::as_str) else {
         eprintln!(
-            "Usage: omafeed service <enable|disable|status> [--at <time>] [--no-notify] [--agent <id>] [--json]"
+            "Usage: omafeeds service <enable|disable|status> [--at <time>] [--no-notify] [--agent <id>] [--json]"
         );
         return ExitCode::from(2);
     };
 
     if matches!(action, "-h" | "--help" | "help") {
         println!(
-            "Usage: omafeed service <enable|disable|status> [options]\n\n\
+            "Usage: omafeeds service <enable|disable|status> [options]\n\n\
 Actions:\n  \
-  enable         Install & enable ~/.config/systemd/user/omafeed-brief.{{service,timer}}\n  \
+  enable         Install & enable ~/.config/systemd/user/omafeeds-brief.{{service,timer}}\n  \
   disable        Disable and remove the user systemd service & timer\n  \
   status         Show installation and systemd timer status\n\n\
 Options:\n  \
@@ -602,8 +602,8 @@ Options:\n  \
             "--json" => as_json = true,
             other => {
                 eprintln!(
-                    "Unknown option for `omafeed service`: {other}\n\
-Usage: omafeed service <enable|disable|status> [--at <time>] [--no-notify] [--agent <id>] [--json]"
+                    "Unknown option for `omafeeds service`: {other}\n\
+Usage: omafeeds service <enable|disable|status> [--at <time>] [--no-notify] [--agent <id>] [--json]"
                 );
                 return ExitCode::from(2);
             }
@@ -620,7 +620,7 @@ Usage: omafeed service <enable|disable|status> [--at <time>] [--no-notify] [--ag
                     return ExitCode::from(2);
                 }
             };
-            let exec_path = env::current_exe().unwrap_or_else(|_| std::path::PathBuf::from("omafeed"));
+            let exec_path = env::current_exe().unwrap_or_else(|_| std::path::PathBuf::from("omafeeds"));
             let cfg = ServiceUnitConfig {
                 exec_path,
                 schedule,
@@ -634,7 +634,7 @@ Usage: omafeed service <enable|disable|status> [--at <time>] [--no-notify] [--ag
         other => {
             eprintln!(
                 "Unknown service action: {other}\n\
-Usage: omafeed service <enable|disable|status> [--at <time>] [--no-notify] [--agent <id>] [--json]"
+Usage: omafeeds service <enable|disable|status> [--at <time>] [--no-notify] [--agent <id>] [--json]"
             );
             return ExitCode::from(2);
         }
@@ -657,7 +657,7 @@ Usage: omafeed service <enable|disable|status> [--at <time>] [--no-notify] [--ag
                 } else {
                     "not installed"
                 };
-                println!("Omafeed Morning Brief service: {state}");
+                println!("Omafeeds Morning Brief service: {state}");
                 if let Some(ref sched) = status.schedule {
                     println!("  Schedule:     {sched}");
                 }
@@ -721,7 +721,7 @@ fn cli_top_stories(args: &[String]) -> ExitCode {
         );
     } else {
         println!(
-            "Omafeed · {} unread · {} breaking",
+            "Omafeeds · {} unread · {} breaking",
             snapshot.unread_count, snapshot.breaking_count
         );
         for (idx, s) in snapshot.stories.iter().enumerate() {
@@ -759,15 +759,15 @@ fn run_gui(opts: LaunchOptions) {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
                 window_min_size: Some(size(px(960.0), px(620.0))),
                 titlebar: Some(TitlebarOptions {
-                    title: Some("Omafeed".into()),
+                    title: Some("Omafeeds".into()),
                     ..Default::default()
                 }),
-                app_id: Some("omafeed".into()),
+                app_id: Some("omafeeds".into()),
                 ..Default::default()
             },
             move |window, cx| {
                 cx.activate(true);
-                cx.new(|cx| OmafeedApp::new(opts, window, cx))
+                cx.new(|cx| OmafeedsApp::new(opts, window, cx))
             },
         )
         .detach_and_log_err(cx);
