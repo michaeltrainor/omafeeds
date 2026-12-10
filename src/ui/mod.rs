@@ -1,6 +1,7 @@
 pub mod app;
 pub mod article_list;
 pub mod command_palette;
+pub mod compare;
 pub mod discover;
 pub mod feed_health;
 pub mod modals;

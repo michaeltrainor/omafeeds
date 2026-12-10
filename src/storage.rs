@@ -12,8 +12,8 @@ use rusqlite::{Connection, OptionalExtension, params};
 use crate::catalog::curated_catalog;
 use crate::feeds::{ParsedArticle, starter_subscriptions};
 use crate::models::{
-    Article, CatalogEntry, DigestRecord, Feed, FeedHealthReport, NavTarget, SmartCounts, SortOrder,
-    classify_feed_health,
+    Article, CatalogEntry, CoverageComparison, DigestRecord, Feed, FeedHealthReport, NavTarget,
+    SmartCounts, SortOrder, classify_feed_health,
 };
 use crate::signals::{is_article_muted, matches_keyword};
 
@@ -128,6 +128,14 @@ impl Storage {
             CREATE TABLE IF NOT EXISTS app_meta (
                 key TEXT PRIMARY KEY,
                 value TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS coverage_comparisons (
+                cache_key TEXT PRIMARY KEY,
+                primary_article_id INTEGER NOT NULL,
+                comparison_json TEXT NOT NULL,
+                agent_name TEXT NOT NULL,
+                created_at TEXT NOT NULL
             );
             ",
         )?;
@@ -845,6 +853,79 @@ impl Storage {
         Ok(counts)
     }
 
+    pub fn get_articles_by_ids(&self, ids: &[i64]) -> Result<Vec<Article>> {
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let placeholders = vec!["?"; ids.len()].join(", ");
+        let sql = format!(
+            "SELECT
+                a.id, a.feed_id, f.title, f.category, a.guid, a.title, a.url, a.author,
+                a.summary, a.content_html, a.content_text, a.image_url, a.published_at,
+                a.is_read, a.is_starred, a.is_read_later, a.ai_summary, a.ai_takeaways,
+                a.full_content_html, a.full_content_text, a.full_image_url, a.full_fetched_at
+             FROM articles a
+             JOIN feeds f ON f.id = a.feed_id
+             WHERE a.id IN ({placeholders})"
+        );
+        let dyn_params: Vec<rusqlite::types::Value> = ids
+            .iter()
+            .map(|id| rusqlite::types::Value::Integer(*id))
+            .collect();
+        let mut stmt = self.conn.prepare(&sql)?;
+        let rows = stmt.query_map(rusqlite::params_from_iter(dyn_params.iter()), |row| {
+            let pub_raw: String = row.get(12)?;
+            let published_at = DateTime::parse_from_rfc3339(&pub_raw)
+                .map(|dt| dt.with_timezone(&Utc))
+                .unwrap_or_else(|_| Utc::now());
+            let full_fetched_raw: Option<String> = row.get(21)?;
+            let full_fetched_at = full_fetched_raw
+                .and_then(|s| DateTime::parse_from_rfc3339(&s).ok())
+                .map(|dt| dt.with_timezone(&Utc));
+            Ok(Article {
+                id: row.get(0)?,
+                feed_id: row.get(1)?,
+                feed_title: row.get(2)?,
+                feed_category: row.get(3)?,
+                guid: row.get(4)?,
+                title: row.get(5)?,
+                url: row.get(6)?,
+                author: row.get(7)?,
+                summary: row.get(8)?,
+                content_html: row.get(9)?,
+                content_text: row.get(10)?,
+                image_url: row.get(11)?,
+                published_at,
+                is_read: row.get::<_, i64>(13)? != 0,
+                is_starred: row.get::<_, i64>(14)? != 0,
+                is_read_later: row.get::<_, i64>(15)? != 0,
+                ai_summary: row.get(16)?,
+                ai_takeaways: row.get(17)?,
+                full_content_html: row.get(18)?,
+                full_content_text: row.get(19)?,
+                full_image_url: row.get(20)?,
+                full_fetched_at,
+            })
+        })?;
+
+        let mut by_id = std::collections::HashMap::new();
+        for r in rows {
+            let art = r?;
+            by_id.insert(art.id, art);
+        }
+
+        let mut ordered = Vec::with_capacity(ids.len());
+        let mut seen = HashSet::new();
+        for id in ids {
+            if seen.insert(*id)
+                && let Some(art) = by_id.remove(id)
+            {
+                ordered.push(art);
+            }
+        }
+        Ok(ordered)
+    }
+
     pub fn smart_counts(&self) -> Result<SmartCounts> {
         let (all, unread, starred, read_later): (i64, i64, i64, i64) = self.conn.query_row(
             "SELECT
@@ -1130,6 +1211,62 @@ impl Storage {
             out.push(r?);
         }
         Ok(out)
+    }
+
+    // --- Coverage Comparisons Cache ---
+
+    pub fn get_coverage_comparison(&self, cache_key: &str) -> Result<Option<CoverageComparison>> {
+        let raw: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT comparison_json FROM coverage_comparisons WHERE cache_key = ?1",
+                params![cache_key],
+                |row| row.get(0),
+            )
+            .optional()?;
+        match raw {
+            Some(json) => {
+                let parsed: CoverageComparison =
+                    serde_json::from_str(&json).context("parsing cached coverage comparison")?;
+                Ok(Some(parsed))
+            }
+            None => Ok(None),
+        }
+    }
+
+    pub fn save_coverage_comparison(
+        &self,
+        cache_key: &str,
+        primary_article_id: i64,
+        comparison: &CoverageComparison,
+    ) -> Result<()> {
+        let json = serde_json::to_string(comparison)
+            .context("serializing coverage comparison for cache")?;
+        self.conn.execute(
+            "INSERT OR REPLACE INTO coverage_comparisons (
+                cache_key, primary_article_id, comparison_json, agent_name, created_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![
+                cache_key,
+                primary_article_id,
+                json,
+                comparison.agent_name,
+                comparison.generated_at.to_rfc3339(),
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn list_cached_coverage_keys(&self) -> Result<HashSet<String>> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT cache_key FROM coverage_comparisons")?;
+        let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
+        let mut keys = HashSet::new();
+        for r in rows {
+            keys.insert(r?);
+        }
+        Ok(keys)
     }
 
     // --- OPML Import / Export ---

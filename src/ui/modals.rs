@@ -19,6 +19,9 @@ impl OmafeedApp {
             ActiveModal::CommandPalette => self
                 .render_command_palette_modal(window, cx)
                 .into_any_element(),
+            ActiveModal::CompareCoverage => self
+                .render_compare_coverage_modal(window, cx)
+                .into_any_element(),
         };
 
         div()
