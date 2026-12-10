@@ -15,6 +15,9 @@ impl OmafeedApp {
             ActiveModal::AddFeed => self.render_add_feed_modal(window, cx).into_any_element(),
             ActiveModal::Settings => self.render_settings_modal(window, cx).into_any_element(),
             ActiveModal::Shortcuts => self.render_shortcuts_modal(cx).into_any_element(),
+            ActiveModal::CompareCoverage => self
+                .render_compare_coverage_modal(window, cx)
+                .into_any_element(),
         };
 
         div()

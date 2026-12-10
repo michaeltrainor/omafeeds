@@ -10,7 +10,7 @@ use crate::config::UserSettings;
 use crate::feeds::verify_feed_url;
 use crate::models::{
     AgentInfo, AiActionKind, Article, BriefCoverage, BriefSection, BriefStory, CatalogEntry,
-    DailyBriefEdition,
+    CoverageComparison, DailyBriefEdition, FramingDifference, SourceAngle, SourceUniqueDetails,
 };
 
 struct KnownAgentSpec {
@@ -699,6 +699,288 @@ fn extract_brief_from_value(value: &serde_json::Value) -> Result<Option<RawDaily
             }
             match extract_raw_daily_brief(text) {
                 Ok(brief) => Ok(Some(brief)),
+                Err(_) => Ok(None),
+            }
+        }
+        _ => Ok(None),
+    }
+}
+
+const COVERAGE_COMPARISON_JSON_SCHEMA: &str = r#"{"type":"object","properties":{"story_headline":{"type":"string"},"consensus":{"type":"array","items":{"type":"string"}},"unique_details":{"type":"array","items":{"type":"object","properties":{"source_name":{"type":"string"},"details":{"type":"array","items":{"type":"string"}}},"required":["source_name","details"],"additionalProperties":false}},"framing_differences":{"type":"array","items":{"type":"object","properties":{"aspect":{"type":"string"},"comparison":{"type":"string"},"source_angles":{"type":"array","items":{"type":"object","properties":{"source_name":{"type":"string"},"angle":{"type":"string"}},"required":["source_name","angle"],"additionalProperties":false}}},"required":["aspect","comparison","source_angles"],"additionalProperties":false}}},"required":["story_headline","consensus","unique_details","framing_differences"],"additionalProperties":false}"#;
+
+#[derive(Debug, Deserialize)]
+struct RawCoverageComparison {
+    #[serde(default)]
+    story_headline: String,
+    #[serde(default)]
+    consensus: Vec<String>,
+    #[serde(default)]
+    unique_details: Vec<RawSourceUniqueDetails>,
+    #[serde(default)]
+    framing_differences: Vec<RawFramingDifference>,
+}
+
+#[derive(Debug, Deserialize)]
+struct RawSourceUniqueDetails {
+    #[serde(default)]
+    source_name: String,
+    #[serde(default)]
+    details: Vec<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct RawFramingDifference {
+    #[serde(default)]
+    aspect: String,
+    #[serde(default)]
+    comparison: String,
+    #[serde(default)]
+    source_angles: Vec<RawSourceAngle>,
+}
+
+#[derive(Debug, Deserialize)]
+struct RawSourceAngle {
+    #[serde(default)]
+    source_name: String,
+    #[serde(default)]
+    angle: String,
+}
+
+/// Runs a structured Ground News-style coverage comparison across a clustered story's
+/// primary and merged duplicate articles using the active Omarchy agent.
+pub fn run_coverage_comparison(
+    settings: &UserSettings,
+    story_headline: &str,
+    articles: &[Article],
+) -> Result<(String, CoverageComparison)> {
+    if articles.len() < 2 {
+        return Err(anyhow!(
+            "At least 2 stored articles are required to compare coverage."
+        ));
+    }
+
+    let sample: &[Article] = &articles[..articles.len().min(8)];
+    let mut sources_text = String::new();
+    for (idx, a) in sample.iter().enumerate() {
+        let raw_body = if !a.content_text.trim().is_empty() {
+            a.content_text.trim()
+        } else {
+            a.summary.trim()
+        };
+        let body: String = if raw_body.chars().count() > 2500 {
+            raw_body.chars().take(2500).collect()
+        } else {
+            raw_body.to_string()
+        };
+        sources_text.push_str(&format!(
+            "=== Source {}: {} (id={}) ===\nHeadline: {}\nPublished: {}\nURL: {}\nContent:\n{}\n\n",
+            idx + 1,
+            a.feed_title,
+            a.id,
+            a.title,
+            a.published_at.format("%Y-%m-%d %H:%M UTC"),
+            a.url,
+            body
+        ));
+    }
+
+    let prompt = format!(
+        "You are an impartial media analyst comparing how multiple publications covered the same news story (similar to Ground News).\n\
+Do NOT run shell commands, curl, or other tools.\n\
+Story: \"{story_headline}\"\n\n\
+Analyze the {count} source articles below and return ONLY a valid JSON object matching this shape:\n\
+- `story_headline`: Crisp neutral headline summarizing the underlying event.\n\
+- `consensus`: 3 to 5 concise bullet points of concrete facts, figures, or outcomes that all or most sources agree on.\n\
+- `unique_details`: Array with one object per source (`source_name` matching the exact source name below, and `details`: 1 to 3 specific facts, quotes, data points, or context reported ONLY by that source).\n\
+- `framing_differences`: 2 to 4 objects highlighting meaningful differences in headline emphasis, tone, framing, audience focus, implied causality, or what outlets chose to highlight vs. omit. Each object has `aspect` (short 2-5 word label), `comparison` (1-2 neutral sentences summarizing the contrast), and `source_angles` (array of `{{\"source_name\", \"angle\"}}` showing how each relevant source framed it).\n\
+Stay strictly grounded in the provided article text; do not invent facts or quotes.\n\n\
+Articles:\n{sources_text}",
+        count = sample.len(),
+    );
+
+    let (agent_id, raw) =
+        run_agent_prompt_with_schema(settings, &prompt, Some(COVERAGE_COMPARISON_JSON_SCHEMA))?;
+    let comparison = parse_coverage_comparison_json(&raw, story_headline, sample, &agent_id)?;
+    Ok((agent_id, comparison))
+}
+
+/// Parses and hydrates a structured `CoverageComparison` from an agent response (including Grok's
+/// `--output-format json --json-schema` envelope, direct JSON, or markdown-fenced JSON).
+pub fn parse_coverage_comparison_json(
+    raw: &str,
+    story_headline: &str,
+    articles: &[Article],
+    agent_name: &str,
+) -> Result<CoverageComparison> {
+    let parsed = extract_raw_coverage_comparison(raw)?;
+
+    let source_id_by_name: HashMap<String, i64> = articles
+        .iter()
+        .map(|a| (a.feed_title.trim().to_lowercase(), a.id))
+        .collect();
+
+    let consensus: Vec<String> = parsed
+        .consensus
+        .into_iter()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect();
+
+    let unique_details: Vec<SourceUniqueDetails> = parsed
+        .unique_details
+        .into_iter()
+        .filter_map(|item| {
+            let source_name = item.source_name.trim().to_string();
+            let details: Vec<String> = item
+                .details
+                .into_iter()
+                .map(|d| d.trim().to_string())
+                .filter(|d| !d.is_empty())
+                .collect();
+            if source_name.is_empty() || details.is_empty() {
+                return None;
+            }
+            let article_id = source_id_by_name.get(&source_name.to_lowercase()).copied();
+            Some(SourceUniqueDetails {
+                source_name,
+                article_id,
+                details,
+            })
+        })
+        .collect();
+
+    let framing_differences: Vec<FramingDifference> = parsed
+        .framing_differences
+        .into_iter()
+        .filter_map(|diff| {
+            let aspect = diff.aspect.trim().to_string();
+            let comparison = diff.comparison.trim().to_string();
+            let source_angles: Vec<SourceAngle> = diff
+                .source_angles
+                .into_iter()
+                .filter_map(|sa| {
+                    let source_name = sa.source_name.trim().to_string();
+                    let angle = sa.angle.trim().to_string();
+                    if source_name.is_empty() || angle.is_empty() {
+                        return None;
+                    }
+                    Some(SourceAngle { source_name, angle })
+                })
+                .collect();
+            if aspect.is_empty() && comparison.is_empty() {
+                return None;
+            }
+            Some(FramingDifference {
+                aspect: if aspect.is_empty() {
+                    "Angle".into()
+                } else {
+                    aspect
+                },
+                comparison,
+                source_angles,
+            })
+        })
+        .collect();
+
+    if consensus.is_empty() && unique_details.is_empty() && framing_differences.is_empty() {
+        return Err(anyhow!(
+            "Coverage comparison response did not contain any analysis items"
+        ));
+    }
+
+    let headline = if parsed.story_headline.trim().is_empty() {
+        story_headline.trim().to_string()
+    } else {
+        parsed.story_headline.trim().to_string()
+    };
+
+    let sources: Vec<BriefCoverage> = articles
+        .iter()
+        .map(|a| BriefCoverage {
+            article_id: a.id,
+            source_name: a.feed_title.clone(),
+            title: a.title.clone(),
+            url: a.url.clone(),
+        })
+        .collect();
+
+    Ok(CoverageComparison {
+        story_headline: headline,
+        consensus,
+        unique_details,
+        framing_differences,
+        sources,
+        agent_name: agent_name.to_string(),
+        generated_at: chrono::Utc::now(),
+    })
+}
+
+fn extract_raw_coverage_comparison(raw: &str) -> Result<RawCoverageComparison> {
+    let trimmed = raw.trim();
+    if let Ok(value) = serde_json::from_str::<serde_json::Value>(trimmed)
+        && let Some(cmp) = extract_coverage_from_value(&value)?
+    {
+        return Ok(cmp);
+    }
+
+    if let Some(obj_slice) = extract_json_object(trimmed)
+        && let Ok(value) = serde_json::from_str::<serde_json::Value>(obj_slice)
+        && let Some(cmp) = extract_coverage_from_value(&value)?
+    {
+        return Ok(cmp);
+    }
+
+    Err(anyhow!(
+        "Agent response did not contain a valid structured Coverage Comparison JSON object"
+    ))
+}
+
+fn extract_coverage_from_value(
+    value: &serde_json::Value,
+) -> Result<Option<RawCoverageComparison>> {
+    match value {
+        serde_json::Value::Object(map) => {
+            if map.get("is_error").and_then(|v| v.as_bool()) == Some(true) {
+                let msg = map
+                    .get("result")
+                    .or_else(|| map.get("text"))
+                    .or_else(|| map.get("error"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("unknown agent error");
+                return Err(anyhow!("Agent returned an error: {msg}"));
+            }
+            if map.contains_key("consensus")
+                || map.contains_key("unique_details")
+                || map.contains_key("framing_differences")
+            {
+                let cmp: RawCoverageComparison = serde_json::from_value(value.clone())
+                    .context("parsing coverage comparison JSON")?;
+                return Ok(Some(cmp));
+            }
+            for key in ["structured_output", "structuredOutput"] {
+                if let Some(inner) = map.get(key)
+                    && !inner.is_null()
+                    && let Some(cmp) = extract_coverage_from_value(inner)?
+                {
+                    return Ok(Some(cmp));
+                }
+            }
+            for key in ["result", "text"] {
+                if let Some(text) = map.get(key).and_then(|v| v.as_str())
+                    && !text.trim().is_empty()
+                    && let Ok(cmp) = extract_raw_coverage_comparison(text)
+                {
+                    return Ok(Some(cmp));
+                }
+            }
+            Ok(None)
+        }
+        serde_json::Value::String(text) => {
+            if text.trim().is_empty() {
+                return Ok(None);
+            }
+            match extract_raw_coverage_comparison(text) {
+                Ok(cmp) => Ok(Some(cmp)),
                 Err(_) => Ok(None),
             }
         }

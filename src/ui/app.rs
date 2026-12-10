@@ -10,15 +10,16 @@ use gpui::{
 
 use crate::agent::{
     discover_agents, populate_category_with_agent, resolve_active_agent, run_article_ai_action,
-    run_daily_digest, search_feeds_with_agent, verify_catalog_entries_parallel,
+    run_coverage_comparison, run_daily_digest, search_feeds_with_agent,
+    verify_catalog_entries_parallel,
 };
 use crate::catalog::{all_catalog_categories, fetch_community_directories};
 use crate::config::UserSettings;
 use crate::feeds::{discover_and_fetch_feed, fetch_and_parse_feed};
 use crate::images::{cached_path_for, fetch_image_cached};
 use crate::models::{
-    AgentInfo, AiActionKind, Article, CatalogEntry, DailyBriefEdition, DigestRecord, Feed,
-    NavTarget, PresentationMode, SmartCounts, SortOrder,
+    AgentInfo, AiActionKind, Article, BriefStory, CatalogEntry, CoverageComparison,
+    DailyBriefEdition, DigestRecord, Feed, NavTarget, PresentationMode, SmartCounts, SortOrder,
 };
 use crate::storage::Storage;
 use crate::theme::{OmarchyTheme, spawn_theme_watcher};
@@ -96,6 +97,7 @@ pub enum ActiveModal {
     AddFeed,
     Settings,
     Shortcuts,
+    CompareCoverage,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -146,6 +148,14 @@ pub struct OmafeedApp {
     pub show_breaking_wire: bool,
     pub breaking_articles: Vec<Article>,
 
+    // Compare Coverage (local Ground News)
+    pub coverage_cache: HashMap<String, CoverageComparison>,
+    pub cached_coverage_keys: HashSet<String>,
+    pub active_coverage_story: Option<BriefStory>,
+    pub active_coverage_key: Option<String>,
+    pub coverage_busy_key: Option<String>,
+    pub coverage_error: Option<String>,
+
     // Cached local image paths (None = fetch in flight / unavailable)
     pub image_paths: HashMap<String, Option<PathBuf>>,
 
@@ -174,6 +184,7 @@ pub struct OmafeedApp {
     pub discover_cats_scroll: ScrollHandle,
     pub digest_scroll: ScrollHandle,
     pub breaking_wire_scroll: ScrollHandle,
+    pub coverage_scroll: ScrollHandle,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -349,6 +360,12 @@ impl OmafeedApp {
             show_digest_history: false,
             show_breaking_wire: true,
             breaking_articles: Vec::new(),
+            coverage_cache: HashMap::new(),
+            cached_coverage_keys: HashSet::new(),
+            active_coverage_story: None,
+            active_coverage_key: None,
+            coverage_busy_key: None,
+            coverage_error: None,
             image_paths: HashMap::new(),
             active_modal: opts.initial_modal,
             settings_tab: SettingsTab::Agents,
@@ -370,6 +387,7 @@ impl OmafeedApp {
             discover_cats_scroll: ScrollHandle::new(),
             digest_scroll: ScrollHandle::new(),
             breaking_wire_scroll: ScrollHandle::new(),
+            coverage_scroll: ScrollHandle::new(),
         };
 
         app.reload_all_from_db(cx);
@@ -486,6 +504,7 @@ impl OmafeedApp {
             self.breaking_articles = db
                 .query_articles(&NavTarget::AllArticles, false, "", SortOrder::NewestFirst, 30)
                 .unwrap_or_default();
+            self.cached_coverage_keys = db.list_cached_coverage_keys().unwrap_or_default();
         }
         self.reload_articles(cx);
         self.reload_catalog(cx);
@@ -1110,6 +1129,95 @@ impl OmafeedApp {
                         cx.notify();
                     }
                 }
+            });
+        })
+        .detach();
+    }
+
+    pub fn compare_story_coverage(
+        &mut self,
+        story: BriefStory,
+        force_refresh: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let cache_key = story.coverage_cache_key();
+        let ids = story.cluster_article_ids();
+        let primary_id = story.article_id;
+        let headline = story.headline.clone();
+
+        self.active_coverage_story = Some(story);
+        self.active_coverage_key = Some(cache_key.clone());
+        self.coverage_error = None;
+        self.active_modal = Some(ActiveModal::CompareCoverage);
+
+        if !force_refresh {
+            if self.coverage_cache.contains_key(&cache_key) {
+                cx.notify();
+                return;
+            }
+            if let Ok(db) = self.storage.lock()
+                && let Ok(Some(cached)) = db.get_coverage_comparison(&cache_key)
+            {
+                self.coverage_cache.insert(cache_key.clone(), cached);
+                self.cached_coverage_keys.insert(cache_key);
+                cx.notify();
+                return;
+            }
+        }
+
+        if self.coverage_busy_key.as_deref() == Some(cache_key.as_str()) {
+            cx.notify();
+            return;
+        }
+
+        let settings = self.settings.clone();
+        let storage = self.storage.clone();
+        let agent_label = self.active_agent_label();
+        self.coverage_busy_key = Some(cache_key.clone());
+        self.status_message = Some(format!(
+            "Comparing {} sources with {agent_label}…",
+            ids.len()
+        ));
+        cx.notify();
+
+        let key_for_bg = cache_key.clone();
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    let articles = {
+                        let db = storage
+                            .lock()
+                            .map_err(|_| anyhow::anyhow!("database lock poisoned"))?;
+                        db.get_articles_by_ids(&ids)?
+                    };
+                    let (agent_id, comparison) =
+                        run_coverage_comparison(&settings, &headline, &articles)?;
+                    if let Ok(db) = storage.lock() {
+                        let _ =
+                            db.save_coverage_comparison(&key_for_bg, primary_id, &comparison);
+                    }
+                    Ok::<(String, CoverageComparison), anyhow::Error>((agent_id, comparison))
+                })
+                .await;
+
+            let _ = this.update(cx, |app, cx| {
+                if app.coverage_busy_key.as_deref() == Some(cache_key.as_str()) {
+                    app.coverage_busy_key = None;
+                }
+                match result {
+                    Ok((agent_id, comparison)) => {
+                        app.coverage_cache.insert(cache_key.clone(), comparison);
+                        app.cached_coverage_keys.insert(cache_key);
+                        app.coverage_error = None;
+                        app.status_message =
+                            Some(format!("Coverage compared via {agent_id} (cached)"));
+                    }
+                    Err(err) => {
+                        app.coverage_error = Some(err.to_string());
+                    }
+                }
+                cx.notify();
             });
         })
         .detach();

@@ -2,7 +2,7 @@ use gpui::{Context, ObjectFit, Window, div, img, prelude::*, px};
 
 use crate::feeds::parse_content_blocks;
 use crate::models::{
-    AiActionKind, BriefCoverage, BriefStory, ContentBlock, DailyBriefEdition, PresentationMode,
+    AiActionKind, BriefStory, ContentBlock, DailyBriefEdition, PresentationMode,
 };
 use crate::ui::app::OmafeedApp;
 
@@ -1443,7 +1443,7 @@ impl OmafeedApp {
             None
         };
 
-        let coverage_row = self.render_brief_coverage_chips(&story.also_covered_by, "lead", cx);
+        let coverage_row = self.render_brief_coverage_chips(story, "lead", cx);
 
         div()
             .id(("brief-lead", art_id as usize))
@@ -1614,8 +1614,7 @@ impl OmafeedApp {
         } else {
             None
         };
-        let coverage_row =
-            self.render_brief_coverage_chips(&story.also_covered_by, &key_prefix, cx);
+        let coverage_row = self.render_brief_coverage_chips(story, &key_prefix, cx);
 
         div()
             .id(gpui::SharedString::from(format!("brief-card-{key_prefix}-{art_id}")))
@@ -1758,21 +1757,28 @@ impl OmafeedApp {
 
     fn render_brief_coverage_chips(
         &self,
-        coverage: &[BriefCoverage],
+        story: &BriefStory,
         prefix: &str,
         cx: &mut Context<Self>,
     ) -> Option<gpui::Div> {
-        if coverage.is_empty() {
+        if story.also_covered_by.is_empty() {
             return None;
         }
         let t = self.theme.clone();
+        let source_count = story.source_count();
+        let cache_key = story.coverage_cache_key();
+        let is_busy = self.coverage_busy_key.as_deref() == Some(cache_key.as_str());
+        let is_cached = self.coverage_cache.contains_key(&cache_key)
+            || self.cached_coverage_keys.contains(&cache_key);
+        let story_for_click = story.clone();
+
         let mut row = div().flex().flex_wrap().items_center().gap_1p5().child(
             div()
                 .text_xs()
                 .text_color(t.fg_subtle)
                 .child("Also covered by:"),
         );
-        for cov in coverage {
+        for cov in &story.also_covered_by {
             let cov_id = cov.article_id;
             let t_c = t.clone();
             row = row.child(
@@ -1801,6 +1807,35 @@ impl OmafeedApp {
                     .child(cov.source_name.clone()),
             );
         }
+        row = row.child(
+            div()
+                .id(gpui::SharedString::from(format!(
+                    "brief-compare-{prefix}-{}",
+                    story.article_id
+                )))
+                .cursor_pointer()
+                .px_2p5()
+                .py_0p5()
+                .rounded(t.small_radius())
+                .bg(t.magenta.opacity(0.16))
+                .border_1()
+                .border_color(t.magenta.opacity(0.45))
+                .text_xs()
+                .font_weight(gpui::FontWeight::SEMIBOLD)
+                .text_color(t.magenta)
+                .hover(|s| s.bg(t.magenta.opacity(0.26)).border_color(t.magenta))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    cx.stop_propagation();
+                    this.compare_story_coverage(story_for_click.clone(), false, cx);
+                }))
+                .child(if is_busy {
+                    format!("✦ Comparing {source_count} Sources…")
+                } else if is_cached {
+                    format!("✦ Compare {source_count} Sources · Cached")
+                } else {
+                    format!("✦ Compare {source_count} Sources")
+                }),
+        );
         Some(row)
     }
 }

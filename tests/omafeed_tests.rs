@@ -2,7 +2,8 @@ use std::fs;
 use std::os::unix::fs::PermissionsExt;
 
 use omafeed::agent::{
-    extract_json_array, parse_daily_brief_json, parse_suggested_feeds_json, run_agent_prompt,
+    extract_json_array, parse_coverage_comparison_json, parse_daily_brief_json,
+    parse_suggested_feeds_json, run_agent_prompt, run_coverage_comparison,
     search_feeds_with_agent,
 };
 use omafeed::config::UserSettings;
@@ -10,7 +11,8 @@ use omafeed::feeds::{
     extract_feed_links_from_html, parse_content_blocks, parse_feed_bytes,
 };
 use omafeed::models::{
-    Article, ContentBlock, DailyBriefEdition, NavTarget, PresentationMode, SortOrder,
+    Article, BriefCoverage, BriefStory, ContentBlock, DailyBriefEdition, NavTarget,
+    PresentationMode, SortOrder,
 };
 use omafeed::storage::Storage;
 use omafeed::theme::{OmarchyTheme, parse_colors_toml, read_shell_base_font_size};
@@ -574,4 +576,274 @@ fn curated_catalog_is_rich_unique_and_searchable() {
     assert!(cooking_hits.len() >= 5);
     let space_hits = db.list_catalog(None, "nasa").unwrap();
     assert!(space_hits.len() >= 1);
+}
+
+#[test]
+fn brief_story_cluster_helpers_and_cache_key_are_order_independent() {
+    let story_a = BriefStory {
+        article_id: 20,
+        headline: "Kernel 7.0 Ships".into(),
+        summary: "Summary".into(),
+        why_it_matters: String::new(),
+        source_name: "Ars Technica".into(),
+        category: "Tech".into(),
+        url: "https://ars.example/1".into(),
+        image_url: None,
+        published_label: "1h ago".into(),
+        also_covered_by: vec![
+            BriefCoverage {
+                article_id: 10,
+                source_name: "Phoronix".into(),
+                title: "Linux 7.0".into(),
+                url: "https://phoronix.example/1".into(),
+            },
+            BriefCoverage {
+                article_id: 30,
+                source_name: "LWN.net".into(),
+                title: "7.0 Release".into(),
+                url: "https://lwn.example/1".into(),
+            },
+            // Duplicate primary ID should be deduplicated
+            BriefCoverage {
+                article_id: 20,
+                source_name: "Ars Technica".into(),
+                title: "Duplicate".into(),
+                url: "https://ars.example/1".into(),
+            },
+        ],
+    };
+
+    let story_b = BriefStory {
+        article_id: 10,
+        also_covered_by: vec![
+            BriefCoverage {
+                article_id: 30,
+                source_name: "LWN.net".into(),
+                title: "7.0 Release".into(),
+                url: "https://lwn.example/1".into(),
+            },
+            BriefCoverage {
+                article_id: 20,
+                source_name: "Ars Technica".into(),
+                title: "Kernel 7.0 Ships".into(),
+                url: "https://ars.example/1".into(),
+            },
+        ],
+        ..story_a.clone()
+    };
+
+    assert_eq!(story_a.source_count(), 3);
+    assert_eq!(story_a.cluster_article_ids(), vec![20, 10, 30]);
+    assert_eq!(story_a.coverage_cache_key(), "10,20,30");
+    assert_eq!(story_a.coverage_cache_key(), story_b.coverage_cache_key());
+}
+
+#[test]
+fn parses_coverage_comparison_from_grok_envelope_fences_and_errors() {
+    let now = chrono::Utc::now();
+    let make_article = |id: i64, feed: &str, title: &str, url: &str| Article {
+        id,
+        feed_id: id,
+        feed_title: feed.into(),
+        feed_category: "Linux & Open Source".into(),
+        guid: format!("cmp-{id}"),
+        title: title.into(),
+        url: url.into(),
+        author: None,
+        summary: format!("Summary from {feed}"),
+        content_html: String::new(),
+        content_text: format!("Full reporting from {feed} on {title}."),
+        image_url: None,
+        published_at: now,
+        is_read: false,
+        is_starred: false,
+        is_read_later: false,
+        ai_summary: None,
+        ai_takeaways: None,
+    };
+
+    let articles = vec![
+        make_article(10, "Ars Technica", "Linux 7.0 Released", "https://ars.example/linux-7"),
+        make_article(11, "Phoronix", "Linux 7.0 Benchmarks", "https://phoronix.example/linux-7"),
+        make_article(12, "LWN.net", "Linux 7.0 Merge Window", "https://lwn.example/linux-7"),
+    ];
+
+    let grok_envelope = r#"{
+      "is_error": false,
+      "structured_output": {
+        "story_headline": "Linux 7.0 Kernel Release",
+        "consensus": [
+          "Linus Torvalds tagged Linux 7.0 on schedule.",
+          "The release introduces major scheduler and AMD/Intel driver updates.",
+          "   "
+        ],
+        "unique_details": [
+          {
+            "source_name": "Phoronix",
+            "details": ["Published 40-workload Ryzen 9 benchmark suite showing 12% gains."]
+          },
+          {
+            "source_name": "LWN.net",
+            "details": ["Detailed the internal Rust-for-Linux binder review debates."]
+          },
+          {
+            "source_name": "EmptySource",
+            "details": ["   "]
+          }
+        ],
+        "framing_differences": [
+          {
+            "aspect": "Primary Focus",
+            "comparison": "Consumer usability vs. raw hardware performance vs. kernel architecture.",
+            "source_angles": [
+              { "source_name": "Ars Technica", "angle": "Frames 7.0 around desktop responsiveness for everyday Linux users." },
+              { "source_name": "Phoronix", "angle": "Focuses on quantitative gaming and server throughput benchmarks." },
+              { "source_name": "LWN.net", "angle": "Highlights maintainer process and subsystem design tradeoffs." }
+            ]
+          }
+        ]
+      }
+    }"#;
+
+    let cmp = parse_coverage_comparison_json(grok_envelope, "Fallback Headline", &articles, "grok")
+        .unwrap();
+    assert_eq!(cmp.story_headline, "Linux 7.0 Kernel Release");
+    assert_eq!(cmp.agent_name, "grok");
+    assert_eq!(cmp.consensus.len(), 2);
+    assert_eq!(cmp.sources.len(), 3);
+    assert_eq!(cmp.unique_details.len(), 2);
+    assert_eq!(cmp.unique_details[0].source_name, "Phoronix");
+    assert_eq!(cmp.unique_details[0].article_id, Some(11));
+    assert_eq!(cmp.unique_details[1].source_name, "LWN.net");
+    assert_eq!(cmp.unique_details[1].article_id, Some(12));
+    assert_eq!(cmp.framing_differences.len(), 1);
+    assert_eq!(cmp.framing_differences[0].source_angles.len(), 3);
+
+    // Markdown-fenced JSON with surrounding prose also parses cleanly.
+    let fenced = r#"Here is the comparison:
+```json
+{
+  "story_headline": "",
+  "consensus": ["Both outlets confirm the 7.0 release date."],
+  "unique_details": [],
+  "framing_differences": []
+}
+```"#;
+    let cmp2 =
+        parse_coverage_comparison_json(fenced, "Fallback Headline", &articles, "claude").unwrap();
+    assert_eq!(cmp2.story_headline, "Fallback Headline");
+    assert_eq!(cmp2.consensus.len(), 1);
+
+    // Grok error envelope surfaces the agent error cleanly.
+    let err_env = r#"{"is_error": true, "result": "Rate limit exceeded"}"#;
+    let err = parse_coverage_comparison_json(err_env, "H", &articles, "grok").unwrap_err();
+    assert!(err.to_string().contains("Rate limit exceeded"));
+}
+
+#[test]
+fn storage_loads_cluster_articles_and_caches_coverage_comparisons() {
+    let db = Storage::open_in_memory().unwrap();
+    let feed_a = db
+        .add_feed("Ars Technica", "https://ars.example/rss", "", "Tech", "", None)
+        .unwrap();
+    let feed_b = db
+        .add_feed("Phoronix", "https://phoronix.example/rss", "", "Linux", "", None)
+        .unwrap();
+
+    let rss_a = br#"<?xml version="1.0" encoding="UTF-8"?><rss version="2.0"><channel><title>Ars</title><link>https://ars.example</link>
+      <item><guid>ars-1</guid><title>Linux 7.0 Arrives</title><link>https://ars.example/1</link><description>Ars coverage.</description></item>
+    </channel></rss>"#;
+    let rss_b = br#"<?xml version="1.0" encoding="UTF-8"?><rss version="2.0"><channel><title>Phoronix</title><link>https://phoronix.example</link>
+      <item><guid>phx-1</guid><title>Linux 7.0 Benchmarks</title><link>https://phoronix.example/1</link><description>Phoronix benchmarks.</description></item>
+    </channel></rss>"#;
+
+    db.upsert_articles(feed_a, &parse_feed_bytes(rss_a, "https://ars.example/rss").unwrap().articles)
+        .unwrap();
+    db.upsert_articles(feed_b, &parse_feed_bytes(rss_b, "https://phoronix.example/rss").unwrap().articles)
+        .unwrap();
+
+    let all = db
+        .query_articles(&NavTarget::AllArticles, false, "", SortOrder::NewestFirst, 10)
+        .unwrap();
+    let id_a = all.iter().find(|a| a.feed_title == "Ars Technica").unwrap().id;
+    let id_b = all.iter().find(|a| a.feed_title == "Phoronix").unwrap().id;
+
+    // get_articles_by_ids preserves requested order and skips unknown IDs.
+    let loaded = db.get_articles_by_ids(&[id_b, 99999, id_a]).unwrap();
+    assert_eq!(loaded.len(), 2);
+    assert_eq!(loaded[0].id, id_b);
+    assert_eq!(loaded[1].id, id_a);
+
+    let cache_key = format!("{},{}", id_a.min(id_b), id_a.max(id_b));
+    assert!(db.get_coverage_comparison(&cache_key).unwrap().is_none());
+
+    let raw = r#"{"story_headline":"Linux 7.0","consensus":["Shipped today"],"unique_details":[{"source_name":"Phoronix","details":["Benchmarks"]}],"framing_differences":[]}"#;
+    let cmp = parse_coverage_comparison_json(raw, "Linux 7.0", &loaded, "grok").unwrap();
+    db.save_coverage_comparison(&cache_key, id_b, &cmp).unwrap();
+
+    let hit = db.get_coverage_comparison(&cache_key).unwrap().unwrap();
+    assert_eq!(hit, cmp);
+    assert!(db.list_cached_coverage_keys().unwrap().contains(&cache_key));
+
+    // Re-saving under the same key overwrites cleanly.
+    let raw2 = r#"{"story_headline":"Linux 7.0 Updated","consensus":["Updated fact"],"unique_details":[],"framing_differences":[]}"#;
+    let cmp2 = parse_coverage_comparison_json(raw2, "Linux 7.0", &loaded, "claude").unwrap();
+    db.save_coverage_comparison(&cache_key, id_b, &cmp2).unwrap();
+    let hit2 = db.get_coverage_comparison(&cache_key).unwrap().unwrap();
+    assert_eq!(hit2.story_headline, "Linux 7.0 Updated");
+    assert_eq!(hit2.agent_name, "claude");
+}
+
+#[test]
+fn runs_coverage_comparison_end_to_end_with_mock_agent() {
+    let dir = TempDir::new().unwrap();
+    let script = dir.path().join("mock-compare-agent.sh");
+    fs::write(
+        &script,
+        r#"#!/bin/sh
+cat <<'EOF'
+{"story_headline":"Wayland Protocol 2.0","consensus":["Wayland 2.0 is now stable."],"unique_details":[{"source_name":"Source A","details":["Notes compositor latency dropped 30%."]}],"framing_differences":[{"aspect":"Tone","comparison":"Optimistic vs cautious.","source_angles":[{"source_name":"Source A","angle":"Celebrates performance gains."},{"source_name":"Source B","angle":"Highlights legacy app migration work."}]}]}
+EOF
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let mut settings = UserSettings::default();
+    settings.preferred_agent = "custom".into();
+    settings.custom_agent_command = format!("{} {{prompt}}", script.display());
+
+    let now = chrono::Utc::now();
+    let make_art = |id: i64, source: &str| Article {
+        id,
+        feed_id: id,
+        feed_title: source.into(),
+        feed_category: "Linux".into(),
+        guid: format!("g-{id}"),
+        title: format!("Wayland 2.0 by {source}"),
+        url: format!("https://example.org/{id}"),
+        author: None,
+        summary: "Summary".into(),
+        content_html: String::new(),
+        content_text: format!("Detailed text from {source}."),
+        image_url: None,
+        published_at: now,
+        is_read: false,
+        is_starred: false,
+        is_read_later: false,
+        ai_summary: None,
+        ai_takeaways: None,
+    };
+
+    let single = vec![make_art(1, "Source A")];
+    let err = run_coverage_comparison(&settings, "Wayland 2.0", &single).unwrap_err();
+    assert!(err.to_string().contains("At least 2"));
+
+    let pair = vec![make_art(1, "Source A"), make_art(2, "Source B")];
+    let (agent_id, cmp) = run_coverage_comparison(&settings, "Wayland 2.0", &pair).unwrap();
+    assert_eq!(agent_id, "custom");
+    assert_eq!(cmp.story_headline, "Wayland Protocol 2.0");
+    assert_eq!(cmp.consensus, vec!["Wayland 2.0 is now stable."]);
+    assert_eq!(cmp.unique_details[0].article_id, Some(1));
+    assert_eq!(cmp.framing_differences[0].source_angles.len(), 2);
 }

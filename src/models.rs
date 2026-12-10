@@ -275,6 +275,73 @@ pub struct BriefCoverage {
     pub url: String,
 }
 
+impl BriefStory {
+    pub fn source_count(&self) -> usize {
+        self.cluster_article_ids().len()
+    }
+
+    /// Returns unique article IDs in this story cluster, primary first.
+    pub fn cluster_article_ids(&self) -> Vec<i64> {
+        let mut ids = Vec::with_capacity(1 + self.also_covered_by.len());
+        ids.push(self.article_id);
+        for cov in &self.also_covered_by {
+            if !ids.contains(&cov.article_id) {
+                ids.push(cov.article_id);
+            }
+        }
+        ids
+    }
+
+    /// Order-independent cache key derived from the sorted unique article IDs in this cluster.
+    pub fn coverage_cache_key(&self) -> String {
+        let mut ids = self.cluster_article_ids();
+        ids.sort_unstable();
+        ids.iter()
+            .map(i64::to_string)
+            .collect::<Vec<_>>()
+            .join(",")
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CoverageComparison {
+    pub story_headline: String,
+    #[serde(default)]
+    pub consensus: Vec<String>,
+    #[serde(default)]
+    pub unique_details: Vec<SourceUniqueDetails>,
+    #[serde(default)]
+    pub framing_differences: Vec<FramingDifference>,
+    #[serde(default)]
+    pub sources: Vec<BriefCoverage>,
+    #[serde(default)]
+    pub agent_name: String,
+    pub generated_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SourceUniqueDetails {
+    pub source_name: String,
+    #[serde(default)]
+    pub article_id: Option<i64>,
+    #[serde(default)]
+    pub details: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct FramingDifference {
+    pub aspect: String,
+    pub comparison: String,
+    #[serde(default)]
+    pub source_angles: Vec<SourceAngle>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SourceAngle {
+    pub source_name: String,
+    pub angle: String,
+}
+
 impl DailyBriefEdition {
     /// Parses a stored digest's `content` as a structured `DailyBriefEdition`,
     /// returning `None` for legacy plain-text digests.
