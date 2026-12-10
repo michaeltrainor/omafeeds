@@ -9,8 +9,8 @@ use crate::catalog::all_catalog_categories;
 use crate::config::UserSettings;
 use crate::feeds::verify_feed_url;
 use crate::models::{
-    AgentInfo, AiActionKind, Article, BriefCoverage, BriefSection, BriefStory, CatalogEntry,
-    DailyBriefEdition,
+    AgentInfo, AiActionKind, Article, BriefCoverage, BriefScope, BriefSection, BriefStory,
+    BriefWindow, CatalogEntry, DailyBriefEdition,
 };
 
 struct KnownAgentSpec {
@@ -470,15 +470,13 @@ struct RawBriefStory {
     duplicate_article_ids: Vec<i64>,
 }
 
-pub fn run_daily_digest(
-    settings: &UserSettings,
+/// Builds the editor prompt for a Daily Brief scoped to `scope` and `window`.
+pub fn build_daily_brief_prompt(
     articles: &[Article],
-) -> Result<(String, String)> {
-    if articles.is_empty() {
-        return Err(anyhow!("No articles available to build a digest."));
-    }
-
-    let sample: &[Article] = &articles[..articles.len().min(50)];
+    scope: &BriefScope,
+    window: BriefWindow,
+) -> String {
+    let sample: &[Article] = &articles[..articles.len().min(window.sample_limit())];
     let mut items_text = String::new();
     for a in sample {
         items_text.push_str(&format!(
@@ -492,8 +490,35 @@ pub fn run_daily_digest(
         ));
     }
 
-    let prompt = format!(
-        "You are the front-page editor of a modern digital newspaper building today's Daily Brief from a user's RSS feeds.\n\
+    let window_role = match window {
+        BriefWindow::Today => {
+            "building today's Daily Brief covering the past 24 hours (Today)"
+        }
+        BriefWindow::CatchUp48h => {
+            "building a 48-Hour Catch-Up Brief covering the past 48 hours so a returning reader can get up to speed quickly"
+        }
+        BriefWindow::ThisWeek => {
+            "building a Weekly Digest synthesizing the biggest stories, trends, and standout reads from the past 7 days (This Week)"
+        }
+    };
+
+    let (scope_role, section_hint) = match scope {
+        BriefScope::AllFeeds => (
+            "from across all of the user's RSS feeds".to_string(),
+            "2 to 4 thematic news desks (e.g. \"Technology & AI\", \"Open Source & Systems\", \"World & Policy\") with 2 to 4 deduplicated stories each.".to_string(),
+        ),
+        BriefScope::Category(cat) => (
+            format!(
+                "scoped exclusively to the \"{cat}\" category folder. Focus the edition summary, lead story, and sub-topic sections specifically on themes within \"{cat}\""
+            ),
+            format!(
+                "2 to 4 focused sub-topic desks within \"{cat}\" with 2 to 4 deduplicated stories each."
+            ),
+        ),
+    };
+
+    format!(
+        "You are the front-page editor of a modern digital newspaper {window_role} {scope_role}.\n\
 Do NOT run shell commands, curl, or other tools.\n\
 CRITICAL — DEDUPLICATION & CLUSTERING:\n\
 - Many RSS feeds cover the exact same underlying news story, announcement, or event.\n\
@@ -501,19 +526,41 @@ CRITICAL — DEDUPLICATION & CLUSTERING:\n\
 - Never repeat the same `article_id` or the same underlying story across `lead_story`, `top_stories`, `sections`, and `deep_reads`.\n\
 - Every `article_id` and every ID in `duplicate_article_ids` MUST come verbatim from the `[id=...]` list below.\n\n\
 Return ONLY a valid JSON object matching this shape:\n\
-- `edition_summary`: 1-2 crisp sentences summarizing today's front page.\n\
-- `lead_story`: The single biggest story of the day.\n\
+- `edition_summary`: 1-2 crisp sentences summarizing this {} edition.\n\
+- `lead_story`: The single biggest story of this time window.\n\
 - `top_stories`: 3 to 4 major front-page stories (excluding `lead_story`).\n\
-- `sections`: 2 to 4 thematic news desks (e.g. \"Technology & AI\", \"Open Source & Systems\", \"World & Policy\") with 2 to 4 deduplicated stories each.\n\
+- `sections`: {section_hint}\n\
 - `deep_reads`: 2 to 3 standout essays, analyses, or long-form picks.\n\
 Each story object has: `article_id`, `headline` (crisp newspaper headline), `summary` (1-2 sharp sentences), `why_it_matters` (1 short sentence), and `duplicate_article_ids` (array of merged duplicate IDs, or `[]`).\n\n\
-Articles:\n{items_text}"
-    );
+Articles:\n{items_text}",
+        window.prompt_label()
+    )
+}
+
+pub fn run_daily_digest(
+    settings: &UserSettings,
+    articles: &[Article],
+) -> Result<(String, String)> {
+    run_scoped_daily_digest(settings, articles, &BriefScope::AllFeeds, BriefWindow::Today)
+}
+
+pub fn run_scoped_daily_digest(
+    settings: &UserSettings,
+    articles: &[Article],
+    scope: &BriefScope,
+    window: BriefWindow,
+) -> Result<(String, String)> {
+    if articles.is_empty() {
+        return Err(anyhow!("No articles available to build a digest."));
+    }
+
+    let sample: &[Article] = &articles[..articles.len().min(window.sample_limit())];
+    let prompt = build_daily_brief_prompt(sample, scope, window);
 
     let (agent_id, raw) =
         run_agent_prompt_with_schema(settings, &prompt, Some(DAILY_BRIEF_JSON_SCHEMA))?;
 
-    match parse_daily_brief_json(&raw, sample) {
+    match parse_daily_brief_json_with_meta(&raw, sample, scope.clone(), window) {
         Ok(edition) => {
             let serialized = serde_json::to_string_pretty(&edition)
                 .context("serializing structured daily brief")?;
@@ -528,6 +575,17 @@ Articles:\n{items_text}"
 /// `--output-format json` envelope, direct JSON, or markdown-fenced JSON), deduplicating all
 /// article IDs against the real `articles` slice.
 pub fn parse_daily_brief_json(raw: &str, articles: &[Article]) -> Result<DailyBriefEdition> {
+    parse_daily_brief_json_with_meta(raw, articles, BriefScope::AllFeeds, BriefWindow::Today)
+}
+
+/// Parses and hydrates a structured `DailyBriefEdition` with explicit `scope` and `window`
+/// metadata.
+pub fn parse_daily_brief_json_with_meta(
+    raw: &str,
+    articles: &[Article],
+    scope: BriefScope,
+    window: BriefWindow,
+) -> Result<DailyBriefEdition> {
     let parsed = extract_raw_daily_brief(raw)?;
     let by_id: HashMap<i64, &Article> = articles.iter().map(|a| (a.id, a)).collect();
 
@@ -624,7 +682,7 @@ pub fn parse_daily_brief_json(raw: &str, articles: &[Article]) -> Result<DailyBr
     }
 
     Ok(DailyBriefEdition {
-        masthead: "OMAFEED DAILY".into(),
+        masthead: scope.masthead(window),
         edition_summary: parsed.edition_summary.trim().to_string(),
         lead_story,
         top_stories,
@@ -632,6 +690,8 @@ pub fn parse_daily_brief_json(raw: &str, articles: &[Article]) -> Result<DailyBr
         deep_reads,
         duplicates_filtered,
         total_articles_considered: articles.len(),
+        scope,
+        window,
     })
 }
 

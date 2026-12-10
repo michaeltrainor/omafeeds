@@ -102,6 +102,7 @@ impl OmafeedApp {
             let cat_active = self.nav == NavTarget::Category(category.clone());
             let cat_for_toggle = category.clone();
             let cat_for_select = category.clone();
+            let cat_for_brief = category.clone();
             let t_cat = t.clone();
 
             let header = div()
@@ -165,15 +166,39 @@ impl OmafeedApp {
                                 .child(category.clone()),
                         ),
                 )
-                .when(cat_unread > 0, |el| {
-                    el.child(
-                        div()
-                            .text_xs()
-                            .text_color(t_cat.fg_muted)
-                            .pr_1()
-                            .child(format!("{cat_unread}")),
-                    )
-                });
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_1()
+                        .when(cat_unread > 0, |el| {
+                            el.child(
+                                div()
+                                    .text_xs()
+                                    .text_color(t_cat.fg_muted)
+                                    .pr_0p5()
+                                    .child(format!("{cat_unread}")),
+                            )
+                        })
+                        .child(
+                            div()
+                                .id(gpui::SharedString::from(format!("cat-brief-{category}")))
+                                .cursor_pointer()
+                                .px_1()
+                                .rounded(t_cat.small_radius())
+                                .text_xs()
+                                .text_color(t_cat.fg_subtle)
+                                .hover(|s| {
+                                    s.text_color(t_cat.magenta)
+                                        .bg(t_cat.magenta.opacity(0.14))
+                                })
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.brief_category(cat_for_brief.clone(), cx);
+                                }))
+                                .child("✦"),
+                        ),
+                );
 
             feed_tree = feed_tree.child(header);
 

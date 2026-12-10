@@ -884,6 +884,7 @@ impl OmafeedApp {
             ("L", "Save to Read Later"),
             ("V", "Open article in browser"),
             ("I", "AI summarize current article"),
+            ("Z", "Toggle Focus Reading Mode"),
             ("1 / 2 / 3 / 4", "List / Magazine / Cards / Full Post"),
             ("R", "Refresh all feeds"),
             ("Shift + A", "Mark all read in view"),

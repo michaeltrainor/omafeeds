@@ -2,7 +2,8 @@ use gpui::{Context, ObjectFit, Window, div, img, prelude::*, px};
 
 use crate::feeds::parse_content_blocks;
 use crate::models::{
-    AiActionKind, BriefCoverage, BriefStory, ContentBlock, DailyBriefEdition, PresentationMode,
+    AiActionKind, BriefCoverage, BriefScope, BriefStory, BriefWindow, ContentBlock,
+    DailyBriefEdition, PresentationMode,
 };
 use crate::ui::app::OmafeedApp;
 
@@ -36,8 +37,29 @@ impl OmafeedApp {
                     div()
                         .text_xs()
                         .text_color(t.fg_muted)
-                        .child("J / K navigate · M read · S star · I AI summary · ? shortcuts"),
+                        .child("J / K navigate · M read · S star · Z focus · I AI summary · ? shortcuts"),
                 )
+                .when(self.focus_mode, |el| {
+                    el.child(
+                        div()
+                            .id("reader-empty-exit-focus")
+                            .cursor_pointer()
+                            .mt_2()
+                            .px_3()
+                            .py_1p5()
+                            .rounded(t.small_radius())
+                            .bg(t.accent_soft)
+                            .border_1()
+                            .border_color(t.accent)
+                            .text_xs()
+                            .font_weight(gpui::FontWeight::MEDIUM)
+                            .text_color(t.accent)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.toggle_focus_mode(cx);
+                            }))
+                            .child("✕ Exit Focus Mode (Z)"),
+                    )
+                })
                 .into_any_element();
         };
 
@@ -167,6 +189,16 @@ impl OmafeedApp {
         let show_ephemeral = self.ai_ephemeral_article_id == Some(id)
             && self.ai_ephemeral_output.is_some();
 
+        let article_pos = self.articles.iter().position(|a| a.id == id);
+        let prev_article_id = article_pos
+            .filter(|&i| i > 0)
+            .and_then(|i| self.articles.get(i - 1))
+            .map(|a| a.id);
+        let next_article_id = article_pos
+            .and_then(|i| self.articles.get(i + 1))
+            .map(|a| a.id);
+        let total_articles = self.articles.len();
+
         div()
             .flex()
             .flex_col()
@@ -269,6 +301,95 @@ impl OmafeedApp {
                             .flex()
                             .items_center()
                             .gap_1p5()
+                            .when(self.focus_mode, |el| {
+                                let pos_label = article_pos
+                                    .map(|i| format!("{} / {}", i + 1, total_articles))
+                                    .unwrap_or_default();
+                                el.child(
+                                    div()
+                                        .id("reader-focus-prev")
+                                        .cursor_pointer()
+                                        .px_2()
+                                        .py_1()
+                                        .rounded(t.small_radius())
+                                        .bg(t.bg_elevated)
+                                        .text_xs()
+                                        .text_color(if prev_article_id.is_some() {
+                                            t.fg
+                                        } else {
+                                            t.fg_subtle
+                                        })
+                                        .hover(|s| s.bg(t.surface_hover))
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            if let Some(pid) = prev_article_id {
+                                                this.select_article(pid, cx);
+                                            }
+                                        }))
+                                        .child("← Prev"),
+                                )
+                                .when(!pos_label.is_empty(), |d| {
+                                    d.child(
+                                        div()
+                                            .px_1()
+                                            .text_xs()
+                                            .text_color(t.fg_muted)
+                                            .child(pos_label),
+                                    )
+                                })
+                                .child(
+                                    div()
+                                        .id("reader-focus-next")
+                                        .cursor_pointer()
+                                        .px_2()
+                                        .py_1()
+                                        .rounded(t.small_radius())
+                                        .bg(t.bg_elevated)
+                                        .text_xs()
+                                        .text_color(if next_article_id.is_some() {
+                                            t.fg
+                                        } else {
+                                            t.fg_subtle
+                                        })
+                                        .hover(|s| s.bg(t.surface_hover))
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            if let Some(nid) = next_article_id {
+                                                this.select_article(nid, cx);
+                                            }
+                                        }))
+                                        .child("Next →"),
+                                )
+                            })
+                            .child(
+                                div()
+                                    .id("reader-focus-toggle")
+                                    .cursor_pointer()
+                                    .px_2p5()
+                                    .py_1()
+                                    .rounded(t.small_radius())
+                                    .border_1()
+                                    .border_color(if self.focus_mode {
+                                        t.accent
+                                    } else {
+                                        t.border_subtle
+                                    })
+                                    .bg(if self.focus_mode {
+                                        t.accent_soft
+                                    } else {
+                                        t.bg_elevated
+                                    })
+                                    .text_xs()
+                                    .font_weight(gpui::FontWeight::MEDIUM)
+                                    .text_color(if self.focus_mode { t.accent } else { t.fg })
+                                    .hover(|s| s.bg(t.surface_hover))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.toggle_focus_mode(cx);
+                                    }))
+                                    .child(if self.focus_mode {
+                                        "✕ Exit Focus (Z)"
+                                    } else {
+                                        "⤢ Focus"
+                                    }),
+                            )
                             .child(
                                 div()
                                     .id("reader-open-browser")
@@ -689,7 +810,13 @@ impl OmafeedApp {
                         div()
                             .text_xs()
                             .text_color(t_d.fg_muted)
-                            .child(format!("via {}{}", digest.agent_name, dup_note)),
+                            .child(format!(
+                                "{} · {} · via {}{}",
+                                digest.scope.label(),
+                                digest.window.short_label(),
+                                digest.agent_name,
+                                dup_note
+                            )),
                     ),
             );
         }
@@ -828,13 +955,66 @@ impl OmafeedApp {
                         .child(if self.digest_busy {
                             "✦ Curating Front Page…"
                         } else {
-                            "✦ Generate Today's Edition"
+                            match &self.brief_scope {
+                                BriefScope::AllFeeds => match self.brief_window {
+                                    BriefWindow::Today => "✦ Generate Today's Edition",
+                                    BriefWindow::CatchUp48h => "✦ Generate 48h Catch-Up",
+                                    BriefWindow::ThisWeek => "✦ Generate Weekly Brief",
+                                },
+                                BriefScope::Category(_) => "✦ Generate Category Brief",
+                            }
                         }),
                 )
                 .into_any_element()
         };
 
-        let show_history = self.show_digest_history && !self.digests.is_empty();
+        let show_history = !self.focus_mode && self.show_digest_history && !self.digests.is_empty();
+
+        let mut window_switcher = div()
+            .flex()
+            .items_center()
+            .p_0p5()
+            .rounded(t.small_radius())
+            .bg(t.bg)
+            .border_1()
+            .border_color(t.border_subtle);
+
+        for win in BriefWindow::all() {
+            let active = self.brief_window == win;
+            let t_w = t.clone();
+            window_switcher = window_switcher.child(
+                div()
+                    .id(gpui::SharedString::from(format!(
+                        "brief-window-{}",
+                        win.as_db_str()
+                    )))
+                    .cursor_pointer()
+                    .px_2p5()
+                    .py_1()
+                    .rounded(t_w.small_radius())
+                    .text_xs()
+                    .font_weight(gpui::FontWeight::MEDIUM)
+                    .bg(if active {
+                        t_w.accent
+                    } else {
+                        gpui::transparent_black()
+                    })
+                    .text_color(if active { t_w.accent_fg } else { t_w.fg_muted })
+                    .hover(|s| {
+                        if active {
+                            s
+                        } else {
+                            s.bg(t_w.surface_hover).text_color(t_w.fg_bright)
+                        }
+                    })
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.set_brief_window(win, cx);
+                    }))
+                    .child(win.short_label()),
+            );
+        }
+
+        let active_category_scope = self.brief_scope.category_name().map(str::to_string);
 
         div()
             .flex()
@@ -874,13 +1054,38 @@ impl OmafeedApp {
                                     .bg(t.bg_elevated)
                                     .text_color(t.fg_muted)
                                     .child(format!("Editor: {active_agent}")),
-                            ),
+                            )
+                            .when_some(active_category_scope, |el, cat| {
+                                el.child(
+                                    div()
+                                        .id("briefing-clear-scope")
+                                        .cursor_pointer()
+                                        .flex()
+                                        .items_center()
+                                        .gap_1()
+                                        .text_xs()
+                                        .px_2()
+                                        .py_0p5()
+                                        .rounded(t.small_radius())
+                                        .bg(t.magenta.opacity(0.16))
+                                        .border_1()
+                                        .border_color(t.magenta.opacity(0.45))
+                                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                                        .text_color(t.magenta)
+                                        .hover(|s| s.opacity(0.85))
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.reset_brief_scope(cx);
+                                        }))
+                                        .child(format!("Folder: {cat} ×")),
+                                )
+                            }),
                     )
                     .child(
                         div()
                             .flex()
                             .items_center()
                             .gap_2()
+                            .child(window_switcher)
                             .when(!self.digests.is_empty(), |el| {
                                 let count = self.digests.len();
                                 el.child(
@@ -978,7 +1183,7 @@ impl OmafeedApp {
                     .min_h(px(0.0))
                     .when(show_history, |el| el.child(history_col))
                     .child(content_pane)
-                    .when(self.show_breaking_wire, |el| {
+                    .when(!self.focus_mode && self.show_breaking_wire, |el| {
                         el.child(self.render_breaking_wire_sidebar(cx))
                     }),
             )
@@ -1232,6 +1437,21 @@ impl OmafeedApp {
                                     .items_center()
                                     .flex_wrap()
                                     .gap_1p5()
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .px_2p5()
+                                            .py_1()
+                                            .rounded(t.small_radius())
+                                            .bg(t.accent_soft)
+                                            .text_color(t.accent)
+                                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                                            .child(format!(
+                                                "{} · {}",
+                                                edition.scope.label(),
+                                                edition.window.label()
+                                            )),
+                                    )
                                     .when(edition.duplicates_filtered > 0, |d| {
                                         d.child(
                                             div()

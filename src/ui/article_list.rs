@@ -10,6 +10,16 @@ impl OmafeedApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
+        if self.focus_mode {
+            return div()
+                .flex()
+                .flex_col()
+                .flex_1()
+                .min_h(px(0.0))
+                .min_w(px(0.0))
+                .child(self.render_article_reader_pane(window, cx));
+        }
+
         let t = self.theme.clone();
 
         let body = match self.view_mode {
@@ -221,6 +231,63 @@ impl OmafeedApp {
                                 this.mark_all_current_read(cx);
                             }))
                             .child("✓ Mark Read"),
+                    )
+                    .when_some(
+                        match &self.nav {
+                            NavTarget::Category(cat) => Some(cat.clone()),
+                            _ => None,
+                        },
+                        |el, cat| {
+                            el.child(
+                                div()
+                                    .id("toolbar-brief-category")
+                                    .cursor_pointer()
+                                    .px_2p5()
+                                    .py_1()
+                                    .rounded(t.small_radius())
+                                    .border_1()
+                                    .border_color(t.magenta.opacity(0.45))
+                                    .bg(t.magenta.opacity(0.14))
+                                    .text_xs()
+                                    .font_weight(gpui::FontWeight::MEDIUM)
+                                    .text_color(t.magenta)
+                                    .hover(|s| s.opacity(0.88))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.brief_category(cat.clone(), cx);
+                                    }))
+                                    .child("✦ Brief"),
+                            )
+                        },
+                    )
+                    .child(
+                        div()
+                            .id("toolbar-focus-toggle")
+                            .cursor_pointer()
+                            .px_2p5()
+                            .py_1()
+                            .rounded(t.small_radius())
+                            .border_1()
+                            .border_color(if self.focus_mode {
+                                t.accent
+                            } else {
+                                t.border_subtle
+                            })
+                            .bg(if self.focus_mode {
+                                t.accent_soft
+                            } else {
+                                t.bg_dark
+                            })
+                            .text_xs()
+                            .text_color(if self.focus_mode {
+                                t.accent
+                            } else {
+                                t.fg_muted
+                            })
+                            .hover(|s| s.bg(t.surface_hover).text_color(t.fg_bright))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.toggle_focus_mode(cx);
+                            }))
+                            .child("⤢ Focus"),
                     ),
             )
     }

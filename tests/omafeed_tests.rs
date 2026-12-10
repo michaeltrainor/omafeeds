@@ -2,15 +2,17 @@ use std::fs;
 use std::os::unix::fs::PermissionsExt;
 
 use omafeed::agent::{
-    extract_json_array, parse_daily_brief_json, parse_suggested_feeds_json, run_agent_prompt,
+    build_daily_brief_prompt, extract_json_array, parse_daily_brief_json,
+    parse_daily_brief_json_with_meta, parse_suggested_feeds_json, run_agent_prompt,
     search_feeds_with_agent,
 };
 use omafeed::config::UserSettings;
 use omafeed::feeds::{
-    extract_feed_links_from_html, parse_content_blocks, parse_feed_bytes,
+    ParsedArticle, extract_feed_links_from_html, parse_content_blocks, parse_feed_bytes,
 };
 use omafeed::models::{
-    Article, ContentBlock, DailyBriefEdition, NavTarget, PresentationMode, SortOrder,
+    Article, BriefScope, BriefWindow, ContentBlock, DailyBriefEdition, NavTarget, PresentationMode,
+    SortOrder,
 };
 use omafeed::storage::Storage;
 use omafeed::theme::{OmarchyTheme, parse_colors_toml, read_shell_base_font_size};
@@ -574,4 +576,220 @@ fn curated_catalog_is_rich_unique_and_searchable() {
     assert!(cooking_hits.len() >= 5);
     let space_hits = db.list_catalog(None, "nasa").unwrap();
     assert!(space_hits.len() >= 1);
+}
+
+#[test]
+fn focus_mode_shortcut_binds_z_only_outside_text_inputs() {
+    use gpui::{KeyBinding, KeyContext, Keymap, Keystroke};
+
+    let reader = Some("Reader && !TextInput");
+    let mut keymap = Keymap::default();
+    keymap.add_bindings([KeyBinding::new("z", omafeed::ui::app::ToggleFocusMode, reader)]);
+
+    let mut reader_ctx = KeyContext::default();
+    reader_ctx.add("Reader");
+
+    let mut input_ctx = KeyContext::default();
+    input_ctx.add("TextInput");
+
+    let (matched_reader, _) =
+        keymap.bindings_for_input(&[Keystroke::parse("z").unwrap()], &[reader_ctx.clone()]);
+    assert_eq!(matched_reader.len(), 1);
+
+    let (matched_input, pending_input) = keymap.bindings_for_input(
+        &[Keystroke::parse("z").unwrap()],
+        &[reader_ctx, input_ctx],
+    );
+    assert!(matched_input.is_empty() && !pending_input);
+}
+
+#[test]
+fn scoped_brief_queries_filter_by_time_window_category_and_unread() {
+    let db = Storage::open_in_memory().unwrap();
+    let rust_feed = db
+        .add_feed("Rust Blog", "https://rust.example/rss", "https://rust.example", "Rust", "", None)
+        .unwrap();
+    let linux_feed = db
+        .add_feed("Linux News", "https://linux.example/rss", "https://linux.example", "Linux", "", None)
+        .unwrap();
+
+    let now = chrono::Utc::now();
+    let make = |guid: &str, title: &str, hours_ago: i64| ParsedArticle {
+        guid: guid.into(),
+        title: title.into(),
+        url: format!("https://example.org/{guid}"),
+        author: None,
+        summary: format!("Summary {title}"),
+        content_html: String::new(),
+        content_text: format!("Body {title}"),
+        image_url: None,
+        published_at: now - chrono::Duration::hours(hours_ago),
+    };
+
+    db.upsert_articles(
+        rust_feed,
+        &[
+            make("r-2h", "Rust 2h ago", 2),
+            make("r-36h", "Rust 36h ago", 36),
+            make("r-5d", "Rust 5d ago", 24 * 5),
+            make("r-14d", "Rust 14d ago", 24 * 14),
+        ],
+    )
+    .unwrap();
+    db.upsert_articles(linux_feed, &[make("l-3h", "Linux 3h ago", 3)])
+        .unwrap();
+
+    // Today (24h) across all feeds: r-2h and l-3h.
+    let today_all = db
+        .query_articles_for_brief(&BriefScope::AllFeeds, BriefWindow::Today, false, 50)
+        .unwrap();
+    assert_eq!(today_all.len(), 2);
+
+    // 48h Catch-Up across all feeds: r-2h, l-3h, r-36h.
+    let catchup_all = db
+        .query_articles_for_brief(&BriefScope::AllFeeds, BriefWindow::CatchUp48h, false, 50)
+        .unwrap();
+    assert_eq!(catchup_all.len(), 3);
+
+    // This Week (7d) across all feeds: r-2h, l-3h, r-36h, r-5d (excludes r-14d).
+    let week_all = db
+        .query_articles_for_brief(&BriefScope::AllFeeds, BriefWindow::ThisWeek, false, 50)
+        .unwrap();
+    assert_eq!(week_all.len(), 4);
+    assert!(week_all.iter().all(|a| a.guid != "r-14d"));
+
+    // Category-scoped ("Rust") for 48h: only r-2h and r-36h.
+    let rust_48h = db
+        .query_articles_for_brief(
+            &BriefScope::Category("Rust".into()),
+            BriefWindow::CatchUp48h,
+            false,
+            50,
+        )
+        .unwrap();
+    assert_eq!(rust_48h.len(), 2);
+    assert!(rust_48h.iter().all(|a| a.feed_category == "Rust"));
+
+    // Unread-only filter excludes read articles.
+    db.set_article_read(rust_48h[0].id, true).unwrap();
+    let rust_48h_unread = db
+        .query_articles_for_brief(
+            &BriefScope::Category("Rust".into()),
+            BriefWindow::CatchUp48h,
+            true,
+            50,
+        )
+        .unwrap();
+    assert_eq!(rust_48h_unread.len(), 1);
+}
+
+#[test]
+fn scoped_digest_metadata_persists_and_legacy_json_defaults() {
+    let db = Storage::open_in_memory().unwrap();
+    let rec1 = db
+        .save_digest_scoped(
+            "All Feeds · Today · Dec 10, 15:00",
+            "{}",
+            "agy",
+            &BriefScope::AllFeeds,
+            BriefWindow::Today,
+        )
+        .unwrap();
+    let rec2 = db
+        .save_digest_scoped(
+            "Rust · 48h · Dec 10, 15:05",
+            "{}",
+            "claude",
+            &BriefScope::Category("Rust".into()),
+            BriefWindow::CatchUp48h,
+        )
+        .unwrap();
+
+    assert_eq!(rec1.scope, BriefScope::AllFeeds);
+    assert_eq!(rec1.window, BriefWindow::Today);
+    assert_eq!(rec2.scope, BriefScope::Category("Rust".into()));
+    assert_eq!(rec2.window, BriefWindow::CatchUp48h);
+
+    let listed = db.list_digests(10).unwrap();
+    assert_eq!(listed.len(), 2);
+    let rust_saved = listed.iter().find(|d| d.id == rec2.id).unwrap();
+    assert_eq!(rust_saved.scope, BriefScope::Category("Rust".into()));
+    assert_eq!(rust_saved.window, BriefWindow::CatchUp48h);
+
+    // Legacy DailyBriefEdition JSON without `scope` or `window` fields deserializes with defaults.
+    let legacy_json = r#"{
+      "masthead": "OMAFEED DAILY",
+      "edition_summary": "Legacy summary.",
+      "lead_story": null,
+      "top_stories": [],
+      "sections": [],
+      "deep_reads": [],
+      "duplicates_filtered": 0,
+      "total_articles_considered": 3
+    }"#;
+    let parsed = DailyBriefEdition::from_digest_content(legacy_json).unwrap();
+    assert_eq!(parsed.scope, BriefScope::AllFeeds);
+    assert_eq!(parsed.window, BriefWindow::Today);
+}
+
+#[test]
+fn scoped_brief_prompt_and_hydration_include_window_and_category() {
+    let now = chrono::Utc::now();
+    let articles = vec![Article {
+        id: 42,
+        feed_id: 1,
+        feed_title: "LWN.net".into(),
+        feed_category: "Linux & Open Source".into(),
+        guid: "g-42".into(),
+        title: "Kernel Scheduler Deep Dive".into(),
+        url: "https://lwn.example/42".into(),
+        author: None,
+        summary: "Scheduler improvements land in mainline.".into(),
+        content_html: String::new(),
+        content_text: "Scheduler improvements land in mainline.".into(),
+        image_url: None,
+        published_at: now,
+        is_read: false,
+        is_starred: false,
+        is_read_later: false,
+        ai_summary: None,
+        ai_takeaways: None,
+    }];
+
+    let cat_scope = BriefScope::Category("Linux & Open Source".into());
+    let prompt_48h = build_daily_brief_prompt(&articles, &cat_scope, BriefWindow::CatchUp48h);
+    assert!(prompt_48h.contains("48 hours"));
+    assert!(prompt_48h.contains("Linux & Open Source"));
+    assert!(prompt_48h.contains("[id=42]"));
+
+    let prompt_week =
+        build_daily_brief_prompt(&articles, &BriefScope::AllFeeds, BriefWindow::ThisWeek);
+    assert!(prompt_week.contains("7 days"));
+    assert!(prompt_week.contains("all of the user's RSS feeds"));
+
+    let raw_json = r#"{
+      "edition_summary": "Kernel scheduling leads Linux coverage over the past 48 hours.",
+      "lead_story": {
+        "article_id": 42,
+        "headline": "Kernel Scheduler Overhaul Lands",
+        "summary": "Major scheduling changes merge into mainline.",
+        "why_it_matters": "Improves desktop latency.",
+        "duplicate_article_ids": []
+      },
+      "top_stories": [],
+      "sections": [],
+      "deep_reads": []
+    }"#;
+
+    let edition = parse_daily_brief_json_with_meta(
+        raw_json,
+        &articles,
+        cat_scope.clone(),
+        BriefWindow::CatchUp48h,
+    )
+    .unwrap();
+    assert_eq!(edition.scope, cat_scope);
+    assert_eq!(edition.window, BriefWindow::CatchUp48h);
+    assert_eq!(edition.masthead, "LINUX & OPEN SOURCE · 48H CATCH-UP");
+    assert_eq!(edition.lead_story.as_ref().unwrap().article_id, 42);
 }

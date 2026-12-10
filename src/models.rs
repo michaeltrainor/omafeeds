@@ -212,6 +212,137 @@ pub struct SmartCounts {
     pub read_later: usize,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum BriefWindow {
+    #[default]
+    Today,
+    CatchUp48h,
+    ThisWeek,
+}
+
+impl BriefWindow {
+    pub fn all() -> [Self; 3] {
+        [Self::Today, Self::CatchUp48h, Self::ThisWeek]
+    }
+
+    pub fn hours(&self) -> i64 {
+        match self {
+            Self::Today => 24,
+            Self::CatchUp48h => 48,
+            Self::ThisWeek => 168,
+        }
+    }
+
+    pub fn label(&self) -> &'static str {
+        match self {
+            Self::Today => "Today",
+            Self::CatchUp48h => "48h Catch-Up",
+            Self::ThisWeek => "This Week",
+        }
+    }
+
+    pub fn short_label(&self) -> &'static str {
+        match self {
+            Self::Today => "Today",
+            Self::CatchUp48h => "48h",
+            Self::ThisWeek => "7d",
+        }
+    }
+
+    pub fn prompt_label(&self) -> &'static str {
+        match self {
+            Self::Today => "the past 24 hours (Today)",
+            Self::CatchUp48h => "the past 48 hours (48h Catch-Up)",
+            Self::ThisWeek => "the past 7 days (This Week)",
+        }
+    }
+
+    pub fn sample_limit(&self) -> usize {
+        match self {
+            Self::Today => 50,
+            Self::CatchUp48h => 60,
+            Self::ThisWeek => 75,
+        }
+    }
+
+    pub fn cutoff(&self, now: DateTime<Utc>) -> DateTime<Utc> {
+        now - chrono::Duration::hours(self.hours())
+    }
+
+    pub fn as_db_str(&self) -> &'static str {
+        match self {
+            Self::Today => "today",
+            Self::CatchUp48h => "48h",
+            Self::ThisWeek => "7d",
+        }
+    }
+
+    pub fn from_db_str(s: &str) -> Self {
+        match s {
+            "48h" | "catch_up_48h" => Self::CatchUp48h,
+            "7d" | "this_week" => Self::ThisWeek,
+            _ => Self::Today,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum BriefScope {
+    #[default]
+    AllFeeds,
+    Category(String),
+}
+
+impl BriefScope {
+    pub fn label(&self) -> String {
+        match self {
+            Self::AllFeeds => "All Feeds".into(),
+            Self::Category(cat) => cat.clone(),
+        }
+    }
+
+    pub fn category_name(&self) -> Option<&str> {
+        match self {
+            Self::AllFeeds => None,
+            Self::Category(cat) => Some(cat.as_str()),
+        }
+    }
+
+    pub fn masthead(&self, window: BriefWindow) -> String {
+        match self {
+            Self::AllFeeds => match window {
+                BriefWindow::Today => "OMAFEED DAILY".into(),
+                BriefWindow::CatchUp48h => "OMAFEED · 48H CATCH-UP".into(),
+                BriefWindow::ThisWeek => "OMAFEED WEEKLY".into(),
+            },
+            Self::Category(cat) => match window {
+                BriefWindow::Today => format!("{} · DAILY BRIEF", cat.to_uppercase()),
+                BriefWindow::CatchUp48h => format!("{} · 48H CATCH-UP", cat.to_uppercase()),
+                BriefWindow::ThisWeek => format!("{} · WEEKLY BRIEF", cat.to_uppercase()),
+            },
+        }
+    }
+
+    pub fn as_db_str(&self) -> String {
+        match self {
+            Self::AllFeeds => "all".into(),
+            Self::Category(cat) => format!("category:{cat}"),
+        }
+    }
+
+    pub fn from_db_str(s: &str) -> Self {
+        if let Some(cat) = s.strip_prefix("category:")
+            && !cat.trim().is_empty()
+        {
+            Self::Category(cat.to_string())
+        } else {
+            Self::AllFeeds
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DigestRecord {
     pub id: i64,
@@ -219,6 +350,10 @@ pub struct DigestRecord {
     pub content: String,
     pub agent_name: String,
     pub created_at: DateTime<Utc>,
+    #[serde(default)]
+    pub scope: BriefScope,
+    #[serde(default)]
+    pub window: BriefWindow,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -236,6 +371,10 @@ pub struct DailyBriefEdition {
     pub duplicates_filtered: usize,
     #[serde(default)]
     pub total_articles_considered: usize,
+    #[serde(default)]
+    pub scope: BriefScope,
+    #[serde(default)]
+    pub window: BriefWindow,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
