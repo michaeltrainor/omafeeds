@@ -1878,6 +1878,48 @@ fn storage_mute_filtering_and_new_article_id_tracking() {
             false,
             "",
             &muted,
+fn top_stories_snapshot_from_brief_and_fallback() {
+    use chrono::{Duration, Utc};
+    use omafeed::feeds::ParsedArticle;
+    use omafeed::models::{BriefCoverage, BriefStory, DailyBriefEdition};
+    use omafeed::top_stories::{
+        TopStoriesSnapshot, build_top_stories_snapshot, write_snapshot_atomic,
+    };
+
+    let db = Storage::open_in_memory().unwrap();
+    let feed_id = db
+        .add_feed("Ars Technica", "https://ars.example/rss", "", "Tech", "", None)
+        .unwrap();
+
+    let now = Utc::now();
+    let articles: Vec<ParsedArticle> = (1..=6)
+        .map(|idx| ParsedArticle {
+            guid: format!("story-{idx}"),
+            title: format!("Headline {idx}"),
+            url: format!("https://ars.example/{idx}"),
+            author: None,
+            summary: format!("Summary text for story {idx}."),
+            content_html: String::new(),
+            content_text: format!("Body {idx}"),
+            image_url: None,
+            published_at: now - Duration::minutes(idx * 15),
+        })
+        .collect();
+    db.upsert_articles(feed_id, &articles).unwrap();
+
+    // Without a digest, fallback returns up to 5 newest unread articles and detects breaking.
+    let fallback = build_top_stories_snapshot(&db, 5).unwrap();
+    assert_eq!(fallback.stories.len(), 5);
+    assert_eq!(fallback.unread_count, 6);
+    assert!(fallback.has_breaking);
+    assert!(fallback.brief_generated_at.is_none());
+    assert_eq!(fallback.stories[0].merged_count, 1);
+
+    let stored = db
+        .query_articles(
+            &NavTarget::AllArticles,
+            false,
+            "",
             SortOrder::NewestFirst,
             10,
         )
@@ -2440,4 +2482,124 @@ fn scoped_brief_prompt_and_hydration_include_window_and_category() {
     assert_eq!(edition.window, BriefWindow::CatchUp48h);
     assert_eq!(edition.masthead, "LINUX & OPEN SOURCE · 48H CATCH-UP");
     assert_eq!(edition.lead_story.as_ref().unwrap().article_id, 42);
+    let a1 = &stored[0];
+    let a2 = &stored[1];
+
+    // Verify get_article_by_id finds exact article.
+    let fetched = db.get_article_by_id(a1.id).unwrap().unwrap();
+    assert_eq!(fetched.id, a1.id);
+    assert_eq!(fetched.title, a1.title);
+
+    // Save a structured DailyBriefEdition with merged coverage and verify top-stories uses it.
+    let edition = DailyBriefEdition {
+        masthead: "Daily Brief".into(),
+        edition_summary: "Big day in tech.".into(),
+        lead_story: Some(BriefStory {
+            article_id: a1.id,
+            headline: "Major Kernel Release".into(),
+            summary: "Linux ships major scheduling improvements.".into(),
+            why_it_matters: "Faster desktop responsiveness.".into(),
+            source_name: "Ars Technica".into(),
+            category: "Tech".into(),
+            url: a1.url.clone(),
+            image_url: None,
+            published_label: "15m ago".into(),
+            also_covered_by: vec![
+                BriefCoverage {
+                    article_id: a2.id,
+                    source_name: "LWN".into(),
+                    title: "Kernel release notes".into(),
+                    url: a2.url.clone(),
+                },
+                BriefCoverage {
+                    article_id: stored[2].id,
+                    source_name: "Phoronix".into(),
+                    title: "Benchmarks".into(),
+                    url: stored[2].url.clone(),
+                },
+            ],
+        }),
+        top_stories: vec![BriefStory {
+            article_id: a2.id,
+            headline: "Rust 2024 Stabilized".into(),
+            summary: "New edition lands with async improvements.".into(),
+            why_it_matters: "Cleaner code.".into(),
+            source_name: "LWN".into(),
+            category: "Tech".into(),
+            url: a2.url.clone(),
+            image_url: None,
+            published_label: "30m ago".into(),
+            also_covered_by: vec![],
+        }],
+        sections: vec![],
+        deep_reads: vec![],
+        duplicates_filtered: 2,
+        total_articles_considered: 6,
+    };
+    let json_content = serde_json::to_string(&edition).unwrap();
+    db.save_digest("Edition", &json_content, "grok").unwrap();
+
+    let snap = build_top_stories_snapshot(&db, 5).unwrap();
+    assert_eq!(snap.schema_version, 1);
+    assert!(snap.brief_generated_at.is_some());
+    assert_eq!(snap.stories.len(), 5);
+    assert_eq!(snap.stories[0].article_id, a1.id);
+    assert_eq!(snap.stories[0].headline, "Major Kernel Release");
+    assert_eq!(snap.stories[0].merged_count, 3);
+    assert_eq!(snap.stories[0].extra_sources, 2);
+    assert!(snap.stories[0].is_breaking);
+
+    // Atomic file write & JSON round-trip.
+    let tmp = tempfile::tempdir().unwrap();
+    let status_path = tmp.path().join("omafeed").join("bar-status.json");
+    write_snapshot_atomic(&snap, &status_path).unwrap();
+    let raw = std::fs::read_to_string(&status_path).unwrap();
+    let roundtrip: TopStoriesSnapshot = serde_json::from_str(&raw).unwrap();
+    assert_eq!(roundtrip.stories.len(), 5);
+    assert_eq!(roundtrip.stories[0].merged_count, 3);
+}
+
+#[test]
+fn ipc_unix_socket_roundtrip_and_stale_cleanup() {
+    use omafeed::ipc::{IpcCommand, spawn_ipc_server_at, try_send_to_socket};
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let sock_path = tmp.path().join("omafeed-test.sock");
+
+    // No server running yet -> returns false.
+    assert!(!try_send_to_socket(&sock_path, &IpcCommand::Focus));
+
+    // Create a stale socket file to verify server cleans it up automatically.
+    std::fs::write(&sock_path, b"stale").unwrap();
+    assert!(sock_path.exists());
+
+    let (tx, rx) = mpsc::channel();
+    let guard = spawn_ipc_server_at(sock_path.clone(), tx).unwrap();
+
+    // Send OpenArticle command and verify round-trip.
+    let sent = try_send_to_socket(&sock_path, &IpcCommand::OpenArticle { article_id: 77 });
+    assert!(sent, "IPC client should receive ok acknowledgement");
+    let received = rx.recv_timeout(Duration::from_secs(2)).unwrap();
+    assert_eq!(received, IpcCommand::OpenArticle { article_id: 77 });
+
+    // Send OpenNav command.
+    assert!(try_send_to_socket(
+        &sock_path,
+        &IpcCommand::OpenNav {
+            nav: "briefing".into()
+        }
+    ));
+    let received_nav = rx.recv_timeout(Duration::from_secs(2)).unwrap();
+    assert_eq!(
+        received_nav,
+        IpcCommand::OpenNav {
+            nav: "briefing".into()
+        }
+    );
+
+    // Dropping guard removes the socket file cleanly.
+    drop(guard);
+    assert!(!sock_path.exists());
 }

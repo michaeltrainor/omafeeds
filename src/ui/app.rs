@@ -17,6 +17,7 @@ use crate::catalog::{all_catalog_categories, fetch_community_directories};
 use crate::config::UserSettings;
 use crate::feeds::{discover_and_fetch_feed, fetch_and_parse_feed, repair_feed_from_site};
 use crate::images::{cached_path_for, fetch_image_cached};
+use crate::ipc::{IpcCommand, IpcServerGuard, spawn_ipc_server};
 use crate::models::{
     AgentInfo, AiActionKind, Article, BriefScope, BriefStory, BriefWindow, CatalogEntry,
     CoverageComparison, DailyBriefEdition, DigestRecord, Feed, FeedHealthReport, FeedHealthStatus,
@@ -28,6 +29,7 @@ use crate::signals::{
 use crate::readability::{fetch_full_article, is_likely_truncated_teaser};
 use crate::storage::Storage;
 use crate::theme::{OmarchyTheme, spawn_theme_watcher};
+use crate::top_stories::refresh_bar_status_file;
 use crate::ui::command_palette::{PaletteItem, PaletteMatch};
 use crate::ui::text_input::{TextInput, TextInputEvent, bind_text_input_keys};
 
@@ -233,6 +235,9 @@ pub struct OmafeedApp {
     pub health_scroll: ScrollHandle,
     pub settings_scroll: ScrollHandle,
     pub coverage_scroll: ScrollHandle,
+
+    // Single-instance IPC server guard (cleans up Unix socket on exit)
+    _ipc_guard: Option<IpcServerGuard>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -240,6 +245,7 @@ pub struct LaunchOptions {
     pub initial_view: Option<PresentationMode>,
     pub initial_nav: Option<NavTarget>,
     pub initial_modal: Option<ActiveModal>,
+    pub initial_article_id: Option<i64>,
 }
 
 impl OmafeedApp {
@@ -492,11 +498,17 @@ impl OmafeedApp {
             health_scroll: ScrollHandle::new(),
             settings_scroll: ScrollHandle::new(),
             coverage_scroll: ScrollHandle::new(),
+            _ipc_guard: None,
         };
 
         app.reload_all_from_db(cx);
         app.start_theme_watcher(cx);
+        app.start_ipc_listener(window, cx);
         app.start_auto_refresh_loop(cx);
+
+        if let Some(article_id) = opts.initial_article_id {
+            app.open_article_deep_link(article_id, window, cx);
+        }
 
         // Fetch starter feeds automatically on first launch or if database has no articles yet.
         if first_run || app.counts.all == 0 {
@@ -574,6 +586,118 @@ impl OmafeedApp {
         .detach();
     }
 
+    fn sync_bar_status(&self) {
+        if let Ok(db) = self.storage.lock() {
+            let _ = refresh_bar_status_file(&db);
+        }
+    }
+
+    fn start_ipc_listener(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let (tx, rx) = mpsc::channel::<IpcCommand>();
+        match spawn_ipc_server(tx) {
+            Ok(guard) => self._ipc_guard = Some(guard),
+            Err(err) => {
+                log::warn!("Single-instance IPC server unavailable: {err}");
+                return;
+            }
+        }
+        let rx = Arc::new(Mutex::new(rx));
+
+        cx.spawn_in(window, async move |this, cx| {
+            loop {
+                let rx_clone = rx.clone();
+                let next_cmd = cx
+                    .background_executor()
+                    .spawn(async move {
+                        let guard = rx_clone.lock().ok()?;
+                        guard.recv().ok()
+                    })
+                    .await;
+
+                let Some(cmd) = next_cmd else {
+                    break;
+                };
+
+                let updated = this.update_in(cx, |app, window, cx| {
+                    app.handle_ipc_command(cmd, window, cx);
+                });
+                if updated.is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    fn handle_ipc_command(
+        &mut self,
+        cmd: IpcCommand,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match cmd {
+            IpcCommand::OpenArticle { article_id } => {
+                self.open_article_deep_link(article_id, window, cx);
+            }
+            IpcCommand::OpenNav { nav } => {
+                self.active_modal = None;
+                let target = match nav.as_str() {
+                    "briefing" => NavTarget::AiBriefing,
+                    "discover" => NavTarget::Discover,
+                    "unread" => NavTarget::Unread,
+                    "starred" => NavTarget::Starred,
+                    "read_later" => NavTarget::ReadLater,
+                    _ => NavTarget::AllArticles,
+                };
+                self.select_nav(target, cx);
+                self.focus_app_window(window, cx);
+            }
+            IpcCommand::Focus => {
+                self.focus_app_window(window, cx);
+            }
+        }
+    }
+
+    pub fn open_article_deep_link(
+        &mut self,
+        article_id: i64,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.active_modal = None;
+        self.nav = NavTarget::AllArticles;
+        self.unread_only = false;
+        self.search_query.clear();
+        self.search_input.update(cx, |inp, cx| inp.clear(window, cx));
+        self.reload_articles(cx);
+
+        if !self.articles.iter().any(|a| a.id == article_id)
+            && let Ok(db) = self.storage.lock()
+            && let Ok(Some(article)) = db.get_article_by_id(article_id)
+        {
+            self.articles.insert(0, article);
+        }
+
+        if self.articles.iter().any(|a| a.id == article_id) {
+            self.select_article(article_id, cx);
+        }
+        self.focus_app_window(window, cx);
+    }
+
+    fn focus_app_window(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        cx.activate(true);
+        window.activate_window();
+        self.focus_handle.focus(window, cx);
+        if std::env::var_os("HYPRLAND_INSTANCE_SIGNATURE").is_some() {
+            let _ = std::process::Command::new("hyprctl")
+                .args(["dispatch", "focuswindow", "class:omafeed"])
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn();
+        }
+        cx.notify();
+    }
+
     fn start_auto_refresh_loop(&self, cx: &mut Context<Self>) {
         cx.spawn(async move |this, cx| {
             loop {
@@ -624,6 +748,7 @@ impl OmafeedApp {
         }
         self.reload_articles(cx);
         self.reload_catalog(cx);
+        self.sync_bar_status();
     }
 
     pub fn reload_articles(&mut self, cx: &mut Context<Self>) {
@@ -791,6 +916,7 @@ impl OmafeedApp {
                     let _ = db.set_article_read(article_id, true);
                     self.counts = db.smart_counts_filtered(muted).unwrap_or_default();
                     self.feeds = db.list_feeds_filtered(muted).unwrap_or_default();
+                    let _ = refresh_bar_status_file(&db);
                 }
             }
             if self.settings.auto_fetch_full_articles
@@ -951,6 +1077,7 @@ impl OmafeedApp {
                 let _ = db.set_article_read(article_id, next);
                 self.counts = db.smart_counts_filtered(muted).unwrap_or_default();
                 self.feeds = db.list_feeds_filtered(muted).unwrap_or_default();
+                let _ = refresh_bar_status_file(&db);
             }
             cx.notify();
         }
@@ -1046,6 +1173,7 @@ impl OmafeedApp {
             && let Ok(changed) = db.mark_all_read(&self.nav)
         {
             self.status_message = Some(format!("Marked {changed} articles as read"));
+            let _ = refresh_bar_status_file(&db);
         }
         self.reload_articles(cx);
     }

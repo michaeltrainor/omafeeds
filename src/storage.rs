@@ -1048,6 +1048,56 @@ impl Storage {
         })
     }
 
+    pub fn get_article_by_id(&self, article_id: i64) -> Result<Option<Article>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT
+                a.id, a.feed_id, f.title, f.category, a.guid, a.title, a.url, a.author,
+                a.summary, a.content_html, a.content_text, a.image_url, a.published_at,
+                a.is_read, a.is_starred, a.is_read_later, a.ai_summary, a.ai_takeaways
+             FROM articles a
+             JOIN feeds f ON f.id = a.feed_id
+             WHERE a.id = ?1",
+        )?;
+        let row = stmt
+            .query_row(params![article_id], |row| {
+                let pub_raw: String = row.get(12)?;
+                let published_at = DateTime::parse_from_rfc3339(&pub_raw)
+                    .map(|dt| dt.with_timezone(&Utc))
+                    .unwrap_or_else(|_| Utc::now());
+                Ok(Article {
+                    id: row.get(0)?,
+                    feed_id: row.get(1)?,
+                    feed_title: row.get(2)?,
+                    feed_category: row.get(3)?,
+                    guid: row.get(4)?,
+                    title: row.get(5)?,
+                    url: row.get(6)?,
+                    author: row.get(7)?,
+                    summary: row.get(8)?,
+                    content_html: row.get(9)?,
+                    content_text: row.get(10)?,
+                    image_url: row.get(11)?,
+                    published_at,
+                    is_read: row.get::<_, i64>(13)? != 0,
+                    is_starred: row.get::<_, i64>(14)? != 0,
+                    is_read_later: row.get::<_, i64>(15)? != 0,
+                    ai_summary: row.get(16)?,
+                    ai_takeaways: row.get(17)?,
+                })
+            })
+            .optional()?;
+        Ok(row)
+    }
+
+    pub fn count_recent_unread(&self, since: DateTime<Utc>) -> Result<usize> {
+        let count: i64 = self.conn.query_row(
+            "SELECT COUNT(*) FROM articles WHERE is_read = 0 AND published_at >= ?1",
+            params![since.to_rfc3339()],
+            |r| r.get(0),
+        )?;
+        Ok(count as usize)
+    }
+
     pub fn set_article_read(&self, article_id: i64, is_read: bool) -> Result<()> {
         self.conn.execute(
             "UPDATE articles SET is_read = ?1 WHERE id = ?2",
