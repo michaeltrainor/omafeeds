@@ -266,3 +266,44 @@ EOF
     assert_eq!(feeds.len(), 1);
     assert_eq!(feeds[0].title, "Mock Feed");
 }
+
+#[test]
+fn reader_shortcuts_do_not_capture_typing_in_text_inputs() {
+    use gpui::{KeyBinding, KeyContext, Keymap, Keystroke};
+
+    let reader = Some("Reader && !TextInput");
+    let mut keymap = Keymap::default();
+    keymap.add_bindings([
+        KeyBinding::new("j", omafeed::ui::app::NextArticle, reader),
+        KeyBinding::new("a", omafeed::ui::app::OpenAddFeed, reader),
+        KeyBinding::new("g a", omafeed::ui::app::GoAllArticles, reader),
+        KeyBinding::new("/", omafeed::ui::app::FocusSearch, reader),
+        KeyBinding::new("shift-a", omafeed::ui::app::MarkAllRead, reader),
+        KeyBinding::new("?", omafeed::ui::app::ToggleShortcuts, reader),
+        KeyBinding::new("1", omafeed::ui::app::ViewTitleList, reader),
+    ]);
+
+    let mut reader_ctx = KeyContext::default();
+    reader_ctx.add("Reader");
+
+    let mut input_ctx = KeyContext::default();
+    input_ctx.add("TextInput");
+
+    // Outside a TextInput: reader shortcuts match and `g` starts a chord.
+    let stack_reader = vec![reader_ctx.clone()];
+    let (m_j, _) = keymap.bindings_for_input(&[Keystroke::parse("j").unwrap()], &stack_reader);
+    assert_eq!(m_j.len(), 1);
+    let (_, p_g) = keymap.bindings_for_input(&[Keystroke::parse("g").unwrap()], &stack_reader);
+    assert!(p_g);
+
+    // Inside a TextInput (nested under Reader): NONE of these keys may match or pend.
+    let stack_input = vec![reader_ctx, input_ctx];
+    for key in ["j", "a", "g", "/", "shift-a", "?", "1"] {
+        let (matched, pending) =
+            keymap.bindings_for_input(&[Keystroke::parse(key).unwrap()], &stack_input);
+        assert!(
+            matched.is_empty() && !pending,
+            "key '{key}' must not be captured while TextInput is focused"
+        );
+    }
+}
