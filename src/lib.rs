@@ -7,3 +7,4 @@ pub mod models;
 pub mod storage;
 pub mod theme;
 pub mod ui;
+pub mod video;

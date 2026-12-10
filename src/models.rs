@@ -181,6 +181,25 @@ pub fn truncate_clean(s: &str, max_chars: usize) -> String {
     out
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VideoProvider {
+    YouTube,
+    Vimeo,
+    PeerTube,
+    Direct,
+}
+
+impl VideoProvider {
+    pub fn label(&self) -> &'static str {
+        match self {
+            Self::YouTube => "YouTube",
+            Self::Vimeo => "Vimeo",
+            Self::PeerTube => "PeerTube",
+            Self::Direct => "Video",
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ContentBlock {
     Heading { level: u8, text: String },
@@ -189,6 +208,12 @@ pub enum ContentBlock {
     Code(String),
     ListItem(String),
     Image { url: String, alt: String },
+    Video {
+        url: String,
+        thumbnail_url: Option<String>,
+        title: Option<String>,
+        provider: VideoProvider,
+    },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

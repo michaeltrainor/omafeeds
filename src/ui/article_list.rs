@@ -808,6 +808,39 @@ impl OmafeedApp {
                         );
                     }
                     ContentBlock::Image { .. } => {}
+                    ContentBlock::Video {
+                        url: vid_url,
+                        title: vid_title,
+                        provider,
+                        ..
+                    } => {
+                        let play_url = vid_url.clone();
+                        let play_title = vid_title.clone().or_else(|| Some(article.title.clone()));
+                        let label = format!("▶ Play {} in PiP", provider.label());
+                        body_el = body_el.child(
+                            div()
+                                .id(("post-video-btn", id as usize))
+                                .cursor_pointer()
+                                .px_3()
+                                .py_1p5()
+                                .rounded(t_p.small_radius())
+                                .bg(t_p.accent_soft)
+                                .border_1()
+                                .border_color(t_p.accent.opacity(0.4))
+                                .text_xs()
+                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                .text_color(t_p.accent)
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.play_video_pip(
+                                        play_url.clone(),
+                                        play_title.clone(),
+                                        provider,
+                                        cx,
+                                    );
+                                }))
+                                .child(label),
+                        );
+                    }
                 }
             }
 

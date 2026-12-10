@@ -105,7 +105,7 @@ impl OmafeedApp {
                 div()
                     .text_xs()
                     .text_color(t.fg_muted)
-                    .child("Paste any RSS, Atom, JSON Feed, or regular website URL — Omafeed automatically discovers the feed."),
+                    .child("Paste any RSS, Atom, JSON Feed, YouTube channel, or website URL — Omafeed automatically discovers the feed."),
             )
             .child(
                 div()
@@ -878,7 +878,8 @@ impl OmafeedApp {
         let t = self.theme.clone();
         let pairs = [
             ("J / N / ↓", "Next article"),
-            ("K / P / ↑", "Previous article"),
+            ("K / ↑", "Previous article"),
+            ("P", "Play embedded video in PiP (mpv)"),
             ("M", "Toggle read / unread"),
             ("S", "Star / unstar article"),
             ("L", "Save to Read Later"),

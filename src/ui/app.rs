@@ -14,15 +14,16 @@ use crate::agent::{
 };
 use crate::catalog::{all_catalog_categories, fetch_community_directories};
 use crate::config::UserSettings;
-use crate::feeds::{discover_and_fetch_feed, fetch_and_parse_feed};
+use crate::feeds::{discover_and_fetch_feed, fetch_and_parse_feed, parse_content_blocks};
 use crate::images::{cached_path_for, fetch_image_cached};
 use crate::models::{
-    AgentInfo, AiActionKind, Article, CatalogEntry, DailyBriefEdition, DigestRecord, Feed,
-    NavTarget, PresentationMode, SmartCounts, SortOrder,
+    AgentInfo, AiActionKind, Article, CatalogEntry, ContentBlock, DailyBriefEdition, DigestRecord,
+    Feed, NavTarget, PresentationMode, SmartCounts, SortOrder, VideoProvider,
 };
 use crate::storage::Storage;
 use crate::theme::{OmarchyTheme, spawn_theme_watcher};
 use crate::ui::text_input::{TextInput, TextInputEvent, bind_text_input_keys};
+use crate::video::{LaunchOutcome, PlaybackPoll, VideoPlayer};
 
 actions!(
     omafeed,
@@ -33,6 +34,7 @@ actions!(
         ToggleStar,
         ToggleReadLater,
         OpenExternal,
+        PlayVideo,
         RefreshAll,
         MarkAllRead,
         FocusSearch,
@@ -65,7 +67,7 @@ pub fn bind_app_keys(cx: &mut App) {
         KeyBinding::new("n", NextArticle, reader),
         KeyBinding::new("k", PrevArticle, reader),
         KeyBinding::new("up", PrevArticle, reader),
-        KeyBinding::new("p", PrevArticle, reader),
+        KeyBinding::new("p", PlayVideo, reader),
         KeyBinding::new("m", ToggleRead, reader),
         KeyBinding::new("s", ToggleStar, reader),
         KeyBinding::new("l", ToggleReadLater, reader),
@@ -148,6 +150,10 @@ pub struct OmafeedApp {
 
     // Cached local image paths (None = fetch in flight / unavailable)
     pub image_paths: HashMap<String, Option<PathBuf>>,
+
+    // Floating PiP video playback (mpv + yt-dlp)
+    pub video_player: Arc<Mutex<VideoPlayer>>,
+    pub playing_video_url: Option<String>,
 
     // Modals & notifications
     pub active_modal: Option<ActiveModal>,
@@ -350,6 +356,8 @@ impl OmafeedApp {
             show_breaking_wire: true,
             breaking_articles: Vec::new(),
             image_paths: HashMap::new(),
+            video_player: Arc::new(Mutex::new(VideoPlayer::new())),
+            playing_video_url: None,
             active_modal: opts.initial_modal,
             settings_tab: SettingsTab::Agents,
             refreshing: false,
@@ -523,6 +531,7 @@ impl OmafeedApp {
 
         if self.settings.show_thumbnails {
             self.prefetch_visible_images(cx);
+            self.prefetch_selected_article_media(cx);
         }
         cx.notify();
     }
@@ -639,6 +648,143 @@ impl OmafeedApp {
                 self.feeds = db.list_feeds().unwrap_or_default();
             }
         }
+        if self.settings.show_thumbnails {
+            self.prefetch_selected_article_media(cx);
+        }
+        cx.notify();
+    }
+
+    pub fn prefetch_selected_article_media(&mut self, cx: &mut Context<Self>) {
+        let Some(article) = self.selected_article().cloned() else {
+            return;
+        };
+        let blocks = parse_content_blocks(
+            &article.content_html,
+            &article.content_text,
+            Some(&article.url),
+        );
+        let mut to_fetch = Vec::new();
+        for block in blocks {
+            let url = match block {
+                ContentBlock::Video {
+                    thumbnail_url: Some(u),
+                    ..
+                } => u,
+                ContentBlock::Image { url, .. } => url,
+                _ => continue,
+            };
+            if self.image_paths.contains_key(&url) {
+                continue;
+            }
+            if let Some(cached) = cached_path_for(&url) {
+                self.image_paths.insert(url, Some(cached));
+            } else {
+                self.image_paths.insert(url.clone(), None);
+                to_fetch.push(url);
+            }
+        }
+        if to_fetch.is_empty() {
+            return;
+        }
+        cx.spawn(async move |this, cx| {
+            for url in to_fetch {
+                let url_for_bg = url.clone();
+                let path = cx
+                    .background_executor()
+                    .spawn(async move { fetch_image_cached(&url_for_bg) })
+                    .await;
+                if let Some(p) = path {
+                    let _ = this.update(cx, |app, cx| {
+                        app.image_paths.insert(url, Some(p));
+                        cx.notify();
+                    });
+                }
+            }
+        })
+        .detach();
+    }
+
+    pub fn play_video_pip(
+        &mut self,
+        url: String,
+        title: Option<String>,
+        provider: VideoProvider,
+        cx: &mut Context<Self>,
+    ) {
+        let outcome = match self.video_player.lock() {
+            Ok(mut player) => player.play(&url, title.as_deref(), provider),
+            Err(_) => LaunchOutcome::FallbackToBrowser {
+                reason: "Video player unavailable — opened in browser".into(),
+            },
+        };
+
+        match outcome {
+            LaunchOutcome::Launched {
+                playback_id,
+                url: playing_url,
+            } => {
+                self.playing_video_url = Some(playing_url.clone());
+                self.error_message = None;
+                self.status_message = Some(format!(
+                    "Playing {} in floating PiP (mpv)",
+                    provider.label()
+                ));
+                cx.notify();
+
+                let player = self.video_player.clone();
+                cx.spawn(async move |this, cx| {
+                    loop {
+                        cx.background_executor()
+                            .timer(Duration::from_millis(400))
+                            .await;
+                        let poll = player
+                            .lock()
+                            .map(|mut p| p.poll_status(playback_id))
+                            .unwrap_or(PlaybackPoll::NotActive);
+                        match poll {
+                            PlaybackPoll::Running => continue,
+                            PlaybackPoll::ExitedCleanly => {
+                                let _ = this.update(cx, |app, cx| {
+                                    if app.playing_video_url.as_deref() == Some(playing_url.as_str()) {
+                                        app.playing_video_url = None;
+                                    }
+                                    cx.notify();
+                                });
+                                break;
+                            }
+                            PlaybackPoll::ExitedWithError(msg) => {
+                                let _ = this.update(cx, |app, cx| {
+                                    if app.playing_video_url.as_deref() == Some(playing_url.as_str()) {
+                                        app.playing_video_url = None;
+                                    }
+                                    app.error_message = Some(format!(
+                                        "PiP playback failed ({msg}) — use Browser ↗ fallback"
+                                    ));
+                                    cx.notify();
+                                });
+                                break;
+                            }
+                            PlaybackPoll::NotActive => break,
+                        }
+                    }
+                })
+                .detach();
+            }
+            LaunchOutcome::FallbackToBrowser { reason } => {
+                self.playing_video_url = None;
+                self.open_article_in_browser(&url, cx);
+                self.status_message = Some(reason);
+                cx.notify();
+            }
+        }
+    }
+
+    pub fn stop_video_pip(&mut self, cx: &mut Context<Self>) {
+        if let Ok(mut player) = self.video_player.lock() {
+            player.stop();
+        }
+        self.playing_video_url = None;
+        self.status_message = Some("Stopped floating PiP video".into());
         cx.notify();
     }
 
@@ -1633,6 +1779,36 @@ impl OmafeedApp {
         }
     }
 
+    fn on_play_video(&mut self, _: &PlayVideo, _: &mut Window, cx: &mut Context<Self>) {
+        let Some(article) = self.selected_article().cloned() else {
+            return;
+        };
+        let blocks = parse_content_blocks(
+            &article.content_html,
+            &article.content_text,
+            Some(&article.url),
+        );
+        let first_video = blocks.into_iter().find_map(|b| match b {
+            ContentBlock::Video {
+                url,
+                title,
+                provider,
+                ..
+            } => Some((url, title, provider)),
+            _ => None,
+        });
+        if let Some((url, title, provider)) = first_video {
+            if self.playing_video_url.as_deref() == Some(url.as_str()) {
+                self.stop_video_pip(cx);
+            } else {
+                self.play_video_pip(url, title.or(Some(article.title)), provider, cx);
+            }
+        } else {
+            self.status_message = Some("No video found in this article".into());
+            cx.notify();
+        }
+    }
+
     fn on_refresh_all(&mut self, _: &RefreshAll, _: &mut Window, cx: &mut Context<Self>) {
         self.refresh_all_feeds(cx);
     }
@@ -1690,6 +1866,9 @@ impl OmafeedApp {
     }
 
     fn on_quit(&mut self, _: &QuitApp, _: &mut Window, cx: &mut Context<Self>) {
+        if let Ok(mut player) = self.video_player.lock() {
+            player.stop();
+        }
         cx.quit();
     }
 }
@@ -1720,6 +1899,7 @@ impl Render for OmafeedApp {
             .on_action(cx.listener(Self::on_toggle_star))
             .on_action(cx.listener(Self::on_toggle_read_later))
             .on_action(cx.listener(Self::on_open_external))
+            .on_action(cx.listener(Self::on_play_video))
             .on_action(cx.listener(Self::on_refresh_all))
             .on_action(cx.listener(Self::on_mark_all_read))
             .on_action(cx.listener(Self::on_focus_search))
