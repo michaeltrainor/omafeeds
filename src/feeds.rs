@@ -137,6 +137,59 @@ pub fn verify_feed_url(url: &str) -> Option<FetchedFeed> {
     discover_and_fetch_feed(url).ok()
 }
 
+/// Builds an ordered, deduplicated list of candidate site URLs to probe when auto-repairing a feed.
+pub fn repair_candidate_urls(current_feed_url: &str, site_url: &str) -> Vec<String> {
+    let mut candidates = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+
+    let mut push_unique = |raw: &str| {
+        if let Ok(normalized) = normalize_input_url(raw) {
+            let key = normalized.trim_end_matches('/').to_lowercase();
+            if seen.insert(key) {
+                candidates.push(normalized);
+            }
+        }
+    };
+
+    if !site_url.trim().is_empty() {
+        push_unique(site_url);
+    }
+
+    if let Ok(normalized_feed) = normalize_input_url(current_feed_url)
+        && let Ok(mut parsed) = Url::parse(&normalized_feed)
+    {
+        parsed.set_path("/");
+        parsed.set_query(None);
+        parsed.set_fragment(None);
+        push_unique(parsed.as_str());
+    }
+
+    candidates
+}
+
+/// Attempts to re-discover a working feed URL starting from a feed's `site_url`
+/// (or falling back to the origin of its current `feed_url`).
+pub fn repair_feed_from_site(current_feed_url: &str, site_url: &str) -> Result<FetchedFeed> {
+    let candidates = repair_candidate_urls(current_feed_url, site_url);
+    if candidates.is_empty() {
+        return Err(anyhow!(
+            "No site URL or valid origin available to auto-repair this feed"
+        ));
+    }
+
+    let mut last_err: Option<anyhow::Error> = None;
+    for candidate in &candidates {
+        match discover_and_fetch_feed(candidate) {
+            Ok(fetched) => return Ok(fetched),
+            Err(err) => last_err = Some(err),
+        }
+    }
+
+    Err(last_err.unwrap_or_else(|| {
+        anyhow!("Could not discover a working feed from {}", candidates.join(", "))
+    }))
+}
+
 pub fn extract_feed_links_from_html(html: &str, base_url: &str) -> Vec<String> {
     let doc = Html::parse_document(html);
     let Ok(selector) = Selector::parse("link[rel~=\"alternate\"][href]") else {

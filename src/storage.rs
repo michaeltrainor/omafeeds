@@ -10,7 +10,10 @@ use rusqlite::{Connection, OptionalExtension, params};
 
 use crate::catalog::curated_catalog;
 use crate::feeds::{ParsedArticle, starter_subscriptions};
-use crate::models::{Article, CatalogEntry, DigestRecord, Feed, NavTarget, SmartCounts, SortOrder};
+use crate::models::{
+    Article, CatalogEntry, DigestRecord, Feed, FeedHealthReport, NavTarget, SmartCounts, SortOrder,
+    classify_feed_health,
+};
 
 pub struct Storage {
     conn: Connection,
@@ -118,6 +121,26 @@ impl Storage {
             );
             ",
         )?;
+        self.ensure_feed_health_columns()?;
+        Ok(())
+    }
+
+    fn ensure_feed_health_columns(&self) -> Result<()> {
+        let mut stmt = self.conn.prepare("PRAGMA table_info(feeds)")?;
+        let mut has_consecutive_failures = false;
+        let rows = stmt.query_map([], |row| row.get::<_, String>(1))?;
+        for col in rows {
+            if col? == "consecutive_failures" {
+                has_consecutive_failures = true;
+                break;
+            }
+        }
+        if !has_consecutive_failures {
+            self.conn.execute(
+                "ALTER TABLE feeds ADD COLUMN consecutive_failures INTEGER NOT NULL DEFAULT 0",
+                [],
+            )?;
+        }
         Ok(())
     }
 
@@ -244,6 +267,7 @@ impl Storage {
             "UPDATE feeds SET
                last_fetched_at = ?1,
                last_error = NULL,
+               consecutive_failures = 0,
                title = COALESCE(NULLIF(?2, ''), title),
                site_url = COALESCE(NULLIF(?3, ''), site_url),
                description = COALESCE(NULLIF(?4, ''), description),
@@ -257,7 +281,11 @@ impl Storage {
     pub fn record_feed_fetch_error(&self, feed_id: i64, error: &str) -> Result<()> {
         let now = Utc::now().to_rfc3339();
         self.conn.execute(
-            "UPDATE feeds SET last_fetched_at = ?1, last_error = ?2 WHERE id = ?3",
+            "UPDATE feeds SET
+               last_fetched_at = ?1,
+               last_error = ?2,
+               consecutive_failures = consecutive_failures + 1
+             WHERE id = ?3",
             params![now, error, feed_id],
         )?;
         Ok(())
@@ -311,6 +339,149 @@ impl Storage {
             set.insert(r?.trim_end_matches('/').to_lowercase());
         }
         Ok(set)
+    }
+
+    // --- Feed Health & Noise Doctor ---
+
+    pub fn update_feed_url(
+        &self,
+        feed_id: i64,
+        new_url: &str,
+        title: Option<&str>,
+        site_url: Option<&str>,
+        description: Option<&str>,
+        icon_url: Option<&str>,
+    ) -> Result<()> {
+        let trimmed = new_url.trim();
+        if trimmed.is_empty() {
+            return Err(anyhow::anyhow!("Feed URL cannot be empty"));
+        }
+        let conflict: Option<i64> = self
+            .conn
+            .query_row(
+                "SELECT id FROM feeds WHERE url = ?1 AND id != ?2",
+                params![trimmed, feed_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if conflict.is_some() {
+            return Err(anyhow::anyhow!(
+                "Discovered feed URL ({trimmed}) is already subscribed by another feed"
+            ));
+        }
+
+        let now = Utc::now().to_rfc3339();
+        let updated = self.conn.execute(
+            "UPDATE feeds SET
+               url = ?1,
+               last_fetched_at = ?2,
+               last_error = NULL,
+               consecutive_failures = 0,
+               title = COALESCE(NULLIF(?3, ''), title),
+               site_url = COALESCE(NULLIF(?4, ''), site_url),
+               description = COALESCE(NULLIF(?5, ''), description),
+               icon_url = COALESCE(?6, icon_url)
+             WHERE id = ?7",
+            params![trimmed, now, title, site_url, description, icon_url, feed_id],
+        )?;
+        if updated == 0 {
+            return Err(anyhow::anyhow!("Feed {feed_id} not found"));
+        }
+        Ok(())
+    }
+
+    pub fn list_feed_health(&self) -> Result<Vec<FeedHealthReport>> {
+        self.list_feed_health_at(Utc::now())
+    }
+
+    pub fn list_feed_health_at(&self, now: DateTime<Utc>) -> Result<Vec<FeedHealthReport>> {
+        let cutoff_30d = (now - chrono::Duration::days(30)).to_rfc3339();
+        let mut stmt = self.conn.prepare(
+            "SELECT
+                f.id,
+                f.title,
+                f.url,
+                f.site_url,
+                f.category,
+                f.last_fetched_at,
+                f.last_error,
+                f.consecutive_failures,
+                COUNT(a.id) AS total_articles,
+                COALESCE(SUM(CASE WHEN a.is_read = 1 THEN 1 ELSE 0 END), 0) AS read_articles,
+                COALESCE(SUM(CASE WHEN a.is_read = 0 THEN 1 ELSE 0 END), 0) AS unread_articles,
+                COALESCE(SUM(CASE WHEN a.published_at >= ?1 THEN 1 ELSE 0 END), 0) AS recent_30d,
+                MAX(a.published_at) AS last_published_at
+             FROM feeds f
+             LEFT JOIN articles a ON a.feed_id = f.id
+             GROUP BY f.id",
+        )?;
+
+        let rows = stmt.query_map(params![cutoff_30d], |row| {
+            let last_fetched_raw: Option<String> = row.get(5)?;
+            let last_fetched_at = last_fetched_raw
+                .and_then(|s| DateTime::parse_from_rfc3339(&s).ok())
+                .map(|dt| dt.with_timezone(&Utc));
+            let last_error: Option<String> = row.get(6)?;
+            let consecutive_failures = row.get::<_, i64>(7)?.max(0) as u32;
+            let total_articles = row.get::<_, i64>(8)?.max(0) as usize;
+            let read_articles = row.get::<_, i64>(9)?.max(0) as usize;
+            let unread_articles = row.get::<_, i64>(10)?.max(0) as usize;
+            let recent_articles_30d = row.get::<_, i64>(11)?.max(0) as usize;
+            let last_pub_raw: Option<String> = row.get(12)?;
+            let last_published_at = last_pub_raw
+                .and_then(|s| DateTime::parse_from_rfc3339(&s).ok())
+                .map(|dt| dt.with_timezone(&Utc));
+
+            let read_ratio = if total_articles > 0 {
+                read_articles as f32 / total_articles as f32
+            } else {
+                0.0
+            };
+            let posts_per_week = (recent_articles_30d as f32) * 7.0 / 30.0;
+            let status = classify_feed_health(
+                last_fetched_at,
+                last_error.as_deref(),
+                consecutive_failures,
+                total_articles,
+                unread_articles,
+                read_ratio,
+                posts_per_week,
+                last_published_at,
+                now,
+            );
+
+            Ok(FeedHealthReport {
+                feed_id: row.get(0)?,
+                title: row.get(1)?,
+                url: row.get(2)?,
+                site_url: row.get(3)?,
+                category: row.get(4)?,
+                last_fetched_at,
+                last_error,
+                consecutive_failures,
+                total_articles,
+                read_articles,
+                unread_articles,
+                read_ratio,
+                recent_articles_30d,
+                posts_per_week,
+                last_published_at,
+                status,
+            })
+        })?;
+
+        let mut reports = Vec::new();
+        for r in rows {
+            reports.push(r?);
+        }
+        reports.sort_by(|a, b| {
+            a.status
+                .sort_priority()
+                .cmp(&b.status.sort_priority())
+                .then_with(|| b.unread_articles.cmp(&a.unread_articles))
+                .then_with(|| a.title.to_lowercase().cmp(&b.title.to_lowercase()))
+        });
+        Ok(reports)
     }
 
     pub fn upsert_articles(&self, feed_id: i64, articles: &[ParsedArticle]) -> Result<usize> {

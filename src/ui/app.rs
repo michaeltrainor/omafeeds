@@ -14,11 +14,11 @@ use crate::agent::{
 };
 use crate::catalog::{all_catalog_categories, fetch_community_directories};
 use crate::config::UserSettings;
-use crate::feeds::{discover_and_fetch_feed, fetch_and_parse_feed};
+use crate::feeds::{discover_and_fetch_feed, fetch_and_parse_feed, repair_feed_from_site};
 use crate::images::{cached_path_for, fetch_image_cached};
 use crate::models::{
     AgentInfo, AiActionKind, Article, CatalogEntry, DailyBriefEdition, DigestRecord, Feed,
-    NavTarget, PresentationMode, SmartCounts, SortOrder,
+    FeedHealthReport, FeedHealthStatus, NavTarget, PresentationMode, SmartCounts, SortOrder,
 };
 use crate::storage::Storage;
 use crate::theme::{OmarchyTheme, spawn_theme_watcher};
@@ -102,6 +102,7 @@ pub enum ActiveModal {
 pub enum SettingsTab {
     Agents,
     Reading,
+    Health,
     Data,
     Appearance,
 }
@@ -152,6 +153,9 @@ pub struct OmafeedApp {
     // Modals & notifications
     pub active_modal: Option<ActiveModal>,
     pub settings_tab: SettingsTab,
+    pub feed_health: Vec<FeedHealthReport>,
+    pub health_filter: Option<FeedHealthStatus>,
+    pub repairing_feed_ids: HashSet<i64>,
     pub refreshing: bool,
     pub add_feed_busy: bool,
     pub status_message: Option<String>,
@@ -174,6 +178,7 @@ pub struct OmafeedApp {
     pub discover_cats_scroll: ScrollHandle,
     pub digest_scroll: ScrollHandle,
     pub breaking_wire_scroll: ScrollHandle,
+    pub health_scroll: ScrollHandle,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -352,6 +357,9 @@ impl OmafeedApp {
             image_paths: HashMap::new(),
             active_modal: opts.initial_modal,
             settings_tab: SettingsTab::Agents,
+            feed_health: Vec::new(),
+            health_filter: None,
+            repairing_feed_ids: HashSet::new(),
             refreshing: false,
             add_feed_busy: false,
             status_message: None,
@@ -370,6 +378,7 @@ impl OmafeedApp {
             discover_cats_scroll: ScrollHandle::new(),
             digest_scroll: ScrollHandle::new(),
             breaking_wire_scroll: ScrollHandle::new(),
+            health_scroll: ScrollHandle::new(),
         };
 
         app.reload_all_from_db(cx);
@@ -486,6 +495,7 @@ impl OmafeedApp {
             self.breaking_articles = db
                 .query_articles(&NavTarget::AllArticles, false, "", SortOrder::NewestFirst, 30)
                 .unwrap_or_default();
+            self.feed_health = db.list_feed_health().unwrap_or_default();
         }
         self.reload_articles(cx);
         self.reload_catalog(cx);
@@ -712,6 +722,81 @@ impl OmafeedApp {
         }
         self.status_message = Some("Unsubscribed from feed".into());
         self.reload_all_from_db(cx);
+    }
+
+    pub fn reload_feed_health(&mut self, cx: &mut Context<Self>) {
+        if let Ok(db) = self.storage.lock() {
+            self.feed_health = db.list_feed_health().unwrap_or_default();
+        }
+        cx.notify();
+    }
+
+    pub fn auto_repair_feed(&mut self, feed_id: i64, cx: &mut Context<Self>) {
+        if self.repairing_feed_ids.contains(&feed_id) {
+            return;
+        }
+        let Some((title, feed_url, site_url)) = self
+            .feed_health
+            .iter()
+            .find(|r| r.feed_id == feed_id)
+            .map(|r| (r.title.clone(), r.url.clone(), r.site_url.clone()))
+            .or_else(|| {
+                self.feeds
+                    .iter()
+                    .find(|f| f.id == feed_id)
+                    .map(|f| (f.title.clone(), f.url.clone(), f.site_url.clone()))
+            })
+        else {
+            return;
+        };
+
+        self.repairing_feed_ids.insert(feed_id);
+        self.error_message = None;
+        self.status_message = Some(format!("Auto-repairing \"{title}\"…"));
+        cx.notify();
+
+        let storage = self.storage.clone();
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    let fetched = repair_feed_from_site(&feed_url, &site_url)?;
+                    let db = storage
+                        .lock()
+                        .map_err(|_| anyhow::anyhow!("database lock poisoned"))?;
+                    db.update_feed_url(
+                        feed_id,
+                        &fetched.url,
+                        Some(&fetched.title),
+                        Some(&fetched.site_url),
+                        Some(&fetched.description),
+                        fetched.icon_url.as_deref(),
+                    )?;
+                    let added = db.upsert_articles(feed_id, &fetched.articles)?;
+                    Ok::<(String, usize), anyhow::Error>((fetched.url, added))
+                })
+                .await;
+
+            let _ = this.update(cx, |app, cx| {
+                app.repairing_feed_ids.remove(&feed_id);
+                match result {
+                    Ok((new_url, added)) => {
+                        app.status_message = Some(format!(
+                            "Repaired \"{title}\" → {new_url} ({added} new articles)"
+                        ));
+                        app.error_message = None;
+                    }
+                    Err(err) => {
+                        if let Ok(db) = app.storage.lock() {
+                            let _ = db.record_feed_fetch_error(feed_id, &err.to_string());
+                        }
+                        app.error_message = Some(format!("Auto-repair failed for \"{title}\": {err}"));
+                    }
+                }
+                app.reload_all_from_db(cx);
+            });
+        })
+        .detach();
     }
 
     pub fn refresh_all_feeds(&mut self, cx: &mut Context<Self>) {
@@ -1661,6 +1746,7 @@ impl OmafeedApp {
 
     fn on_open_settings(&mut self, _: &OpenSettings, _: &mut Window, cx: &mut Context<Self>) {
         self.agents = discover_agents();
+        self.reload_feed_health(cx);
         self.active_modal = Some(ActiveModal::Settings);
         cx.notify();
     }

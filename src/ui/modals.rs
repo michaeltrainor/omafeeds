@@ -200,6 +200,9 @@ impl OmafeedApp {
                 })
                 .on_click(cx.listener(move |this, _, _, cx| {
                     this.settings_tab = tab;
+                    if tab == SettingsTab::Health {
+                        this.reload_feed_health(cx);
+                    }
                     cx.notify();
                 }))
                 .child(label)
@@ -208,14 +211,21 @@ impl OmafeedApp {
         let body = match self.settings_tab {
             SettingsTab::Agents => self.render_settings_agents_tab(cx).into_any_element(),
             SettingsTab::Reading => self.render_settings_reading_tab(cx).into_any_element(),
+            SettingsTab::Health => self.render_settings_health_tab(cx).into_any_element(),
             SettingsTab::Data => self.render_settings_data_tab(cx).into_any_element(),
             SettingsTab::Appearance => self.render_settings_appearance_tab().into_any_element(),
+        };
+
+        let dialog_width = if self.settings_tab == SettingsTab::Health {
+            px(820.0)
+        } else {
+            px(640.0)
         };
 
         div()
             .id("settings-dialog")
             .on_click(|_, _, cx| cx.stop_propagation())
-            .w(px(640.0))
+            .w(dialog_width)
             .max_h(px(620.0))
             .p_6()
             .rounded(t.radius())
@@ -262,6 +272,7 @@ impl OmafeedApp {
                     .border_color(t.border_subtle)
                     .child(tab_btn(SettingsTab::Agents, "✦ Omarchy Agents", cx))
                     .child(tab_btn(SettingsTab::Reading, "Reading & Sync", cx))
+                    .child(tab_btn(SettingsTab::Health, "Feed Health", cx))
                     .child(tab_btn(SettingsTab::Data, "OPML & Data", cx))
                     .child(tab_btn(SettingsTab::Appearance, "Omarchy Theme", cx)),
             )
