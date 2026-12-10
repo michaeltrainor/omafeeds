@@ -561,7 +561,10 @@ impl Storage {
     ) -> Result<Vec<i64>> {
         let now = Utc::now().to_rfc3339();
         let mut new_ids = Vec::new();
-        let tx = self.conn.unchecked_transaction()?;
+        let tx = rusqlite::Transaction::new_unchecked(
+            &self.conn,
+            rusqlite::TransactionBehavior::Immediate,
+        )?;
         {
             let mut stmt = tx.prepare(
                 "INSERT INTO articles (
@@ -602,57 +605,6 @@ impl Storage {
         }
         tx.commit()?;
         Ok(new_ids)
-    }
-
-    pub fn get_articles_by_ids(&self, ids: &[i64]) -> Result<Vec<Article>> {
-        if ids.is_empty() {
-            return Ok(Vec::new());
-        }
-        let placeholders = vec!["?"; ids.len()].join(", ");
-        let sql = format!(
-            "SELECT
-                a.id, a.feed_id, f.title, f.category, a.guid, a.title, a.url, a.author,
-                a.summary, a.content_html, a.content_text, a.image_url, a.published_at,
-                a.is_read, a.is_starred, a.is_read_later, a.ai_summary, a.ai_takeaways
-             FROM articles a
-             JOIN feeds f ON f.id = a.feed_id
-             WHERE a.id IN ({placeholders})
-             ORDER BY a.published_at DESC"
-        );
-        let dyn_params: Vec<rusqlite::types::Value> =
-            ids.iter().copied().map(rusqlite::types::Value::Integer).collect();
-        let mut stmt = self.conn.prepare(&sql)?;
-        let rows = stmt.query_map(rusqlite::params_from_iter(dyn_params.iter()), |row| {
-            let pub_raw: String = row.get(12)?;
-            let published_at = DateTime::parse_from_rfc3339(&pub_raw)
-                .map(|dt| dt.with_timezone(&Utc))
-                .unwrap_or_else(|_| Utc::now());
-            Ok(Article {
-                id: row.get(0)?,
-                feed_id: row.get(1)?,
-                feed_title: row.get(2)?,
-                feed_category: row.get(3)?,
-                guid: row.get(4)?,
-                title: row.get(5)?,
-                url: row.get(6)?,
-                author: row.get(7)?,
-                summary: row.get(8)?,
-                content_html: row.get(9)?,
-                content_text: row.get(10)?,
-                image_url: row.get(11)?,
-                published_at,
-                is_read: row.get::<_, i64>(13)? != 0,
-                is_starred: row.get::<_, i64>(14)? != 0,
-                is_read_later: row.get::<_, i64>(15)? != 0,
-                ai_summary: row.get(16)?,
-                ai_takeaways: row.get(17)?,
-            })
-        })?;
-        let mut out = Vec::new();
-        for r in rows {
-            out.push(r?);
-        }
-        Ok(out)
     }
 
     pub fn query_articles(
@@ -1053,7 +1005,8 @@ impl Storage {
             "SELECT
                 a.id, a.feed_id, f.title, f.category, a.guid, a.title, a.url, a.author,
                 a.summary, a.content_html, a.content_text, a.image_url, a.published_at,
-                a.is_read, a.is_starred, a.is_read_later, a.ai_summary, a.ai_takeaways
+                a.is_read, a.is_starred, a.is_read_later, a.ai_summary, a.ai_takeaways,
+                a.full_content_html, a.full_content_text, a.full_image_url, a.full_fetched_at
              FROM articles a
              JOIN feeds f ON f.id = a.feed_id
              WHERE a.id = ?1",
@@ -1064,6 +1017,10 @@ impl Storage {
                 let published_at = DateTime::parse_from_rfc3339(&pub_raw)
                     .map(|dt| dt.with_timezone(&Utc))
                     .unwrap_or_else(|_| Utc::now());
+                let full_fetched_raw: Option<String> = row.get(21)?;
+                let full_fetched_at = full_fetched_raw
+                    .and_then(|s| DateTime::parse_from_rfc3339(&s).ok())
+                    .map(|dt| dt.with_timezone(&Utc));
                 Ok(Article {
                     id: row.get(0)?,
                     feed_id: row.get(1)?,
@@ -1083,6 +1040,10 @@ impl Storage {
                     is_read_later: row.get::<_, i64>(15)? != 0,
                     ai_summary: row.get(16)?,
                     ai_takeaways: row.get(17)?,
+                    full_content_html: row.get(18)?,
+                    full_content_text: row.get(19)?,
+                    full_image_url: row.get(20)?,
+                    full_fetched_at,
                 })
             })
             .optional()?;
@@ -1198,7 +1159,10 @@ impl Storage {
 
     pub fn upsert_catalog_entries(&self, entries: &[CatalogEntry]) -> Result<usize> {
         let mut inserted = 0usize;
-        let tx = self.conn.unchecked_transaction()?;
+        let tx = rusqlite::Transaction::new_unchecked(
+            &self.conn,
+            rusqlite::TransactionBehavior::Immediate,
+        )?;
         {
             let mut stmt = tx.prepare(
                 "INSERT INTO catalog_feeds (title, url, site_url, category, description, tags, source, verified)
@@ -1240,7 +1204,10 @@ impl Storage {
 
     pub fn delete_catalog_urls(&self, urls: &[String]) -> Result<usize> {
         let mut deleted = 0usize;
-        let tx = self.conn.unchecked_transaction()?;
+        let tx = rusqlite::Transaction::new_unchecked(
+            &self.conn,
+            rusqlite::TransactionBehavior::Immediate,
+        )?;
         {
             let mut stmt = tx.prepare("DELETE FROM catalog_feeds WHERE url = ?1")?;
             for url in urls {

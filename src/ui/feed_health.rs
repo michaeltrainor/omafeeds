@@ -312,7 +312,7 @@ impl OmafeedApp {
                         .child(
                             div().w(px(76.0)).flex_shrink_0().child(
                                 div()
-                                    .inline_flex()
+                                    .flex()
                                     .items_center()
                                     .px_2()
                                     .py_0p5()

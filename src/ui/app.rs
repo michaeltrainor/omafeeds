@@ -10,7 +10,7 @@ use gpui::{
 
 use crate::agent::{
     discover_agents, populate_category_with_agent, resolve_active_agent, run_article_ai_action,
-    run_coverage_comparison, run_daily_digest, run_scoped_daily_digest, search_feeds_with_agent,
+    run_coverage_comparison, run_scoped_daily_digest, search_feeds_with_agent,
     verify_catalog_entries_parallel,
 };
 use crate::catalog::{all_catalog_categories, fetch_community_directories};

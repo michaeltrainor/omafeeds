@@ -196,6 +196,8 @@ pub fn filter_daily_brief_edition(
         deep_reads,
         duplicates_filtered: edition.duplicates_filtered,
         total_articles_considered: edition.total_articles_considered,
+        scope: edition.scope.clone(),
+        window: edition.window.clone(),
     }
 }
 

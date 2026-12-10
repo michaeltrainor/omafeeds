@@ -2,8 +2,8 @@ use gpui::{Context, ObjectFit, Window, div, img, prelude::*, px};
 
 use crate::feeds::parse_content_blocks;
 use crate::models::{
-    AiActionKind, BriefCoverage, BriefScope, BriefStory, BriefWindow, ContentBlock,
-    DailyBriefEdition, PresentationMode, VideoProvider,
+    AiActionKind, BriefScope, BriefStory, BriefWindow, ContentBlock, DailyBriefEdition,
+    PresentationMode, VideoProvider,
 };
 use crate::readability::is_likely_truncated_teaser;
 use crate::signals::{filter_daily_brief_edition, matched_watchlist_topics};

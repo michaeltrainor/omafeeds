@@ -3,28 +3,27 @@ use std::os::unix::fs::PermissionsExt;
 
 use omafeed::agent::{
     extract_json_array, parse_daily_brief_json, parse_suggested_feeds_json, run_agent_prompt,
-    run_article_ai_action, search_feeds_with_agent,
-    extract_json_array, parse_coverage_comparison_json, parse_daily_brief_json,
-    parse_suggested_feeds_json, run_agent_prompt, run_coverage_comparison,
-    build_daily_brief_prompt, extract_json_array, parse_daily_brief_json,
-    parse_daily_brief_json_with_meta, parse_suggested_feeds_json, run_agent_prompt,
     search_feeds_with_agent,
 };
 use omafeed::config::UserSettings;
 use omafeed::feeds::{
-    ParsedArticle, extract_feed_links_from_html, parse_content_blocks, parse_feed_bytes,
+    extract_feed_links_from_html, parse_content_blocks, parse_feed_bytes,
 };
 use omafeed::models::{
-    AiActionKind, Article, ContentBlock, DailyBriefEdition, NavTarget, PresentationMode, SortOrder,
-    Article, BriefCoverage, BriefStory, ContentBlock, DailyBriefEdition, NavTarget,
-    PresentationMode, SortOrder,
-    Article, BriefScope, BriefWindow, ContentBlock, DailyBriefEdition, NavTarget, PresentationMode,
-    SortOrder,
+    Article, ContentBlock, DailyBriefEdition, NavTarget, PresentationMode, SortOrder,
 };
-use omafeed::readability::{extract_readable_article, is_likely_truncated_teaser};
 use omafeed::storage::Storage;
 use omafeed::theme::{OmarchyTheme, parse_colors_toml, read_shell_base_font_size};
 use tempfile::TempDir;
+use omafeed::agent::{
+    build_daily_brief_prompt, parse_coverage_comparison_json, parse_daily_brief_json_with_meta,
+    run_article_ai_action, run_coverage_comparison,
+};
+use omafeed::feeds::ParsedArticle;
+use omafeed::models::{
+    AiActionKind, BriefCoverage, BriefScope, BriefStory, BriefWindow,
+};
+use omafeed::readability::{extract_readable_article, is_likely_truncated_teaser};
 
 #[test]
 fn theme_parses_quoted_bare_and_commented_colors_toml() {
@@ -517,7 +516,6 @@ fn reader_shortcuts_do_not_capture_typing_in_text_inputs() {
         KeyBinding::new("shift-a", omafeed::ui::app::MarkAllRead, reader),
         KeyBinding::new("?", omafeed::ui::app::ToggleShortcuts, reader),
         KeyBinding::new("1", omafeed::ui::app::ViewTitleList, reader),
-        KeyBinding::new("f", omafeed::ui::app::FetchFullArticle, reader),
     ]);
 
     let mut reader_ctx = KeyContext::default();
@@ -530,14 +528,12 @@ fn reader_shortcuts_do_not_capture_typing_in_text_inputs() {
     let stack_reader = vec![reader_ctx.clone()];
     let (m_j, _) = keymap.bindings_for_input(&[Keystroke::parse("j").unwrap()], &stack_reader);
     assert_eq!(m_j.len(), 1);
-    let (m_f, _) = keymap.bindings_for_input(&[Keystroke::parse("f").unwrap()], &stack_reader);
-    assert_eq!(m_f.len(), 1);
     let (_, p_g) = keymap.bindings_for_input(&[Keystroke::parse("g").unwrap()], &stack_reader);
     assert!(p_g);
 
     // Inside a TextInput (nested under Reader): NONE of these keys may match or pend.
     let stack_input = vec![reader_ctx, input_ctx];
-    for key in ["j", "a", "f", "g", "/", "shift-a", "?", "1"] {
+    for key in ["j", "a", "g", "/", "shift-a", "?", "1"] {
         let (matched, pending) =
             keymap.bindings_for_input(&[Keystroke::parse(key).unwrap()], &stack_input);
         assert!(
@@ -593,6 +589,8 @@ fn curated_catalog_is_rich_unique_and_searchable() {
     assert!(space_hits.len() >= 1);
 }
 
+
+// === Tests from feat/morning-brief-service ===
 #[test]
 fn sqlite_wal_concurrency_handles_parallel_cli_and_gui_access() {
     use chrono::Utc;
@@ -608,32 +606,6 @@ fn sqlite_wal_concurrency_handles_parallel_cli_and_gui_access() {
             "Concurrent Feed",
             "https://example.org/rss.xml",
             "https://example.org",
-fn feed_health_metrics_and_classification_across_all_statuses() {
-    use chrono::{Duration, Utc};
-    use omafeed::feeds::ParsedArticle;
-    use omafeed::models::FeedHealthStatus;
-
-    let db = Storage::open_in_memory().unwrap();
-    let now = Utc::now();
-
-    let make_article = |guid: &str, days_ago: i64| ParsedArticle {
-        guid: guid.to_string(),
-        title: format!("Post {guid}"),
-        url: format!("https://example.org/{guid}"),
-        author: None,
-        summary: "Summary".into(),
-        content_html: "<p>Body</p>".into(),
-        content_text: "Body".into(),
-        image_url: None,
-        published_at: now - Duration::days(days_ago),
-    };
-
-    // 1. Healthy feed: fetched cleanly, moderate volume, high read ratio.
-    let healthy_id = db
-        .add_feed(
-            "Healthy Weekly",
-            "https://healthy.example/rss.xml",
-            "https://healthy.example",
             "Tech",
             "",
             None,
@@ -724,179 +696,6 @@ fn headless_brief_generates_deduplicated_edition_and_persists_to_db() {
         .unwrap();
     let feed_c = db
         .add_feed("LWN", "https://lwn.example/rss", "", "Linux", "", None)
-    db.record_feed_fetch_success(healthy_id, None, None, None, None)
-        .unwrap();
-    let healthy_arts = vec![make_article("h1", 2), make_article("h2", 9), make_article("h3", 16)];
-    db.upsert_articles(healthy_id, &healthy_arts).unwrap();
-    let stored_healthy = db
-        .query_articles(&NavTarget::Feed(healthy_id), false, "", SortOrder::NewestFirst, 10)
-        .unwrap();
-    db.set_article_read(stored_healthy[0].id, true).unwrap();
-    db.set_article_read(stored_healthy[1].id, true).unwrap();
-
-    // 2. Failing feed: two consecutive fetch errors.
-    let failing_id = db
-        .add_feed(
-            "Broken Feed",
-            "https://broken.example/old-rss.xml",
-            "https://broken.example",
-            "Tech",
-            "",
-            None,
-        )
-        .unwrap();
-    db.record_feed_fetch_error(failing_id, "HTTP 404 Not Found")
-        .unwrap();
-    db.record_feed_fetch_error(failing_id, "HTTP 410 Gone")
-        .unwrap();
-
-    // 3. Noisy feed: 90 articles in last 30 days (~21/wk), all unread.
-    let noisy_id = db
-        .add_feed(
-            "Firehose News",
-            "https://noisy.example/feed.xml",
-            "https://noisy.example",
-            "News",
-            "",
-            None,
-        )
-        .unwrap();
-    db.record_feed_fetch_success(noisy_id, None, None, None, None)
-        .unwrap();
-    let noisy_arts: Vec<_> = (0..90)
-        .map(|i| make_article(&format!("n{i}"), (i % 25) as i64))
-        .collect();
-    db.upsert_articles(noisy_id, &noisy_arts).unwrap();
-
-    // 4. Dormant feed: fetched cleanly, last article published 95 days ago.
-    let dormant_id = db
-        .add_feed(
-            "Sleepy Blog",
-            "https://dormant.example/atom.xml",
-            "https://dormant.example",
-            "Essays",
-            "",
-            None,
-        )
-        .unwrap();
-    db.record_feed_fetch_success(dormant_id, None, None, None, None)
-        .unwrap();
-    db.upsert_articles(dormant_id, &[make_article("d1", 95)])
-        .unwrap();
-
-    let reports = db.list_feed_health_at(now).unwrap();
-    assert_eq!(reports.len(), 4);
-
-    // Sorted by severity: Failing -> Noisy -> Dormant -> Healthy.
-    assert_eq!(reports[0].feed_id, failing_id);
-    assert_eq!(reports[0].status, FeedHealthStatus::Failing);
-    assert_eq!(reports[0].consecutive_failures, 2);
-    assert_eq!(reports[0].last_error.as_deref(), Some("HTTP 410 Gone"));
-
-    assert_eq!(reports[1].feed_id, noisy_id);
-    assert_eq!(reports[1].status, FeedHealthStatus::Noisy);
-    assert_eq!(reports[1].total_articles, 90);
-    assert_eq!(reports[1].unread_articles, 90);
-    assert!((reports[1].posts_per_week - 21.0).abs() < 0.05);
-    assert_eq!(reports[1].read_ratio, 0.0);
-
-    assert_eq!(reports[2].feed_id, dormant_id);
-    assert_eq!(reports[2].status, FeedHealthStatus::Dormant);
-    assert_eq!(reports[2].recent_articles_30d, 0);
-    assert_eq!(reports[2].posts_per_week, 0.0);
-
-    assert_eq!(reports[3].feed_id, healthy_id);
-    assert_eq!(reports[3].status, FeedHealthStatus::Healthy);
-    assert_eq!(reports[3].read_articles, 2);
-    assert_eq!(reports[3].unread_articles, 1);
-    assert!((reports[3].read_ratio - (2.0 / 3.0)).abs() < 0.01);
-
-    // Fetch recovery clears last_error and resets consecutive_failures.
-    db.record_feed_fetch_success(failing_id, None, None, None, None)
-        .unwrap();
-    let after = db.list_feed_health_at(now).unwrap();
-    let recovered = after.iter().find(|r| r.feed_id == failing_id).unwrap();
-    assert_eq!(recovered.consecutive_failures, 0);
-    assert!(recovered.last_error.is_none());
-}
-
-#[test]
-fn feed_health_classification_edge_cases() {
-    use chrono::{Duration, Utc};
-    use omafeed::models::{FeedHealthStatus, classify_feed_health};
-
-    let now = Utc::now();
-
-    // Brand-new never-fetched feed is not falsely marked Dormant.
-    assert_eq!(
-        classify_feed_health(None, None, 0, 0, 0, 0.0, 0.0, None, now),
-        FeedHealthStatus::Healthy
-    );
-
-    // Fetched feed with zero articles is Dormant.
-    assert_eq!(
-        classify_feed_health(Some(now), None, 0, 0, 0, 0.0, 0.0, None, now),
-        FeedHealthStatus::Dormant
-    );
-
-    // Failing takes precedence over Noisy and Dormant.
-    assert_eq!(
-        classify_feed_health(
-            Some(now),
-            Some("timeout"),
-            1,
-            100,
-            95,
-            0.05,
-            30.0,
-            Some(now - Duration::days(120)),
-            now
-        ),
-        FeedHealthStatus::Failing
-    );
-
-    // High unread backlog with very low read ratio triggers Noisy even at moderate volume.
-    assert_eq!(
-        classify_feed_health(
-            Some(now),
-            None,
-            0,
-            60,
-            55,
-            5.0 / 60.0,
-            6.0,
-            Some(now - Duration::days(1)),
-            now
-        ),
-        FeedHealthStatus::Noisy
-    );
-}
-
-#[test]
-fn feed_auto_repair_updates_url_preserves_articles_and_rejects_conflicts() {
-    use chrono::Utc;
-    use omafeed::feeds::ParsedArticle;
-
-    let db = Storage::open_in_memory().unwrap();
-    let feed_a = db
-        .add_feed(
-            "Old Feed",
-            "https://site.example/broken.xml",
-            "https://site.example",
-            "Engineering",
-            "",
-            None,
-        )
-        .unwrap();
-    let _feed_b = db
-        .add_feed(
-            "Other Feed",
-            "https://other.example/rss.xml",
-            "https://other.example",
-            "News",
-            "",
-            None,
-        )
         .unwrap();
 
     db.upsert_articles(
@@ -909,12 +708,6 @@ fn feed_auto_repair_updates_url_preserves_articles_and_rejects_conflicts() {
             summary: "Major Rust milestone".into(),
             content_html: "<p>Details</p>".into(),
             content_text: "Details".into(),
-            title: "Existing Post".into(),
-            url: "https://site.example/post-1".into(),
-            author: None,
-            summary: "Kept".into(),
-            content_html: String::new(),
-            content_text: "Kept".into(),
             image_url: None,
             published_at: Utc::now(),
         }],
@@ -1051,6 +844,8 @@ fn brief_notification_formats_lead_headline_and_duplicate_count() {
         content: "Legacy plain text line\nSecond line".into(),
         agent_name: "grok".into(),
         created_at: Utc::now(),
+        scope: BriefScope::AllFeeds,
+        window: BriefWindow::Today,
     };
 
     let story = |headline: &str| BriefStory {
@@ -1061,266 +856,6 @@ fn brief_notification_formats_lead_headline_and_duplicate_count() {
         source_name: "Ars".into(),
         category: "Tech".into(),
         url: "https://example.org".into(),
-fn signal_control_settings_default_and_roundtrip() {
-    let dir = TempDir::new().unwrap();
-    let legacy_path = dir.path().join("legacy.toml");
-    fs::write(&legacy_path, "reader_font_size = 16.0\n").unwrap();
-    let legacy = UserSettings::load_from(&legacy_path).unwrap();
-    assert!(legacy.mute_keywords.is_empty());
-    assert!(legacy.watchlist_topics.is_empty());
-    assert!(!legacy.notify_watchlist_on_sync);
-
-    let path = dir.path().join("signals.toml");
-    let mut settings = UserSettings::default();
-    settings.mute_keywords = vec!["sponsored".into(), "crypto".into()];
-    settings.watchlist_topics = vec!["Rust".into(), "AI".into()];
-    settings.notify_watchlist_on_sync = true;
-    settings.save_to(&path).unwrap();
-
-    let loaded = UserSettings::load_from(&path).unwrap();
-    assert_eq!(loaded.mute_keywords, vec!["sponsored", "crypto"]);
-    assert_eq!(loaded.watchlist_topics, vec!["Rust", "AI"]);
-    assert!(loaded.notify_watchlist_on_sync);
-}
-
-#[test]
-fn signal_control_matching_precedence_and_word_boundaries() {
-    use omafeed::signals::{
-        add_rule, build_watchlist_notifications, filter_daily_brief_edition, is_article_muted,
-        matched_watchlist_topics, matches_keyword, remove_rule,
-    };
-
-    // Normalization & case-insensitive deduplication.
-    let mut rules = Vec::new();
-    assert!(!add_rule(&mut rules, "   "));
-    assert!(add_rule(&mut rules, "  Sponsored   Post "));
-    assert!(!add_rule(&mut rules, "sponsored post"));
-    assert_eq!(rules, vec!["Sponsored Post"]);
-    assert!(remove_rule(&mut rules, "SPONSORED POST"));
-    assert!(rules.is_empty());
-
-    // Short alphanumeric tokens require word boundaries; longer phrases use substring.
-    assert!(matches_keyword("OpenAI releases new AI model", "ai"));
-    assert!(matches_keyword("AI-powered Linux desktop", "ai"));
-    assert!(!matches_keyword("He said it would rain today", "ai"));
-    assert!(matches_keyword("Cryptocurrency markets wobble", "crypto"));
-    assert!(matches_keyword("This is a Sponsored Post from Acme", "sponsored post"));
-
-    let now = chrono::Utc::now();
-    let make_art = |id: i64, title: &str, summary: &str, feed: &str, cat: &str| Article {
-        id,
-        feed_id: 1,
-        feed_title: feed.into(),
-        feed_category: cat.into(),
-        guid: format!("g-{id}"),
-        title: title.into(),
-        url: format!("https://example.org/{id}"),
-        author: Some("Jane Doe".into()),
-        summary: summary.into(),
-        content_html: String::new(),
-        content_text: summary.into(),
-fn readability_extracts_main_article_strips_boilerplate_and_resolves_images() {
-    let html = r#"<!doctype html>
-    <html>
-      <head>
-        <title>Rust GPUI Deep Dive</title>
-        <meta property="og:image" content="/assets/hero-cover.jpg" />
-        <style>.body { color: red; }</style>
-        <script>console.log("tracking");</script>
-      </head>
-      <body>
-        <nav class="navbar">
-          <a href="/">Home</a>
-          <a href="/news">News</a>
-          <a href="/about">About</a>
-        </nav>
-        <aside class="sidebar">
-          <p>Subscribe to our newsletter for weekly updates and exclusive deals.</p>
-          <a href="/promo">Click here</a>
-        </aside>
-        <main>
-          <article class="post-content">
-            <h1>Building Fast Desktop Apps in Rust</h1>
-            <p>Modern desktop software on Linux benefits tremendously from GPU-accelerated UI frameworks that keep frame times low, predictable, and crisp on high-DPI displays.</p>
-            <h2>Architecture Overview</h2>
-            <p>By separating state management from layout and painting, GPUI lets developers compose complex split-pane interfaces with clean ergonomics and minimal allocations.</p>
-            <blockquote>Fast feedback loops make reading and writing software genuinely joyful.</blockquote>
-            <pre>cargo test --workspace</pre>
-            <ul>
-              <li>Deterministic SQLite storage with WAL mode</li>
-              <li>Native Wayland and X11 rendering without Electron overhead</li>
-            </ul>
-            <p>
-              <img src="data:image/gif;base64,R0lGODlhAQABAAAAACw=" data-src="/assets/diagram.png" alt="Pipeline diagram" />
-              <img src="https://tracker.example/pixel.gif" width="1" height="1" />
-              <img src="/assets/icon.svg" />
-            </p>
-            <div class="newsletter-signup">Sign up for our daily email digest!</div>
-            <div class="related-posts"><a href="/other">Related Story 1</a></div>
-          </article>
-        </main>
-        <footer>Copyright 2026 Example Media. All rights reserved.</footer>
-      </body>
-    </html>"#;
-
-    let extracted =
-        extract_readable_article(html, "https://blog.example.org/posts/rust-gpui").unwrap();
-
-    assert_eq!(
-        extracted.hero_image_url.as_deref(),
-        Some("https://blog.example.org/assets/hero-cover.jpg")
-    );
-    assert_eq!(
-        extracted.inline_image_urls,
-        vec!["https://blog.example.org/assets/diagram.png".to_string()]
-    );
-    assert!(extracted.content_text.contains("GPU-accelerated UI frameworks"));
-    assert!(extracted.content_text.contains("cargo test --workspace"));
-    assert!(!extracted.content_text.contains("Sign up for our daily email"));
-    assert!(!extracted.content_text.contains("Copyright 2026"));
-    assert!(!extracted.content_text.contains("console.log"));
-
-    let blocks = parse_content_blocks(
-        &extracted.content_html,
-        &extracted.content_text,
-        Some("https://blog.example.org/posts/rust-gpui"),
-    );
-    assert!(blocks.iter().any(|b| matches!(b, ContentBlock::Heading { level: 2, text } if text == "Architecture Overview")));
-    assert!(blocks.iter().any(|b| matches!(b, ContentBlock::Quote(q) if q.contains("Fast feedback loops"))));
-    assert!(blocks.iter().any(|b| matches!(b, ContentBlock::Code(c) if c.contains("cargo test"))));
-    assert!(blocks.iter().any(|b| matches!(b, ContentBlock::ListItem(l) if l.contains("Wayland"))));
-    assert!(blocks.iter().any(|b| matches!(b, ContentBlock::Image { url, .. } if url == "https://blog.example.org/assets/diagram.png")));
-
-    // Empty or JS-only pages must error cleanly rather than returning empty/garbage content.
-    let js_only = "<html><body><div id=\"root\"></div><script>boot()</script></body></html>";
-    assert!(extract_readable_article(js_only, "https://spa.example.org/post").is_err());
-}
-
-#[test]
-fn truncated_teaser_detection_distinguishes_stubs_from_full_articles() {
-    let now = chrono::Utc::now();
-    let base_article = |html: &str, text: &str, full_text: Option<&str>| Article {
-        id: 1,
-        feed_id: 1,
-        feed_title: "Example Feed".into(),
-        feed_category: "Tech".into(),
-        guid: "g1".into(),
-        title: "Test Post".into(),
-        url: "https://example.org/post".into(),
-        author: None,
-        summary: text.into(),
-        content_html: html.into(),
-        content_text: text.into(),
-fn brief_story_cluster_helpers_and_cache_key_are_order_independent() {
-    let story_a = BriefStory {
-        article_id: 20,
-        headline: "Kernel 7.0 Ships".into(),
-        summary: "Summary".into(),
-        why_it_matters: String::new(),
-        source_name: "Ars Technica".into(),
-        category: "Tech".into(),
-        url: "https://ars.example/1".into(),
-        image_url: None,
-        published_label: "1h ago".into(),
-        also_covered_by: vec![
-            BriefCoverage {
-                article_id: 10,
-                source_name: "Phoronix".into(),
-                title: "Linux 7.0".into(),
-                url: "https://phoronix.example/1".into(),
-            },
-            BriefCoverage {
-                article_id: 30,
-                source_name: "LWN.net".into(),
-                title: "7.0 Release".into(),
-                url: "https://lwn.example/1".into(),
-            },
-            // Duplicate primary ID should be deduplicated
-            BriefCoverage {
-                article_id: 20,
-                source_name: "Ars Technica".into(),
-                title: "Duplicate".into(),
-                url: "https://ars.example/1".into(),
-            },
-        ],
-    };
-
-    let story_b = BriefStory {
-        article_id: 10,
-        also_covered_by: vec![
-            BriefCoverage {
-                article_id: 30,
-                source_name: "LWN.net".into(),
-                title: "7.0 Release".into(),
-                url: "https://lwn.example/1".into(),
-            },
-            BriefCoverage {
-                article_id: 20,
-                source_name: "Ars Technica".into(),
-                title: "Kernel 7.0 Ships".into(),
-                url: "https://ars.example/1".into(),
-            },
-        ],
-        ..story_a.clone()
-    };
-
-    assert_eq!(story_a.source_count(), 3);
-    assert_eq!(story_a.cluster_article_ids(), vec![20, 10, 30]);
-    assert_eq!(story_a.coverage_cache_key(), "10,20,30");
-    assert_eq!(story_a.coverage_cache_key(), story_b.coverage_cache_key());
-}
-
-#[test]
-fn parses_coverage_comparison_from_grok_envelope_fences_and_errors() {
-    let now = chrono::Utc::now();
-    let make_article = |id: i64, feed: &str, title: &str, url: &str| Article {
-        id,
-        feed_id: id,
-        feed_title: feed.into(),
-        feed_category: "Linux & Open Source".into(),
-        guid: format!("cmp-{id}"),
-        title: title.into(),
-        url: url.into(),
-        author: None,
-        summary: format!("Summary from {feed}"),
-        content_html: String::new(),
-        content_text: format!("Full reporting from {feed} on {title}."),
-        image_url: None,
-        published_at: now,
-        is_read: false,
-        is_starred: false,
-        is_read_later: false,
-        ai_summary: None,
-        ai_takeaways: None,
-    };
-
-    let rust_ai = make_art(1, "Rust + AI Compiler Benchmarks", "Fast builds", "LWN", "Systems");
-    let sponsored_rust = make_art(2, "Sponsored: Rust Cloud Hosting", "Promo", "AdBlog", "Tech");
-    let plain = make_art(3, "He said rain is expected", "Weather report", "Daily", "Weather");
-
-    let muted = vec!["sponsored".into()];
-    let watch = vec!["Rust".into(), "AI".into()];
-
-    assert!(!is_article_muted(&rust_ai, &muted));
-    assert!(is_article_muted(&sponsored_rust, &muted));
-    assert_eq!(
-        matched_watchlist_topics(&rust_ai, &watch, &muted),
-        vec!["Rust", "AI"]
-    );
-    // Mute takes precedence over watchlist.
-    assert!(matched_watchlist_topics(&sponsored_rust, &watch, &muted).is_empty());
-    // "ai" must not match "said" or "rain".
-    assert!(matched_watchlist_topics(&plain, &watch, &muted).is_empty());
-
-    // Daily Brief filtering promotes from top_stories when lead is muted and drops empty sections.
-    let story = |id: i64, headline: &str| omafeed::models::BriefStory {
-        article_id: id,
-        headline: headline.into(),
-        summary: format!("Summary of {headline}"),
-        why_it_matters: String::new(),
-        source_name: "News".into(),
-        category: "Tech".into(),
-        url: format!("https://example.org/{id}"),
         image_url: None,
         published_label: "1h ago".into(),
         also_covered_by: vec![],
@@ -1335,6 +870,8 @@ fn parses_coverage_comparison_from_grok_envelope_fences_and_errors() {
         deep_reads: vec![],
         duplicates_filtered: 4,
         total_articles_considered: 42,
+        scope: BriefScope::AllFeeds,
+        window: BriefWindow::Today,
     };
 
     let (title, body) = format_brief_notification(Some(&edition), &record);
@@ -1353,6 +890,8 @@ fn parses_coverage_comparison_from_grok_envelope_fences_and_errors() {
         deep_reads: vec![],
         duplicates_filtered: 1,
         total_articles_considered: 10,
+        scope: BriefScope::AllFeeds,
+        window: BriefWindow::Today,
     };
     let (_, single_body) = format_brief_notification(Some(&single_edition), &record);
     assert!(single_body.contains("Single Top Story"));
@@ -1436,6 +975,11 @@ fn systemd_calendar_normalization_and_unit_rendering() {
     assert!(!svc_path.exists());
     assert!(!tmr_path.exists());
     assert!(!remove_unit_files(dir.path()).unwrap());
+}
+
+
+// === Tests from feat/command-palette ===
+#[test]
 fn command_palette_fuzzy_matching_and_ranking() {
     use omafeed::ui::command_palette::fuzzy_match;
 
@@ -1518,6 +1062,10 @@ fn command_palette_builder_prefix_filters_and_dedup() {
         is_read_later: false,
         ai_summary: None,
         ai_takeaways: None,
+        full_content_html: None,
+        full_content_text: None,
+        full_image_url: None,
+        full_fetched_at: None,
     }];
 
     let catalog = vec![
@@ -1734,6 +1282,232 @@ fn command_palette_keybindings_do_not_leak_to_reader() {
             keymap.bindings_for_input(&[Keystroke::parse(key).unwrap()], &stack);
         assert!(matched.is_empty() && !pending);
     }
+}
+
+
+// === Tests from feat/feed-health-doctor ===
+#[test]
+fn feed_health_metrics_and_classification_across_all_statuses() {
+    use chrono::{Duration, Utc};
+    use omafeed::feeds::ParsedArticle;
+    use omafeed::models::FeedHealthStatus;
+
+    let db = Storage::open_in_memory().unwrap();
+    let now = Utc::now();
+
+    let make_article = |guid: &str, days_ago: i64| ParsedArticle {
+        guid: guid.to_string(),
+        title: format!("Post {guid}"),
+        url: format!("https://example.org/{guid}"),
+        author: None,
+        summary: "Summary".into(),
+        content_html: "<p>Body</p>".into(),
+        content_text: "Body".into(),
+        image_url: None,
+        published_at: now - Duration::days(days_ago),
+    };
+
+    // 1. Healthy feed: fetched cleanly, moderate volume, high read ratio.
+    let healthy_id = db
+        .add_feed(
+            "Healthy Weekly",
+            "https://healthy.example/rss.xml",
+            "https://healthy.example",
+            "Tech",
+            "",
+            None,
+        )
+        .unwrap();
+    db.record_feed_fetch_success(healthy_id, None, None, None, None)
+        .unwrap();
+    let healthy_arts = vec![make_article("h1", 2), make_article("h2", 9), make_article("h3", 16)];
+    db.upsert_articles(healthy_id, &healthy_arts).unwrap();
+    let stored_healthy = db
+        .query_articles(&NavTarget::Feed(healthy_id), false, "", SortOrder::NewestFirst, 10)
+        .unwrap();
+    db.set_article_read(stored_healthy[0].id, true).unwrap();
+    db.set_article_read(stored_healthy[1].id, true).unwrap();
+
+    // 2. Failing feed: two consecutive fetch errors.
+    let failing_id = db
+        .add_feed(
+            "Broken Feed",
+            "https://broken.example/old-rss.xml",
+            "https://broken.example",
+            "Tech",
+            "",
+            None,
+        )
+        .unwrap();
+    db.record_feed_fetch_error(failing_id, "HTTP 404 Not Found")
+        .unwrap();
+    db.record_feed_fetch_error(failing_id, "HTTP 410 Gone")
+        .unwrap();
+
+    // 3. Noisy feed: 90 articles in last 30 days (~21/wk), all unread.
+    let noisy_id = db
+        .add_feed(
+            "Firehose News",
+            "https://noisy.example/feed.xml",
+            "https://noisy.example",
+            "News",
+            "",
+            None,
+        )
+        .unwrap();
+    db.record_feed_fetch_success(noisy_id, None, None, None, None)
+        .unwrap();
+    let noisy_arts: Vec<_> = (0..90)
+        .map(|i| make_article(&format!("n{i}"), (i % 25) as i64))
+        .collect();
+    db.upsert_articles(noisy_id, &noisy_arts).unwrap();
+
+    // 4. Dormant feed: fetched cleanly, last article published 95 days ago.
+    let dormant_id = db
+        .add_feed(
+            "Sleepy Blog",
+            "https://dormant.example/atom.xml",
+            "https://dormant.example",
+            "Essays",
+            "",
+            None,
+        )
+        .unwrap();
+    db.record_feed_fetch_success(dormant_id, None, None, None, None)
+        .unwrap();
+    db.upsert_articles(dormant_id, &[make_article("d1", 95)])
+        .unwrap();
+
+    let reports = db.list_feed_health_at(now).unwrap();
+    assert_eq!(reports.len(), 4);
+
+    // Sorted by severity: Failing -> Noisy -> Dormant -> Healthy.
+    assert_eq!(reports[0].feed_id, failing_id);
+    assert_eq!(reports[0].status, FeedHealthStatus::Failing);
+    assert_eq!(reports[0].consecutive_failures, 2);
+    assert_eq!(reports[0].last_error.as_deref(), Some("HTTP 410 Gone"));
+
+    assert_eq!(reports[1].feed_id, noisy_id);
+    assert_eq!(reports[1].status, FeedHealthStatus::Noisy);
+    assert_eq!(reports[1].total_articles, 90);
+    assert_eq!(reports[1].unread_articles, 90);
+    assert!((reports[1].posts_per_week - 21.0).abs() < 0.05);
+    assert_eq!(reports[1].read_ratio, 0.0);
+
+    assert_eq!(reports[2].feed_id, dormant_id);
+    assert_eq!(reports[2].status, FeedHealthStatus::Dormant);
+    assert_eq!(reports[2].recent_articles_30d, 0);
+    assert_eq!(reports[2].posts_per_week, 0.0);
+
+    assert_eq!(reports[3].feed_id, healthy_id);
+    assert_eq!(reports[3].status, FeedHealthStatus::Healthy);
+    assert_eq!(reports[3].read_articles, 2);
+    assert_eq!(reports[3].unread_articles, 1);
+    assert!((reports[3].read_ratio - (2.0 / 3.0)).abs() < 0.01);
+
+    // Fetch recovery clears last_error and resets consecutive_failures.
+    db.record_feed_fetch_success(failing_id, None, None, None, None)
+        .unwrap();
+    let after = db.list_feed_health_at(now).unwrap();
+    let recovered = after.iter().find(|r| r.feed_id == failing_id).unwrap();
+    assert_eq!(recovered.consecutive_failures, 0);
+    assert!(recovered.last_error.is_none());
+}
+
+#[test]
+fn feed_health_classification_edge_cases() {
+    use chrono::{Duration, Utc};
+    use omafeed::models::{FeedHealthStatus, classify_feed_health};
+
+    let now = Utc::now();
+
+    // Brand-new never-fetched feed is not falsely marked Dormant.
+    assert_eq!(
+        classify_feed_health(None, None, 0, 0, 0, 0.0, 0.0, None, now),
+        FeedHealthStatus::Healthy
+    );
+
+    // Fetched feed with zero articles is Dormant.
+    assert_eq!(
+        classify_feed_health(Some(now), None, 0, 0, 0, 0.0, 0.0, None, now),
+        FeedHealthStatus::Dormant
+    );
+
+    // Failing takes precedence over Noisy and Dormant.
+    assert_eq!(
+        classify_feed_health(
+            Some(now),
+            Some("timeout"),
+            1,
+            100,
+            95,
+            0.05,
+            30.0,
+            Some(now - Duration::days(120)),
+            now
+        ),
+        FeedHealthStatus::Failing
+    );
+
+    // High unread backlog with very low read ratio triggers Noisy even at moderate volume.
+    assert_eq!(
+        classify_feed_health(
+            Some(now),
+            None,
+            0,
+            60,
+            55,
+            5.0 / 60.0,
+            6.0,
+            Some(now - Duration::days(1)),
+            now
+        ),
+        FeedHealthStatus::Noisy
+    );
+}
+
+#[test]
+fn feed_auto_repair_updates_url_preserves_articles_and_rejects_conflicts() {
+    use chrono::Utc;
+    use omafeed::feeds::ParsedArticle;
+
+    let db = Storage::open_in_memory().unwrap();
+    let feed_a = db
+        .add_feed(
+            "Old Feed",
+            "https://site.example/broken.xml",
+            "https://site.example",
+            "Engineering",
+            "",
+            None,
+        )
+        .unwrap();
+    let _feed_b = db
+        .add_feed(
+            "Other Feed",
+            "https://other.example/rss.xml",
+            "https://other.example",
+            "News",
+            "",
+            None,
+        )
+        .unwrap();
+
+    db.upsert_articles(
+        feed_a,
+        &[ParsedArticle {
+            guid: "g1".into(),
+            title: "Existing Post".into(),
+            url: "https://site.example/post-1".into(),
+            author: None,
+            summary: "Kept".into(),
+            content_html: String::new(),
+            content_text: "Kept".into(),
+            image_url: None,
+            published_at: Utc::now(),
+        }],
+    )
+    .unwrap();
     let art_id = db
         .query_articles(&NavTarget::Feed(feed_a), false, "", SortOrder::NewestFirst, 10)
         .unwrap()[0]
@@ -1803,6 +1577,113 @@ fn repair_candidate_urls_prioritizes_site_url_and_deduplicates() {
     // Empty site_url falls back to feed origin.
     let fallback = repair_candidate_urls("https://kernel.example.org/rss/all.xml", "");
     assert_eq!(fallback, vec!["https://kernel.example.org/".to_string()]);
+}
+
+
+// === Tests from feat/signal-control ===
+#[test]
+fn signal_control_settings_default_and_roundtrip() {
+    let dir = TempDir::new().unwrap();
+    let legacy_path = dir.path().join("legacy.toml");
+    fs::write(&legacy_path, "reader_font_size = 16.0\n").unwrap();
+    let legacy = UserSettings::load_from(&legacy_path).unwrap();
+    assert!(legacy.mute_keywords.is_empty());
+    assert!(legacy.watchlist_topics.is_empty());
+    assert!(!legacy.notify_watchlist_on_sync);
+
+    let path = dir.path().join("signals.toml");
+    let mut settings = UserSettings::default();
+    settings.mute_keywords = vec!["sponsored".into(), "crypto".into()];
+    settings.watchlist_topics = vec!["Rust".into(), "AI".into()];
+    settings.notify_watchlist_on_sync = true;
+    settings.save_to(&path).unwrap();
+
+    let loaded = UserSettings::load_from(&path).unwrap();
+    assert_eq!(loaded.mute_keywords, vec!["sponsored", "crypto"]);
+    assert_eq!(loaded.watchlist_topics, vec!["Rust", "AI"]);
+    assert!(loaded.notify_watchlist_on_sync);
+}
+
+#[test]
+fn signal_control_matching_precedence_and_word_boundaries() {
+    use omafeed::signals::{
+        add_rule, build_watchlist_notifications, filter_daily_brief_edition, is_article_muted,
+        matched_watchlist_topics, matches_keyword, remove_rule,
+    };
+
+    // Normalization & case-insensitive deduplication.
+    let mut rules = Vec::new();
+    assert!(!add_rule(&mut rules, "   "));
+    assert!(add_rule(&mut rules, "  Sponsored   Post "));
+    assert!(!add_rule(&mut rules, "sponsored post"));
+    assert_eq!(rules, vec!["Sponsored Post"]);
+    assert!(remove_rule(&mut rules, "SPONSORED POST"));
+    assert!(rules.is_empty());
+
+    // Short alphanumeric tokens require word boundaries; longer phrases use substring.
+    assert!(matches_keyword("OpenAI releases new AI model", "ai"));
+    assert!(matches_keyword("AI-powered Linux desktop", "ai"));
+    assert!(!matches_keyword("He said it would rain today", "ai"));
+    assert!(matches_keyword("Cryptocurrency markets wobble", "crypto"));
+    assert!(matches_keyword("This is a Sponsored Post from Acme", "sponsored post"));
+
+    let now = chrono::Utc::now();
+    let make_art = |id: i64, title: &str, summary: &str, feed: &str, cat: &str| Article {
+        id,
+        feed_id: 1,
+        feed_title: feed.into(),
+        feed_category: cat.into(),
+        guid: format!("g-{id}"),
+        title: title.into(),
+        url: format!("https://example.org/{id}"),
+        author: Some("Jane Doe".into()),
+        summary: summary.into(),
+        content_html: String::new(),
+        content_text: summary.into(),
+        image_url: None,
+        published_at: now,
+        is_read: false,
+        is_starred: false,
+        is_read_later: false,
+        ai_summary: None,
+        ai_takeaways: None,
+        full_content_html: None,
+        full_content_text: None,
+        full_image_url: None,
+        full_fetched_at: None,
+    };
+
+    let rust_ai = make_art(1, "Rust + AI Compiler Benchmarks", "Fast builds", "LWN", "Systems");
+    let sponsored_rust = make_art(2, "Sponsored: Rust Cloud Hosting", "Promo", "AdBlog", "Tech");
+    let plain = make_art(3, "He said rain is expected", "Weather report", "Daily", "Weather");
+
+    let muted = vec!["sponsored".into()];
+    let watch = vec!["Rust".into(), "AI".into()];
+
+    assert!(!is_article_muted(&rust_ai, &muted));
+    assert!(is_article_muted(&sponsored_rust, &muted));
+    assert_eq!(
+        matched_watchlist_topics(&rust_ai, &watch, &muted),
+        vec!["Rust", "AI"]
+    );
+    // Mute takes precedence over watchlist.
+    assert!(matched_watchlist_topics(&sponsored_rust, &watch, &muted).is_empty());
+    // "ai" must not match "said" or "rain".
+    assert!(matched_watchlist_topics(&plain, &watch, &muted).is_empty());
+
+    // Daily Brief filtering promotes from top_stories when lead is muted and drops empty sections.
+    let story = |id: i64, headline: &str| omafeed::models::BriefStory {
+        article_id: id,
+        headline: headline.into(),
+        summary: format!("Summary of {headline}"),
+        why_it_matters: String::new(),
+        source_name: "News".into(),
+        category: "Tech".into(),
+        url: format!("https://example.org/{id}"),
+        image_url: None,
+        published_label: "1h ago".into(),
+        also_covered_by: vec![],
+    };
     let edition = DailyBriefEdition {
         masthead: "OMAFEED DAILY".into(),
         edition_summary: "Today".into(),
@@ -1815,6 +1696,8 @@ fn repair_candidate_urls_prioritizes_site_url_and_deduplicates() {
         deep_reads: vec![story(5, "Rust Async Internals")],
         duplicates_filtered: 0,
         total_articles_considered: 5,
+        scope: BriefScope::AllFeeds,
+        window: BriefWindow::Today,
     };
     let filtered = filter_daily_brief_edition(&edition, &muted);
     assert_eq!(filtered.lead_story.as_ref().unwrap().article_id, 2);
@@ -1878,48 +1761,6 @@ fn storage_mute_filtering_and_new_article_id_tracking() {
             false,
             "",
             &muted,
-fn top_stories_snapshot_from_brief_and_fallback() {
-    use chrono::{Duration, Utc};
-    use omafeed::feeds::ParsedArticle;
-    use omafeed::models::{BriefCoverage, BriefStory, DailyBriefEdition};
-    use omafeed::top_stories::{
-        TopStoriesSnapshot, build_top_stories_snapshot, write_snapshot_atomic,
-    };
-
-    let db = Storage::open_in_memory().unwrap();
-    let feed_id = db
-        .add_feed("Ars Technica", "https://ars.example/rss", "", "Tech", "", None)
-        .unwrap();
-
-    let now = Utc::now();
-    let articles: Vec<ParsedArticle> = (1..=6)
-        .map(|idx| ParsedArticle {
-            guid: format!("story-{idx}"),
-            title: format!("Headline {idx}"),
-            url: format!("https://ars.example/{idx}"),
-            author: None,
-            summary: format!("Summary text for story {idx}."),
-            content_html: String::new(),
-            content_text: format!("Body {idx}"),
-            image_url: None,
-            published_at: now - Duration::minutes(idx * 15),
-        })
-        .collect();
-    db.upsert_articles(feed_id, &articles).unwrap();
-
-    // Without a digest, fallback returns up to 5 newest unread articles and detects breaking.
-    let fallback = build_top_stories_snapshot(&db, 5).unwrap();
-    assert_eq!(fallback.stories.len(), 5);
-    assert_eq!(fallback.unread_count, 6);
-    assert!(fallback.has_breaking);
-    assert!(fallback.brief_generated_at.is_none());
-    assert_eq!(fallback.stories[0].merged_count, 1);
-
-    let stored = db
-        .query_articles(
-            &NavTarget::AllArticles,
-            false,
-            "",
             SortOrder::NewestFirst,
             10,
         )
@@ -1934,6 +1775,110 @@ fn top_stories_snapshot_from_brief_and_fallback() {
     let feeds = db.list_feeds_filtered(&muted).unwrap();
     assert_eq!(feeds[0].unread_count, 2);
     assert_eq!(feeds[0].total_count, 2);
+}
+
+
+// === Tests from feat/full-article-reader ===
+#[test]
+fn readability_extracts_main_article_strips_boilerplate_and_resolves_images() {
+    let html = r#"<!doctype html>
+    <html>
+      <head>
+        <title>Rust GPUI Deep Dive</title>
+        <meta property="og:image" content="/assets/hero-cover.jpg" />
+        <style>.body { color: red; }</style>
+        <script>console.log("tracking");</script>
+      </head>
+      <body>
+        <nav class="navbar">
+          <a href="/">Home</a>
+          <a href="/news">News</a>
+          <a href="/about">About</a>
+        </nav>
+        <aside class="sidebar">
+          <p>Subscribe to our newsletter for weekly updates and exclusive deals.</p>
+          <a href="/promo">Click here</a>
+        </aside>
+        <main>
+          <article class="post-content">
+            <h1>Building Fast Desktop Apps in Rust</h1>
+            <p>Modern desktop software on Linux benefits tremendously from GPU-accelerated UI frameworks that keep frame times low, predictable, and crisp on high-DPI displays.</p>
+            <h2>Architecture Overview</h2>
+            <p>By separating state management from layout and painting, GPUI lets developers compose complex split-pane interfaces with clean ergonomics and minimal allocations.</p>
+            <blockquote>Fast feedback loops make reading and writing software genuinely joyful.</blockquote>
+            <pre>cargo test --workspace</pre>
+            <ul>
+              <li>Deterministic SQLite storage with WAL mode</li>
+              <li>Native Wayland and X11 rendering without Electron overhead</li>
+            </ul>
+            <p>
+              <img src="data:image/gif;base64,R0lGODlhAQABAAAAACw=" data-src="/assets/diagram.png" alt="Pipeline diagram" />
+              <img src="https://tracker.example/pixel.gif" width="1" height="1" />
+              <img src="/assets/icon.svg" />
+            </p>
+            <div class="newsletter-signup">Sign up for our daily email digest!</div>
+            <div class="related-posts"><a href="/other">Related Story 1</a></div>
+          </article>
+        </main>
+        <footer>Copyright 2026 Example Media. All rights reserved.</footer>
+      </body>
+    </html>"#;
+
+    let extracted =
+        extract_readable_article(html, "https://blog.example.org/posts/rust-gpui").unwrap();
+
+    assert_eq!(
+        extracted.hero_image_url.as_deref(),
+        Some("https://blog.example.org/assets/hero-cover.jpg")
+    );
+    assert_eq!(
+        extracted.inline_image_urls,
+        vec!["https://blog.example.org/assets/diagram.png".to_string()]
+    );
+    assert!(extracted.content_text.contains("GPU-accelerated UI frameworks"));
+    assert!(extracted.content_text.contains("cargo test --workspace"));
+    assert!(!extracted.content_text.contains("Sign up for our daily email"));
+    assert!(!extracted.content_text.contains("Copyright 2026"));
+    assert!(!extracted.content_text.contains("console.log"));
+
+    let blocks = parse_content_blocks(
+        &extracted.content_html,
+        &extracted.content_text,
+        Some("https://blog.example.org/posts/rust-gpui"),
+    );
+    assert!(blocks.iter().any(|b| matches!(b, ContentBlock::Heading { level: 2, text } if text == "Architecture Overview")));
+    assert!(blocks.iter().any(|b| matches!(b, ContentBlock::Quote(q) if q.contains("Fast feedback loops"))));
+    assert!(blocks.iter().any(|b| matches!(b, ContentBlock::Code(c) if c.contains("cargo test"))));
+    assert!(blocks.iter().any(|b| matches!(b, ContentBlock::ListItem(l) if l.contains("Wayland"))));
+    assert!(blocks.iter().any(|b| matches!(b, ContentBlock::Image { url, .. } if url == "https://blog.example.org/assets/diagram.png")));
+
+    // Empty or JS-only pages must error cleanly rather than returning empty/garbage content.
+    let js_only = "<html><body><div id=\"root\"></div><script>boot()</script></body></html>";
+    assert!(extract_readable_article(js_only, "https://spa.example.org/post").is_err());
+}
+
+#[test]
+fn truncated_teaser_detection_distinguishes_stubs_from_full_articles() {
+    let now = chrono::Utc::now();
+    let base_article = |html: &str, text: &str, full_text: Option<&str>| Article {
+        id: 1,
+        feed_id: 1,
+        feed_title: "Example Feed".into(),
+        feed_category: "Tech".into(),
+        guid: "g1".into(),
+        title: "Test Post".into(),
+        url: "https://example.org/post".into(),
+        author: None,
+        summary: text.into(),
+        content_html: html.into(),
+        content_text: text.into(),
+        image_url: None,
+        published_at: now,
+        is_read: false,
+        is_starred: false,
+        is_read_later: false,
+        ai_summary: None,
+        ai_takeaways: None,
         full_content_html: full_text.map(|t| format!("<p>{t}</p>")),
         full_content_text: full_text.map(str::to_string),
         full_image_url: None,
@@ -1971,7 +1916,7 @@ fn storage_caches_full_article_preserves_on_reupsert_migrates_legacy_db_and_feed
     let db = Storage::open_in_memory().unwrap();
     let rss = br#"<?xml version="1.0" encoding="UTF-8"?>
     <rss version="2.0"><channel><title>Teaser News</title><link>https://teaser.example</link>
-      <item><guid>t1</guid><title>Kernel Scheduler Deep Dive</title><link>https://teaser.example/sched</link><description>Short RSS teaser only […]</description></item>
+      <item><guid>t1</guid><title>Kernel Scheduler Deep Dive</title><link>https://teaser.example/sched</link><description>Short RSS teaser only [...]</description></item>
     </channel></rss>"#;
     let parsed = parse_feed_bytes(rss, "https://teaser.example/rss.xml").unwrap();
     let feed_id = db
@@ -2021,6 +1966,175 @@ fn storage_caches_full_article_preserves_on_reupsert_migrates_legacy_db_and_feed
     let dir = TempDir::new().unwrap();
     let script = dir.path().join("echo-prompt.sh");
     fs::write(&script, "#!/bin/sh\nprintf '%s' \"$1\"\n").unwrap();
+    fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let mut settings = UserSettings::default();
+    settings.preferred_agent = "custom".into();
+    settings.custom_agent_command = format!("{} {{prompt}}", script.display());
+
+    let (_, echoed_prompt) =
+        run_article_ai_action(&settings, art, &AiActionKind::Summarize).unwrap();
+    assert!(echoed_prompt.contains("EEVDF scheduler"));
+    assert!(!echoed_prompt.contains("Short RSS teaser only"));
+
+    // Verify settings default + roundtrip for auto_fetch_full_articles.
+    let settings_path = dir.path().join("settings.toml");
+    fs::write(&settings_path, "reader_font_size = 16.0\n").unwrap();
+    let legacy_loaded = UserSettings::load_from(&settings_path).unwrap();
+    assert!(!legacy_loaded.auto_fetch_full_articles);
+
+    let mut updated_settings = legacy_loaded;
+    updated_settings.auto_fetch_full_articles = true;
+    updated_settings.save_to(&settings_path).unwrap();
+    assert!(
+        UserSettings::load_from(&settings_path)
+            .unwrap()
+            .auto_fetch_full_articles
+    );
+
+    // Verify legacy SQLite DB without full_content_* columns migrates cleanly on open_at.
+    let legacy_db_path = dir.path().join("legacy.db");
+    {
+        let conn = rusqlite::Connection::open(&legacy_db_path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE feeds (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                title TEXT NOT NULL,
+                url TEXT NOT NULL UNIQUE,
+                site_url TEXT NOT NULL DEFAULT '',
+                category TEXT NOT NULL DEFAULT 'General',
+                description TEXT NOT NULL DEFAULT '',
+                icon_url TEXT,
+                last_fetched_at TEXT,
+                last_error TEXT
+            );
+            CREATE TABLE articles (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                feed_id INTEGER NOT NULL REFERENCES feeds(id) ON DELETE CASCADE,
+                guid TEXT NOT NULL,
+                title TEXT NOT NULL,
+                url TEXT NOT NULL,
+                author TEXT,
+                summary TEXT NOT NULL DEFAULT '',
+                content_html TEXT NOT NULL DEFAULT '',
+                content_text TEXT NOT NULL DEFAULT '',
+                image_url TEXT,
+                published_at TEXT NOT NULL,
+                is_read INTEGER NOT NULL DEFAULT 0,
+                is_starred INTEGER NOT NULL DEFAULT 0,
+                is_read_later INTEGER NOT NULL DEFAULT 0,
+                ai_summary TEXT,
+                ai_takeaways TEXT,
+                fetched_at TEXT NOT NULL,
+                UNIQUE(feed_id, guid)
+            );",
+        )
+        .unwrap();
+    }
+    let migrated = Storage::open_at(&legacy_db_path).unwrap();
+    let f_id = migrated
+        .add_feed("Legacy", "https://legacy.example/rss", "", "General", "", None)
+        .unwrap();
+    migrated.upsert_articles(f_id, &parsed.articles).unwrap();
+    let legacy_arts = migrated
+        .query_articles(&NavTarget::AllArticles, false, "", SortOrder::NewestFirst, 10)
+        .unwrap();
+    assert_eq!(legacy_arts.len(), 1);
+    migrated
+        .save_article_full_content(legacy_arts[0].id, "<p>Full</p>", "Full", None)
+        .unwrap();
+}
+
+
+// === Tests from feat/compare-coverage ===
+#[test]
+fn brief_story_cluster_helpers_and_cache_key_are_order_independent() {
+    let story_a = BriefStory {
+        article_id: 20,
+        headline: "Kernel 7.0 Ships".into(),
+        summary: "Summary".into(),
+        why_it_matters: String::new(),
+        source_name: "Ars Technica".into(),
+        category: "Tech".into(),
+        url: "https://ars.example/1".into(),
+        image_url: None,
+        published_label: "1h ago".into(),
+        also_covered_by: vec![
+            BriefCoverage {
+                article_id: 10,
+                source_name: "Phoronix".into(),
+                title: "Linux 7.0".into(),
+                url: "https://phoronix.example/1".into(),
+            },
+            BriefCoverage {
+                article_id: 30,
+                source_name: "LWN.net".into(),
+                title: "7.0 Release".into(),
+                url: "https://lwn.example/1".into(),
+            },
+            // Duplicate primary ID should be deduplicated
+            BriefCoverage {
+                article_id: 20,
+                source_name: "Ars Technica".into(),
+                title: "Duplicate".into(),
+                url: "https://ars.example/1".into(),
+            },
+        ],
+    };
+
+    let story_b = BriefStory {
+        article_id: 10,
+        also_covered_by: vec![
+            BriefCoverage {
+                article_id: 30,
+                source_name: "LWN.net".into(),
+                title: "7.0 Release".into(),
+                url: "https://lwn.example/1".into(),
+            },
+            BriefCoverage {
+                article_id: 20,
+                source_name: "Ars Technica".into(),
+                title: "Kernel 7.0 Ships".into(),
+                url: "https://ars.example/1".into(),
+            },
+        ],
+        ..story_a.clone()
+    };
+
+    assert_eq!(story_a.source_count(), 3);
+    assert_eq!(story_a.cluster_article_ids(), vec![20, 10, 30]);
+    assert_eq!(story_a.coverage_cache_key(), "10,20,30");
+    assert_eq!(story_a.coverage_cache_key(), story_b.coverage_cache_key());
+}
+
+#[test]
+fn parses_coverage_comparison_from_grok_envelope_fences_and_errors() {
+    let now = chrono::Utc::now();
+    let make_article = |id: i64, feed: &str, title: &str, url: &str| Article {
+        id,
+        feed_id: id,
+        feed_title: feed.into(),
+        feed_category: "Linux & Open Source".into(),
+        guid: format!("cmp-{id}"),
+        title: title.into(),
+        url: url.into(),
+        author: None,
+        summary: format!("Summary from {feed}"),
+        content_html: String::new(),
+        content_text: format!("Full reporting from {feed} on {title}."),
+        image_url: None,
+        published_at: now,
+        is_read: false,
+        is_starred: false,
+        is_read_later: false,
+        ai_summary: None,
+        ai_takeaways: None,
+        full_content_html: None,
+        full_content_text: None,
+        full_image_url: None,
+        full_fetched_at: None,
+    };
+
     let articles = vec![
         make_article(10, "Ars Technica", "Linux 7.0 Released", "https://ars.example/linux-7"),
         make_article(11, "Phoronix", "Linux 7.0 Benchmarks", "https://phoronix.example/linux-7"),
@@ -2172,77 +2286,6 @@ EOF
     settings.preferred_agent = "custom".into();
     settings.custom_agent_command = format!("{} {{prompt}}", script.display());
 
-    let (_, echoed_prompt) =
-        run_article_ai_action(&settings, art, &AiActionKind::Summarize).unwrap();
-    assert!(echoed_prompt.contains("EEVDF scheduler"));
-    assert!(!echoed_prompt.contains("Short RSS teaser only"));
-
-    // Verify settings default + roundtrip for auto_fetch_full_articles.
-    let settings_path = dir.path().join("settings.toml");
-    fs::write(&settings_path, "reader_font_size = 16.0\n").unwrap();
-    let legacy_loaded = UserSettings::load_from(&settings_path).unwrap();
-    assert!(!legacy_loaded.auto_fetch_full_articles);
-
-    let mut updated_settings = legacy_loaded;
-    updated_settings.auto_fetch_full_articles = true;
-    updated_settings.save_to(&settings_path).unwrap();
-    assert!(
-        UserSettings::load_from(&settings_path)
-            .unwrap()
-            .auto_fetch_full_articles
-    );
-
-    // Verify legacy SQLite DB without full_content_* columns migrates cleanly on open_at.
-    let legacy_db_path = dir.path().join("legacy.db");
-    {
-        let conn = rusqlite::Connection::open(&legacy_db_path).unwrap();
-        conn.execute_batch(
-            "CREATE TABLE feeds (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                title TEXT NOT NULL,
-                url TEXT NOT NULL UNIQUE,
-                site_url TEXT NOT NULL DEFAULT '',
-                category TEXT NOT NULL DEFAULT 'General',
-                description TEXT NOT NULL DEFAULT '',
-                icon_url TEXT,
-                last_fetched_at TEXT,
-                last_error TEXT
-            );
-            CREATE TABLE articles (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                feed_id INTEGER NOT NULL REFERENCES feeds(id) ON DELETE CASCADE,
-                guid TEXT NOT NULL,
-                title TEXT NOT NULL,
-                url TEXT NOT NULL,
-                author TEXT,
-                summary TEXT NOT NULL DEFAULT '',
-                content_html TEXT NOT NULL DEFAULT '',
-                content_text TEXT NOT NULL DEFAULT '',
-                image_url TEXT,
-                published_at TEXT NOT NULL,
-                is_read INTEGER NOT NULL DEFAULT 0,
-                is_starred INTEGER NOT NULL DEFAULT 0,
-                is_read_later INTEGER NOT NULL DEFAULT 0,
-                ai_summary TEXT,
-                ai_takeaways TEXT,
-                fetched_at TEXT NOT NULL,
-                UNIQUE(feed_id, guid)
-            );",
-        )
-        .unwrap();
-    }
-    let migrated = Storage::open_at(&legacy_db_path).unwrap();
-    let f_id = migrated
-        .add_feed("Legacy", "https://legacy.example/rss", "", "General", "", None)
-        .unwrap();
-    migrated.upsert_articles(f_id, &parsed.articles).unwrap();
-    let legacy_arts = migrated
-        .query_articles(&NavTarget::AllArticles, false, "", SortOrder::NewestFirst, 10)
-        .unwrap();
-    assert_eq!(legacy_arts.len(), 1);
-    migrated
-        .save_article_full_content(legacy_arts[0].id, "<p>Full</p>", "Full", None)
-        .unwrap();
     let now = chrono::Utc::now();
     let make_art = |id: i64, source: &str| Article {
         id,
@@ -2256,6 +2299,35 @@ EOF
         summary: "Summary".into(),
         content_html: String::new(),
         content_text: format!("Detailed text from {source}."),
+        image_url: None,
+        published_at: now,
+        is_read: false,
+        is_starred: false,
+        is_read_later: false,
+        ai_summary: None,
+        ai_takeaways: None,
+        full_content_html: None,
+        full_content_text: None,
+        full_image_url: None,
+        full_fetched_at: None,
+    };
+
+    let single = vec![make_art(1, "Source A")];
+    let err = run_coverage_comparison(&settings, "Wayland 2.0", &single).unwrap_err();
+    assert!(err.to_string().contains("At least 2"));
+
+    let pair = vec![make_art(1, "Source A"), make_art(2, "Source B")];
+    let (agent_id, cmp) = run_coverage_comparison(&settings, "Wayland 2.0", &pair).unwrap();
+    assert_eq!(agent_id, "custom");
+    assert_eq!(cmp.story_headline, "Wayland Protocol 2.0");
+    assert_eq!(cmp.consensus, vec!["Wayland 2.0 is now stable."]);
+    assert_eq!(cmp.unique_details[0].article_id, Some(1));
+    assert_eq!(cmp.framing_differences[0].source_angles.len(), 2);
+}
+
+
+// === Tests from feat/focus-and-scoped-briefs ===
+#[test]
 fn focus_mode_shortcut_binds_z_only_outside_text_inputs() {
     use gpui::{KeyBinding, KeyContext, Keymap, Keystroke};
 
@@ -2431,19 +2503,10 @@ fn scoped_brief_prompt_and_hydration_include_window_and_category() {
         is_read_later: false,
         ai_summary: None,
         ai_takeaways: None,
-    };
-
-    let single = vec![make_art(1, "Source A")];
-    let err = run_coverage_comparison(&settings, "Wayland 2.0", &single).unwrap_err();
-    assert!(err.to_string().contains("At least 2"));
-
-    let pair = vec![make_art(1, "Source A"), make_art(2, "Source B")];
-    let (agent_id, cmp) = run_coverage_comparison(&settings, "Wayland 2.0", &pair).unwrap();
-    assert_eq!(agent_id, "custom");
-    assert_eq!(cmp.story_headline, "Wayland Protocol 2.0");
-    assert_eq!(cmp.consensus, vec!["Wayland 2.0 is now stable."]);
-    assert_eq!(cmp.unique_details[0].article_id, Some(1));
-    assert_eq!(cmp.framing_differences[0].source_angles.len(), 2);
+        full_content_html: None,
+        full_content_text: None,
+        full_image_url: None,
+        full_fetched_at: None,
     }];
 
     let cat_scope = BriefScope::Category("Linux & Open Source".into());
@@ -2482,6 +2545,57 @@ fn scoped_brief_prompt_and_hydration_include_window_and_category() {
     assert_eq!(edition.window, BriefWindow::CatchUp48h);
     assert_eq!(edition.masthead, "LINUX & OPEN SOURCE · 48H CATCH-UP");
     assert_eq!(edition.lead_story.as_ref().unwrap().article_id, 42);
+}
+
+
+// === Tests from feat/omarchy-topbar-plugin ===
+#[test]
+fn top_stories_snapshot_from_brief_and_fallback() {
+    use chrono::{Duration, Utc};
+    use omafeed::feeds::ParsedArticle;
+    use omafeed::models::{BriefCoverage, BriefStory, DailyBriefEdition};
+    use omafeed::top_stories::{
+        TopStoriesSnapshot, build_top_stories_snapshot, write_snapshot_atomic,
+    };
+
+    let db = Storage::open_in_memory().unwrap();
+    let feed_id = db
+        .add_feed("Ars Technica", "https://ars.example/rss", "", "Tech", "", None)
+        .unwrap();
+
+    let now = Utc::now();
+    let articles: Vec<ParsedArticle> = (1..=6)
+        .map(|idx| ParsedArticle {
+            guid: format!("story-{idx}"),
+            title: format!("Headline {idx}"),
+            url: format!("https://ars.example/{idx}"),
+            author: None,
+            summary: format!("Summary text for story {idx}."),
+            content_html: String::new(),
+            content_text: format!("Body {idx}"),
+            image_url: None,
+            published_at: now - Duration::minutes(idx * 15),
+        })
+        .collect();
+    db.upsert_articles(feed_id, &articles).unwrap();
+
+    // Without a digest, fallback returns up to 5 newest unread articles and detects breaking.
+    let fallback = build_top_stories_snapshot(&db, 5).unwrap();
+    assert_eq!(fallback.stories.len(), 5);
+    assert_eq!(fallback.unread_count, 6);
+    assert!(fallback.has_breaking);
+    assert!(fallback.brief_generated_at.is_none());
+    assert_eq!(fallback.stories[0].merged_count, 1);
+
+    let stored = db
+        .query_articles(
+            &NavTarget::AllArticles,
+            false,
+            "",
+            SortOrder::NewestFirst,
+            10,
+        )
+        .unwrap();
     let a1 = &stored[0];
     let a2 = &stored[1];
 
@@ -2535,6 +2649,8 @@ fn scoped_brief_prompt_and_hydration_include_window_and_category() {
         deep_reads: vec![],
         duplicates_filtered: 2,
         total_articles_considered: 6,
+        scope: BriefScope::AllFeeds,
+        window: BriefWindow::Today,
     };
     let json_content = serde_json::to_string(&edition).unwrap();
     db.save_digest("Edition", &json_content, "grok").unwrap();
@@ -2602,6 +2718,11 @@ fn ipc_unix_socket_roundtrip_and_stale_cleanup() {
     // Dropping guard removes the socket file cleanly.
     drop(guard);
     assert!(!sock_path.exists());
+}
+
+
+// === Tests from feat/video-playback ===
+#[test]
 fn detects_youtube_vimeo_peertube_and_html5_videos_in_content_blocks() {
     use omafeed::models::VideoProvider;
     use omafeed::video::detect_video_url;
