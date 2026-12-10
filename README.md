@@ -1,18 +1,33 @@
-# Omafeed
+<p align="center">
+  <img src="docs/banner.jpg" alt="Omafeed — GPU-Accelerated RSS & AI Daily Newsroom · Made with Omarchy" width="100%" />
+</p>
 
-![Omafeed screenshot](docs/screenshot.png)
+<p align="center">
+  <a href="https://omarchy.org"><img src="https://img.shields.io/badge/Made%20with-Omarchy-7aa2f7?style=for-the-badge&logo=archlinux&logoColor=white" alt="Made with Omarchy" /></a>
+  <img src="https://img.shields.io/badge/Built%20with-Rust%20%2B%20GPUI-bb9af7?style=for-the-badge&logo=rust&logoColor=white" alt="Rust + GPUI" />
+  <img src="https://img.shields.io/badge/Wayland-120fps%20GPU-9ece6a?style=for-the-badge" alt="Wayland 120fps GPU" />
+  <img src="https://img.shields.io/badge/License-MIT-e0af68?style=for-the-badge" alt="MIT License" />
+</p>
 
-A GPU-accelerated RSS, Atom, and JSON Feed reader built with [GPUI](https://github.com/zed-industries/gpui) for Omarchy Linux. Combines Google Reader's keyboard-first speed and Feedly's rich presentation modes with live Omarchy theme inheritance and multi-agent AI workflows.
+<p align="center">
+  <strong>A native, GPU-accelerated RSS, Atom, and JSON Feed newsroom crafted on <a href="https://omarchy.org">Omarchy Linux</a>.</strong><br/>
+  Combines Google Reader's keyboard-first speed, Feedly's rich layouts, a deduplicated AI front page, a live Breaking News wire, and live Omarchy theme inheritance.
+</p>
 
-## Features
+---
 
-- **Presentation Modes**: Switch instantly between **Title List** (Google Reader compact rows), **Magazine** (Feedly thumbnail + headline + excerpt), **Cards** (visual multi-column card grid), and **Full Post** (expanded inline reader stream).
-- **Feedly & Google Reader Organization**: Smart views (`All Articles`, `Unread`, `Starred`, `Read Later`), collapsible folder categories, unread counters, live search (`/`), sort order, auto-refresh, and OPML 2.0 import/export.
-- **Any Omarchy AI Agent**: Automatically discovers installed Omarchy agents (`agy`, `claude`, `codex`, `grok`, `pi`, `opencode`, `copilot`, `crush`, `kimi`, `qwen`, `hermes`, `ollama`, or any custom CLI) and follows `omarchy default agent` by default.
-  - **Article Workflows**: Summarize, Key Takeaways, Deep Analysis, and interactive Ask Agent Q&A right inside the reading pane.
-  - **AI Daily Briefing**: Synthesize unread stories into a structured editorial morning briefing with history.
-  - **Agent Feed Search & Catalog Curation**: Search for feeds on any topic using your Omarchy agent, populate a specific catalog category, or fill the entire multi-category catalog automatically (with live RSS/Atom verification).
-- **Live Omarchy Theme Integration**: Watches `~/.local/state/omarchy/current/theme/colors.toml`, `~/.config/omarchy/shell.toml`, and Hyprland's `configreloaded` socket to inherit light/dark palettes, accents, and window corner rounding live.
+<p align="center">
+  <img src="docs/screenshot.png" alt="Omafeed Desktop Screenshot" width="100%" />
+</p>
+
+## Highlights
+
+- **Omafeed Daily (Deduplicated AI Front Page):** Opens directly to a newspaper-style front page with a Lead Story hero, Top Stories grid, thematic news desks, and Worth a Deep Read. Powered by structured JSON output from your Omarchy AI agent (`grok`, `agy`, `claude`, `codex`, `pi`, `ollama`, etc.), overlapping stories across feeds are automatically clustered into a single card with clickable **"Also covered by"** source chips.
+- **Breaking News Live Wire:** A toggleable right-hand ticker on the Daily Front Page showing the freshest incoming stories across all subscriptions with zero AI token overhead.
+- **980+ Local Feed Directory (Cache-First):** Pre-populated with 20 free open-source community OPML directories (`engineering-blogs`, `awesome-tech-rss`, `awesome-rss-feeds`) plus 178 hand-curated feeds across 28 topics. Searches verify live feeds concurrently in Rust and prune dead links before ever spending AI tokens.
+- **Four Presentation Modes:** Switch instantaneously between **Title List** (`1`), **Magazine** (`2`), **Cards** (`3`), and **Full Post** (`4`).
+- **Any Omarchy AI Agent:** Automatically discovers installed Omarchy agents and follows `omarchy default agent` for one-click **Summarize**, **Key Takeaways**, **Deep Analysis**, interactive **Ask Agent** Q&A, and feed discovery.
+- **Live Omarchy Theme Integration:** Watches `~/.local/state/omarchy/current/theme/colors.toml`, `~/.config/omarchy/shell.toml`, and Hyprland's `configreloaded` socket to inherit dark/light palettes, accents, font size, and corner rounding live.
 
 ## Keyboard Shortcuts
 
@@ -31,7 +46,7 @@ A GPU-accelerated RSS, Atom, and JSON Feed reader built with [GPUI](https://gith
 | `/` or `Ctrl + F` | Focus search |
 | `A` | Subscribe to new feed (with URL autodiscovery) |
 | `G` then `A` / `U` / `S` | Go to All / Unread / Starred |
-| `G` then `D` / `B` | Go to Discover & Catalog / AI Daily Briefing |
+| `G` then `D` / `B` | Go to Discover & Catalog / Omafeed Daily |
 | `,` | Open Settings |
 | `?` | Toggle shortcuts overlay |
 | `Esc` | Close overlay / clear search |
@@ -42,7 +57,8 @@ A GPU-accelerated RSS, Atom, and JSON Feed reader built with [GPUI](https://gith
 ```bash
 omafeed agents [--json]                 # List detected Omarchy AI agents
 omafeed sync [--json]                   # Refresh all subscribed feeds
-omafeed discover "rust gpu" [--json]    # Search feeds with active Omarchy agent
+omafeed sync-catalog [--json]           # Cache 980+ feeds from free OPML directories
+omafeed discover "rust gpu" [--json]    # Search feeds (cache-first, then Omarchy agent)
 omafeed fill-catalog "AI & Machine Learning" [--json]
 omafeed export-opml                     # Print subscriptions as OPML 2.0
 ```
@@ -53,3 +69,9 @@ omafeed export-opml                     # Print subscriptions as OPML 2.0
 ./bin/test
 ./bin/build
 ```
+
+## Made with Omarchy
+
+Omafeed was designed, built, and themed natively on **[Omarchy](https://omarchy.org)** — Arch Linux + Hyprland + live theme sync + Omarchy AI agent integration.
+
+> Social preview graphic included at [`docs/social-preview.jpg`](docs/social-preview.jpg) for GitHub repository settings.
