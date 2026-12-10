@@ -307,3 +307,49 @@ fn reader_shortcuts_do_not_capture_typing_in_text_inputs() {
         );
     }
 }
+
+#[test]
+fn curated_catalog_is_rich_unique_and_searchable() {
+    use std::collections::{HashMap, HashSet};
+
+    let categories = omafeed::catalog::all_catalog_categories();
+    let entries = omafeed::catalog::curated_catalog();
+
+    assert!(categories.len() >= 25, "expected at least 25 topic categories");
+    assert!(entries.len() >= 150, "expected at least 150 curated feeds");
+
+    let mut seen_urls = HashSet::new();
+    let mut per_category: HashMap<&str, usize> = HashMap::new();
+    for entry in &entries {
+        assert!(
+            entry.url.starts_with("http://") || entry.url.starts_with("https://"),
+            "invalid url: {}",
+            entry.url
+        );
+        assert!(
+            seen_urls.insert(entry.url.to_lowercase()),
+            "duplicate catalog URL: {}",
+            entry.url
+        );
+        *per_category.entry(entry.category.as_str()).or_insert(0) += 1;
+    }
+
+    for cat in &categories {
+        let count = per_category.get(cat).copied().unwrap_or(0);
+        assert!(
+            count >= 5,
+            "category '{cat}' has only {count} feeds (expected >= 5)"
+        );
+    }
+
+    // Verify tag and keyword search work through SQLite Storage.
+    let db = Storage::open_in_memory().unwrap();
+    db.seed_defaults_if_first_run().unwrap();
+
+    let rust_hits = db.list_catalog(None, "#rust").unwrap();
+    assert!(rust_hits.len() >= 2);
+    let cooking_hits = db.list_catalog(Some("Food & Cooking"), "").unwrap();
+    assert!(cooking_hits.len() >= 5);
+    let space_hits = db.list_catalog(None, "nasa").unwrap();
+    assert!(space_hits.len() >= 1);
+}

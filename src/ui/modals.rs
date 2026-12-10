@@ -1,6 +1,6 @@
 use gpui::{Context, Window, div, prelude::*, px};
 
-use crate::feeds::CATALOG_CATEGORIES;
+use crate::catalog::all_catalog_categories;
 use crate::models::PresentationMode;
 use crate::ui::app::{ActiveModal, OmafeedApp, SettingsTab};
 
@@ -38,7 +38,7 @@ impl OmafeedApp {
         let t = self.theme.clone();
 
         let mut quick_cats = div().flex().flex_wrap().gap_1();
-        for &cat in CATALOG_CATEGORIES.iter().take(6) {
+        for cat in all_catalog_categories().into_iter().take(8) {
             let t_c = t.clone();
             quick_cats = quick_cats.child(
                 div()

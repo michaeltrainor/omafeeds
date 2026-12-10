@@ -8,7 +8,8 @@ use quick_xml::events::{BytesEnd, BytesStart, Event};
 use quick_xml::{Reader, Writer};
 use rusqlite::{Connection, OptionalExtension, params};
 
-use crate::feeds::{ParsedArticle, starter_catalog, starter_subscriptions};
+use crate::catalog::curated_catalog;
+use crate::feeds::{ParsedArticle, starter_subscriptions};
 use crate::models::{Article, CatalogEntry, DigestRecord, Feed, NavTarget, SmartCounts, SortOrder};
 
 pub struct Storage {
@@ -120,8 +121,28 @@ impl Storage {
         Ok(())
     }
 
-    /// Seeds initial catalog entries and starter subscriptions on very first launch.
+    /// Seeds starter subscriptions on first launch and keeps the curated catalog
+    /// updated whenever a richer catalog version ships, without touching user subscriptions
+    /// or agent-curated entries.
     pub fn seed_defaults_if_first_run(&self) -> Result<bool> {
+        let catalog_version: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT value FROM app_meta WHERE key = 'catalog_version'",
+                [],
+                |row| row.get(0),
+            )
+            .optional()?;
+
+        if catalog_version.as_deref() != Some("v2") {
+            let catalog = curated_catalog();
+            self.upsert_catalog_entries(&catalog)?;
+            self.conn.execute(
+                "INSERT OR REPLACE INTO app_meta (key, value) VALUES ('catalog_version', 'v2')",
+                [],
+            )?;
+        }
+
         let already_seeded: Option<String> = self
             .conn
             .query_row(
@@ -134,9 +155,6 @@ impl Storage {
         if already_seeded.is_some() {
             return Ok(false);
         }
-
-        let catalog = starter_catalog();
-        self.upsert_catalog_entries(&catalog)?;
 
         let feed_count: i64 = self
             .conn
@@ -595,13 +613,13 @@ impl Storage {
             sql.push_str(" AND category = ?");
             dyn_params.push(rusqlite::types::Value::Text(cat.to_string()));
         }
-        let q = query.trim();
+        let q = query.trim().trim_start_matches('#');
         if !q.is_empty() {
             let pat = format!("%{}%", q.to_lowercase());
             sql.push_str(
-                " AND (lower(title) LIKE ? OR lower(description) LIKE ? OR lower(tags) LIKE ? OR lower(category) LIKE ?)",
+                " AND (lower(title) LIKE ? OR lower(description) LIKE ? OR lower(tags) LIKE ? OR lower(category) LIKE ? OR lower(url) LIKE ?)",
             );
-            for _ in 0..4 {
+            for _ in 0..5 {
                 dyn_params.push(rusqlite::types::Value::Text(pat.clone()));
             }
         }

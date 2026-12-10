@@ -12,8 +12,9 @@ use crate::agent::{
     discover_agents, populate_category_with_agent, resolve_active_agent, run_article_ai_action,
     run_daily_digest, search_feeds_with_agent,
 };
+use crate::catalog::all_catalog_categories;
 use crate::config::UserSettings;
-use crate::feeds::{CATALOG_CATEGORIES, discover_and_fetch_feed, fetch_and_parse_feed};
+use crate::feeds::{discover_and_fetch_feed, fetch_and_parse_feed};
 use crate::images::{cached_path_for, fetch_image_cached};
 use crate::models::{
     AgentInfo, AiActionKind, Article, CatalogEntry, DigestRecord, Feed, NavTarget,
@@ -167,6 +168,7 @@ pub struct OmafeedApp {
     pub list_scroll: ScrollHandle,
     pub reader_scroll: ScrollHandle,
     pub discover_scroll: ScrollHandle,
+    pub discover_cats_scroll: ScrollHandle,
     pub digest_scroll: ScrollHandle,
 }
 
@@ -201,7 +203,7 @@ impl OmafeedApp {
 
         let search_input = make_input("Search articles (/)…", cx);
         let ai_ask_input = make_input("Ask Omarchy agent about this article…", cx);
-        let discover_input = make_input("Search topic with agent or paste website / RSS URL…", cx);
+        let discover_input = make_input("Search 170+ feeds, #tags, or enter any topic for your agent…", cx);
         let add_feed_url_input = make_input("https://example.com or RSS/Atom URL…", cx);
         let add_feed_category_input = make_input("Category (e.g. Tech & Engineering)", cx);
         let custom_agent_input = make_input("e.g. my-agent --prompt {prompt}", cx);
@@ -358,6 +360,7 @@ impl OmafeedApp {
             list_scroll: ScrollHandle::new(),
             reader_scroll: ScrollHandle::new(),
             discover_scroll: ScrollHandle::new(),
+            discover_cats_scroll: ScrollHandle::new(),
             digest_scroll: ScrollHandle::new(),
         };
 
@@ -1150,7 +1153,10 @@ impl OmafeedApp {
         let settings = self.settings.clone();
         let storage = self.storage.clone();
         let agent_label = self.active_agent_label();
-        let categories: Vec<String> = CATALOG_CATEGORIES.iter().map(|s| (*s).to_string()).collect();
+        let categories: Vec<String> = all_catalog_categories()
+            .into_iter()
+            .map(String::from)
+            .collect();
         let per_cat = settings.catalog_feeds_per_category.clamp(3, 8);
 
         self.discover_busy = Some(format!(
@@ -1224,6 +1230,99 @@ impl OmafeedApp {
                     "Populated {total_cats} catalog categories · {total_added} new feeds added"
                 ));
                 app.reload_catalog(cx);
+            });
+        })
+        .detach();
+    }
+
+    pub fn subscribe_category_bundle(&mut self, category: String, cx: &mut Context<Self>) {
+        let entries: Vec<CatalogEntry> = self
+            .catalog_entries
+            .iter()
+            .filter(|e| {
+                e.category == category
+                    && !self
+                        .subscribed_urls
+                        .contains(&e.url.trim_end_matches('/').to_lowercase())
+            })
+            .cloned()
+            .collect();
+
+        if entries.is_empty() {
+            self.status_message = Some(format!("Already subscribed to every feed in \"{category}\""));
+            cx.notify();
+            return;
+        }
+
+        let total = entries.len();
+        self.status_message = Some(format!("Subscribing to {total} feeds in \"{category}\"…"));
+        cx.notify();
+
+        let storage = self.storage.clone();
+        cx.spawn(async move |this, cx| {
+            let summary = cx
+                .background_executor()
+                .spawn(async move {
+                    let mut subscribed = 0usize;
+                    let mut new_articles = 0usize;
+                    for entry in entries {
+                        let fetched = discover_and_fetch_feed(&entry.url);
+                        if let Ok(db) = storage.lock() {
+                            match fetched {
+                                Ok(f) => {
+                                    if let Ok(id) = db.add_feed(
+                                        if entry.title.is_empty() {
+                                            &f.title
+                                        } else {
+                                            &entry.title
+                                        },
+                                        &f.url,
+                                        if f.site_url.is_empty() {
+                                            &entry.site_url
+                                        } else {
+                                            &f.site_url
+                                        },
+                                        &entry.category,
+                                        if f.description.is_empty() {
+                                            &entry.description
+                                        } else {
+                                            &f.description
+                                        },
+                                        f.icon_url.as_deref(),
+                                    ) {
+                                        subscribed += 1;
+                                        if let Ok(n) = db.upsert_articles(id, &f.articles) {
+                                            new_articles += n;
+                                        }
+                                        let _ = db.record_feed_fetch_success(id, None, None, None, None);
+                                    }
+                                }
+                                Err(err) => {
+                                    if let Ok(id) = db.add_feed(
+                                        &entry.title,
+                                        &entry.url,
+                                        &entry.site_url,
+                                        &entry.category,
+                                        &entry.description,
+                                        None,
+                                    ) {
+                                        subscribed += 1;
+                                        let _ = db.record_feed_fetch_error(id, &err.to_string());
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    (subscribed, new_articles)
+                })
+                .await;
+
+            let _ = this.update(cx, |app, cx| {
+                let (subscribed, new_articles) = summary;
+                app.status_message = Some(format!(
+                    "Followed \"{category}\" bundle · {subscribed} feeds added · {new_articles} articles"
+                ));
+                app.reload_all_from_db(cx);
             });
         })
         .detach();
