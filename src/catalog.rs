@@ -1,3 +1,9 @@
+use std::collections::HashSet;
+use std::time::Duration;
+
+use quick_xml::Reader;
+use quick_xml::events::{BytesStart, Event};
+
 use crate::models::CatalogEntry;
 
 pub struct CatalogGroup {
@@ -327,4 +333,267 @@ pub fn curated_catalog() -> Vec<CatalogEntry> {
             verified: true,
         })
         .collect()
+}
+
+struct CommunityOpmlSource {
+    id: &'static str,
+    default_category: &'static str,
+    default_tags: &'static [&'static str],
+    url: &'static str,
+}
+
+const COMMUNITY_OPML_SOURCES: &[CommunityOpmlSource] = &[
+    CommunityOpmlSource {
+        id: "engineering-blogs",
+        default_category: "Programming & Software",
+        default_tags: &["engineering", "tech-blogs"],
+        url: "https://raw.githubusercontent.com/kilimchoi/engineering-blogs/master/engineering_blogs.opml",
+    },
+    CommunityOpmlSource {
+        id: "awesome-tech-rss",
+        default_category: "Tech & Gadgets",
+        default_tags: &["tech", "blogs"],
+        url: "https://raw.githubusercontent.com/tuan3w/awesome-tech-rss/main/feeds.opml",
+    },
+    CommunityOpmlSource {
+        id: "awesome-rss",
+        default_category: "Tech & Gadgets",
+        default_tags: &["tech"],
+        url: "https://raw.githubusercontent.com/plenaryapp/awesome-rss-feeds/master/recommended/with_category/Tech.opml",
+    },
+    CommunityOpmlSource {
+        id: "awesome-rss",
+        default_category: "World & Breaking News",
+        default_tags: &["news", "world"],
+        url: "https://raw.githubusercontent.com/plenaryapp/awesome-rss-feeds/master/recommended/with_category/News.opml",
+    },
+    CommunityOpmlSource {
+        id: "awesome-rss",
+        default_category: "Programming & Software",
+        default_tags: &["programming"],
+        url: "https://raw.githubusercontent.com/plenaryapp/awesome-rss-feeds/master/recommended/with_category/Programming.opml",
+    },
+    CommunityOpmlSource {
+        id: "awesome-rss",
+        default_category: "Science & Research",
+        default_tags: &["science"],
+        url: "https://raw.githubusercontent.com/plenaryapp/awesome-rss-feeds/master/recommended/with_category/Science.opml",
+    },
+    CommunityOpmlSource {
+        id: "awesome-rss",
+        default_category: "Business & Leadership",
+        default_tags: &["business", "economy"],
+        url: "https://raw.githubusercontent.com/plenaryapp/awesome-rss-feeds/master/recommended/with_category/Business%20%26%20Economy.opml",
+    },
+    CommunityOpmlSource {
+        id: "awesome-rss",
+        default_category: "Gaming & Interactive",
+        default_tags: &["gaming"],
+        url: "https://raw.githubusercontent.com/plenaryapp/awesome-rss-feeds/master/recommended/with_category/Gaming.opml",
+    },
+    CommunityOpmlSource {
+        id: "awesome-rss",
+        default_category: "Sports",
+        default_tags: &["sports"],
+        url: "https://raw.githubusercontent.com/plenaryapp/awesome-rss-feeds/master/recommended/with_category/Sports.opml",
+    },
+    CommunityOpmlSource {
+        id: "awesome-rss",
+        default_category: "Food & Cooking",
+        default_tags: &["food", "cooking"],
+        url: "https://raw.githubusercontent.com/plenaryapp/awesome-rss-feeds/master/recommended/with_category/Food.opml",
+    },
+    CommunityOpmlSource {
+        id: "awesome-rss",
+        default_category: "Travel & Outdoors",
+        default_tags: &["travel"],
+        url: "https://raw.githubusercontent.com/plenaryapp/awesome-rss-feeds/master/recommended/with_category/Travel.opml",
+    },
+    CommunityOpmlSource {
+        id: "awesome-rss",
+        default_category: "Design & Typography",
+        default_tags: &["design", "ux"],
+        url: "https://raw.githubusercontent.com/plenaryapp/awesome-rss-feeds/master/recommended/with_category/UI%20-%20UX.opml",
+    },
+    CommunityOpmlSource {
+        id: "awesome-rss",
+        default_category: "Startups & Venture",
+        default_tags: &["startups"],
+        url: "https://raw.githubusercontent.com/plenaryapp/awesome-rss-feeds/master/recommended/with_category/Startups.opml",
+    },
+    CommunityOpmlSource {
+        id: "awesome-rss",
+        default_category: "Space & Astronomy",
+        default_tags: &["space", "astronomy"],
+        url: "https://raw.githubusercontent.com/plenaryapp/awesome-rss-feeds/master/recommended/with_category/Space.opml",
+    },
+    CommunityOpmlSource {
+        id: "awesome-rss",
+        default_category: "Film, TV & Music",
+        default_tags: &["movies", "film"],
+        url: "https://raw.githubusercontent.com/plenaryapp/awesome-rss-feeds/master/recommended/with_category/Movies.opml",
+    },
+    CommunityOpmlSource {
+        id: "awesome-rss",
+        default_category: "Film, TV & Music",
+        default_tags: &["music"],
+        url: "https://raw.githubusercontent.com/plenaryapp/awesome-rss-feeds/master/recommended/with_category/Music.opml",
+    },
+    CommunityOpmlSource {
+        id: "awesome-rss",
+        default_category: "Books, Essays & Ideas",
+        default_tags: &["books", "reading"],
+        url: "https://raw.githubusercontent.com/plenaryapp/awesome-rss-feeds/master/recommended/with_category/Books.opml",
+    },
+    CommunityOpmlSource {
+        id: "awesome-rss",
+        default_category: "Photography & Visual Arts",
+        default_tags: &["photography"],
+        url: "https://raw.githubusercontent.com/plenaryapp/awesome-rss-feeds/master/recommended/with_category/Photography.opml",
+    },
+    CommunityOpmlSource {
+        id: "awesome-rss",
+        default_category: "Architecture & Interiors",
+        default_tags: &["architecture"],
+        url: "https://raw.githubusercontent.com/plenaryapp/awesome-rss-feeds/master/recommended/with_category/Architecture.opml",
+    },
+    CommunityOpmlSource {
+        id: "awesome-rss",
+        default_category: "Finance & Investing",
+        default_tags: &["finance", "investing"],
+        url: "https://raw.githubusercontent.com/plenaryapp/awesome-rss-feeds/master/recommended/with_category/Personal%20finance.opml",
+    },
+];
+
+/// Fetches all free open-source community OPML directories in parallel and returns
+/// `(deduplicated_entries, sources_succeeded, sources_failed)`.
+pub fn fetch_community_directories() -> (Vec<CatalogEntry>, usize, usize) {
+    let client = reqwest::blocking::Client::builder()
+        .timeout(Duration::from_secs(12))
+        .user_agent("Omafeed/0.1 (+https://omarchy.org)")
+        .build()
+        .unwrap_or_else(|_| reqwest::blocking::Client::new());
+
+    let results: Vec<Option<Vec<CatalogEntry>>> = std::thread::scope(|s| {
+        let handles: Vec<_> = COMMUNITY_OPML_SOURCES
+            .iter()
+            .map(|src| {
+                let client = client.clone();
+                s.spawn(move || {
+                    let resp = client.get(src.url).send().ok()?;
+                    if !resp.status().is_success() {
+                        return None;
+                    }
+                    let body = resp.text().ok()?;
+                    Some(parse_opml_catalog_entries(
+                        &body,
+                        src.default_category,
+                        src.default_tags,
+                        src.id,
+                    ))
+                })
+            })
+            .collect();
+        handles.into_iter().map(|h| h.join().ok().flatten()).collect()
+    });
+
+    let mut entries = Vec::new();
+    let mut seen = HashSet::new();
+    let mut succeeded = 0usize;
+    let mut failed = 0usize;
+
+    for res in results {
+        match res {
+            Some(list) => {
+                succeeded += 1;
+                for entry in list {
+                    let norm = entry.url.trim_end_matches('/').to_lowercase();
+                    if seen.insert(norm) {
+                        entries.push(entry);
+                    }
+                }
+            }
+            None => failed += 1,
+        }
+    }
+
+    (entries, succeeded, failed)
+}
+
+/// Parses an OPML 1.0/2.0 document into `CatalogEntry` items for the local feed directory cache.
+pub fn parse_opml_catalog_entries(
+    xml: &str,
+    default_category: &str,
+    default_tags: &[&str],
+    source_id: &str,
+) -> Vec<CatalogEntry> {
+    let mut reader = Reader::from_str(xml);
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    let source = format!("directory:{source_id}");
+
+    let mut push_outline = |e: &BytesStart<'_>| {
+        let mut xml_url = None;
+        let mut html_url = None;
+        let mut title = None;
+        let mut text = None;
+        let mut description = None;
+
+        for attr in e.attributes().flatten() {
+            let key = String::from_utf8_lossy(attr.key.as_ref()).to_lowercase();
+            let val = attr
+                .unescape_value()
+                .map(|v| v.trim().to_string())
+                .unwrap_or_default();
+            if val.is_empty() {
+                continue;
+            }
+            match key.as_str() {
+                "xmlurl" => xml_url = Some(val),
+                "htmlurl" => html_url = Some(val),
+                "title" => title = Some(val),
+                "text" => text = Some(val),
+                "description" => description = Some(val),
+                _ => {}
+            }
+        }
+
+        let Some(url) = xml_url else { return };
+        if !url.starts_with("http://") && !url.starts_with("https://") {
+            return;
+        }
+        let norm = url.trim_end_matches('/').to_lowercase();
+        if !seen.insert(norm) {
+            return;
+        }
+        let name = title
+            .or(text)
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| url.clone());
+
+        out.push(CatalogEntry {
+            id: 0,
+            title: name,
+            url,
+            site_url: html_url.unwrap_or_default(),
+            category: default_category.to_string(),
+            description: description.unwrap_or_default(),
+            tags: default_tags.iter().map(|t| (*t).to_string()).collect(),
+            source: source.clone(),
+            verified: false,
+        });
+    };
+
+    loop {
+        match reader.read_event() {
+            Ok(Event::Start(ref e)) | Ok(Event::Empty(ref e))
+                if e.name().as_ref().eq_ignore_ascii_case(b"outline") =>
+            {
+                push_outline(e);
+            }
+            Ok(Event::Eof) | Err(_) => break,
+            _ => {}
+        }
+    }
+    out
 }

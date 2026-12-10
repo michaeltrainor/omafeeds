@@ -1,7 +1,9 @@
 use gpui::{Context, ObjectFit, Window, div, img, prelude::*, px};
 
 use crate::feeds::parse_content_blocks;
-use crate::models::{AiActionKind, ContentBlock, PresentationMode};
+use crate::models::{
+    AiActionKind, BriefCoverage, BriefStory, ContentBlock, DailyBriefEdition, PresentationMode,
+};
 use crate::ui::app::OmafeedApp;
 
 impl OmafeedApp {
@@ -628,7 +630,7 @@ impl OmafeedApp {
         let mut history_col = div()
             .flex()
             .flex_col()
-            .w(px(260.0))
+            .w(px(248.0))
             .flex_shrink_0()
             .h_full()
             .bg(t.bg_dark)
@@ -642,13 +644,17 @@ impl OmafeedApp {
                     .font_weight(gpui::FontWeight::SEMIBOLD)
                     .text_color(t.fg_subtle)
                     .pb_1()
-                    .child("BRIEFING HISTORY"),
+                    .child("PAST EDITIONS"),
             );
 
         for digest in &self.digests {
             let d_id = digest.id;
             let active = selected_digest.is_some_and(|s| s.id == d_id);
             let t_d = t.clone();
+            let dup_note = DailyBriefEdition::from_digest_content(&digest.content)
+                .filter(|ed| ed.duplicates_filtered > 0)
+                .map(|ed| format!(" · {} dupes merged", ed.duplicates_filtered))
+                .unwrap_or_default();
             history_col = history_col.child(
                 div()
                     .id(("digest-hist", d_id as usize))
@@ -683,94 +689,100 @@ impl OmafeedApp {
                         div()
                             .text_xs()
                             .text_color(t_d.fg_muted)
-                            .child(format!("via {}", digest.agent_name)),
+                            .child(format!("via {}{}", digest.agent_name, dup_note)),
                     ),
             );
         }
 
         let content_pane = if let Some(digest) = selected_digest {
-            let mut lines_col = div().flex().flex_col().gap_2p5();
-            for line in digest.content.lines() {
-                let trimmed = line.trim();
-                if trimmed.is_empty() {
-                    continue;
-                }
-                let is_section = trimmed.len() <= 48
-                    && trimmed
-                        .chars()
-                        .filter(|c| c.is_alphabetic())
-                        .all(|c| c.is_uppercase())
-                    && trimmed.chars().any(|c| c.is_alphabetic());
+            if let Some(edition) = DailyBriefEdition::from_digest_content(&digest.content) {
+                self.render_news_front_page(digest, &edition, cx)
+                    .into_any_element()
+            } else {
+                // Graceful fallback for legacy plain-text digests.
+                let mut lines_col = div().flex().flex_col().gap_2p5();
+                for line in digest.content.lines() {
+                    let trimmed = line.trim();
+                    if trimmed.is_empty() {
+                        continue;
+                    }
+                    let is_section = trimmed.len() <= 48
+                        && trimmed
+                            .chars()
+                            .filter(|c| c.is_alphabetic())
+                            .all(|c| c.is_uppercase())
+                        && trimmed.chars().any(|c| c.is_alphabetic());
 
-                if is_section {
-                    lines_col = lines_col.child(
-                        div()
-                            .pt_3()
-                            .text_xs()
-                            .font_weight(gpui::FontWeight::BOLD)
-                            .text_color(t.accent)
-                            .child(trimmed.to_string()),
-                    );
-                } else {
-                    lines_col = lines_col.child(
-                        div()
-                            .text_sm()
-                            .line_height(px(22.0))
-                            .text_color(t.fg)
-                            .child(trimmed.to_string()),
-                    );
-                }
-            }
-
-            div()
-                .id("digest-content-scroll")
-                .flex_1()
-                .h_full()
-                .overflow_y_scroll()
-                .track_scroll(&self.digest_scroll)
-                .p_8()
-                .flex()
-                .flex_col()
-                .items_center()
-                .child(
-                    div()
-                        .w_full()
-                        .max_w(px(760.0))
-                        .p_6()
-                        .rounded(t.radius())
-                        .bg(t.bg_dark)
-                        .border_1()
-                        .border_color(t.border_subtle)
-                        .flex()
-                        .flex_col()
-                        .gap_3()
-                        .child(
+                    if is_section {
+                        lines_col = lines_col.child(
                             div()
-                                .flex()
-                                .items_center()
-                                .justify_between()
-                                .child(
-                                    div()
-                                        .text_xl()
-                                        .font_weight(gpui::FontWeight::BOLD)
-                                        .text_color(t.fg_bright)
-                                        .child(digest.title.clone()),
-                                )
-                                .child(
-                                    div()
-                                        .text_xs()
-                                        .px_2()
-                                        .py_0p5()
-                                        .rounded(t.small_radius())
-                                        .bg(t.magenta.opacity(0.16))
-                                        .text_color(t.magenta)
-                                        .child(format!("✦ {}", digest.agent_name)),
-                                ),
-                        )
-                        .child(div().w_full().h(px(1.0)).bg(t.border_subtle))
-                        .child(lines_col),
-                )
-                .into_any_element()
+                                .pt_3()
+                                .text_xs()
+                                .font_weight(gpui::FontWeight::BOLD)
+                                .text_color(t.accent)
+                                .child(trimmed.to_string()),
+                        );
+                    } else {
+                        lines_col = lines_col.child(
+                            div()
+                                .text_sm()
+                                .line_height(px(22.0))
+                                .text_color(t.fg)
+                                .child(trimmed.to_string()),
+                        );
+                    }
+                }
+
+                div()
+                    .id("digest-content-scroll")
+                    .flex_1()
+                    .h_full()
+                    .overflow_y_scroll()
+                    .track_scroll(&self.digest_scroll)
+                    .p_8()
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .child(
+                        div()
+                            .w_full()
+                            .max_w(px(760.0))
+                            .p_6()
+                            .rounded(t.radius())
+                            .bg(t.bg_dark)
+                            .border_1()
+                            .border_color(t.border_subtle)
+                            .flex()
+                            .flex_col()
+                            .gap_3()
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .child(
+                                        div()
+                                            .text_xl()
+                                            .font_weight(gpui::FontWeight::BOLD)
+                                            .text_color(t.fg_bright)
+                                            .child(digest.title.clone()),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .px_2()
+                                            .py_0p5()
+                                            .rounded(t.small_radius())
+                                            .bg(t.magenta.opacity(0.16))
+                                            .text_color(t.magenta)
+                                            .child(format!("✦ {}", digest.agent_name)),
+                                    ),
+                            )
+                            .child(div().w_full().h(px(1.0)).bg(t.border_subtle))
+                            .child(lines_col),
+                    )
+                    .into_any_element()
+            }
         } else {
             div()
                 .flex_1()
@@ -784,17 +796,18 @@ impl OmafeedApp {
                 .child(div().text_2xl().text_color(t.magenta).child("✦"))
                 .child(
                     div()
-                        .text_lg()
+                        .text_xl()
                         .font_weight(gpui::FontWeight::BOLD)
                         .text_color(t.fg_bright)
-                        .child("Your AI Daily Briefing"),
+                        .child("Omafeed Daily Front Page"),
                 )
                 .child(
                     div()
+                        .max_w(px(480.0))
                         .text_sm()
                         .text_color(t.fg_muted)
                         .child(format!(
-                            "Synthesize your unread stories into a structured editorial briefing using Omarchy agent '{active_agent}'."
+                            "Build a deduplicated news front page from your feeds using '{active_agent}'. Overlapping stories across feeds are merged into single cards."
                         )),
                 )
                 .child(
@@ -813,20 +826,23 @@ impl OmafeedApp {
                             this.generate_daily_briefing(cx);
                         }))
                         .child(if self.digest_busy {
-                            "Generating Briefing…"
+                            "✦ Curating Front Page…"
                         } else {
-                            "✦ Generate Briefing Now"
+                            "✦ Generate Today's Edition"
                         }),
                 )
                 .into_any_element()
         };
+
+        let show_history = self.show_digest_history && !self.digests.is_empty();
 
         div()
             .flex()
             .flex_col()
             .flex_1()
             .h_full()
-            // Top bar
+            .bg(t.bg)
+            // Top editorial bar
             .child(
                 div()
                     .flex()
@@ -834,14 +850,21 @@ impl OmafeedApp {
                     .justify_between()
                     .px_5()
                     .py_3()
+                    .bg(t.bg_dark)
                     .border_b_1()
                     .border_color(t.border_subtle)
                     .child(
                         div()
                             .flex()
                             .items_center()
-                            .gap_2()
-                            .child(div().text_base().font_weight(gpui::FontWeight::BOLD).text_color(t.fg_bright).child("✦ AI Daily Briefing"))
+                            .gap_2p5()
+                            .child(
+                                div()
+                                    .text_base()
+                                    .font_weight(gpui::FontWeight::BOLD)
+                                    .text_color(t.fg_bright)
+                                    .child("✦ Omafeed Daily"),
+                            )
                             .child(
                                 div()
                                     .text_xs()
@@ -850,29 +873,101 @@ impl OmafeedApp {
                                     .rounded(t.small_radius())
                                     .bg(t.bg_elevated)
                                     .text_color(t.fg_muted)
-                                    .child(format!("Agent: {active_agent}")),
+                                    .child(format!("Editor: {active_agent}")),
                             ),
                     )
                     .child(
                         div()
-                            .id("briefing-generate-btn")
-                            .cursor_pointer()
-                            .px_3p5()
-                            .py_1p5()
-                            .rounded(t.small_radius())
-                            .bg(t.accent)
-                            .text_xs()
-                            .font_weight(gpui::FontWeight::SEMIBOLD)
-                            .text_color(t.accent_fg)
-                            .hover(|s| s.opacity(0.9))
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.generate_daily_briefing(cx);
-                            }))
-                            .child(if self.digest_busy {
-                                "✦ Generating…"
-                            } else {
-                                "✦ Generate New Briefing"
-                            }),
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .when(!self.digests.is_empty(), |el| {
+                                let count = self.digests.len();
+                                el.child(
+                                    div()
+                                        .id("briefing-history-toggle")
+                                        .cursor_pointer()
+                                        .px_2p5()
+                                        .py_1p5()
+                                        .rounded(t.small_radius())
+                                        .bg(if show_history {
+                                            t.accent_soft
+                                        } else {
+                                            t.bg_elevated
+                                        })
+                                        .border_1()
+                                        .border_color(if show_history {
+                                            t.accent
+                                        } else {
+                                            t.border_subtle
+                                        })
+                                        .text_xs()
+                                        .text_color(if show_history {
+                                            t.accent
+                                        } else {
+                                            t.fg_muted
+                                        })
+                                        .hover(|s| s.text_color(t.fg_bright))
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.show_digest_history = !this.show_digest_history;
+                                            cx.notify();
+                                        }))
+                                        .child(format!("Editions ({count})")),
+                                )
+                            })
+                            .child(
+                                div()
+                                    .id("briefing-wire-toggle")
+                                    .cursor_pointer()
+                                    .px_2p5()
+                                    .py_1p5()
+                                    .rounded(t.small_radius())
+                                    .bg(if self.show_breaking_wire {
+                                        t.red.opacity(0.16)
+                                    } else {
+                                        t.bg_elevated
+                                    })
+                                    .border_1()
+                                    .border_color(if self.show_breaking_wire {
+                                        t.red.opacity(0.5)
+                                    } else {
+                                        t.border_subtle
+                                    })
+                                    .text_xs()
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .text_color(if self.show_breaking_wire {
+                                        t.red
+                                    } else {
+                                        t.fg_muted
+                                    })
+                                    .hover(|s| s.opacity(0.88))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.show_breaking_wire = !this.show_breaking_wire;
+                                        cx.notify();
+                                    }))
+                                    .child("● Wire"),
+                            )
+                            .child(
+                                div()
+                                    .id("briefing-generate-btn")
+                                    .cursor_pointer()
+                                    .px_3p5()
+                                    .py_1p5()
+                                    .rounded(t.small_radius())
+                                    .bg(t.accent)
+                                    .text_xs()
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .text_color(t.accent_fg)
+                                    .hover(|s| s.opacity(0.9))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.generate_daily_briefing(cx);
+                                    }))
+                                    .child(if self.digest_busy {
+                                        "✦ Curating…"
+                                    } else {
+                                        "↻ Refresh Brief"
+                                    }),
+                            ),
                     ),
             )
             .child(
@@ -881,8 +976,831 @@ impl OmafeedApp {
                     .flex_row()
                     .flex_1()
                     .min_h(px(0.0))
-                    .when(!self.digests.is_empty(), |el| el.child(history_col))
-                    .child(content_pane),
+                    .when(show_history, |el| el.child(history_col))
+                    .child(content_pane)
+                    .when(self.show_breaking_wire, |el| {
+                        el.child(self.render_breaking_wire_sidebar(cx))
+                    }),
             )
+    }
+
+    fn render_breaking_wire_sidebar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let t = self.theme.clone();
+        let mut items_col = div().flex().flex_col();
+
+        if self.breaking_articles.is_empty() {
+            items_col = items_col.child(
+                div()
+                    .p_4()
+                    .text_xs()
+                    .text_color(t.fg_muted)
+                    .child("No incoming stories yet. Sync your feeds to populate the live wire."),
+            );
+        } else {
+            for article in self.breaking_articles.iter().take(25) {
+                let art_id = article.id;
+                let unread = !article.is_read;
+                let t_a = t.clone();
+                items_col = items_col.child(
+                    div()
+                        .id(("wire-item", art_id as usize))
+                        .cursor_pointer()
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .px_3p5()
+                        .py_2p5()
+                        .border_b_1()
+                        .border_color(t_a.border_subtle)
+                        .hover(|s| s.bg(t_a.surface_hover))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.open_article_in_reader(art_id, cx);
+                        }))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap_1p5()
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap_1p5()
+                                        .min_w(px(0.0))
+                                        .when(unread, |el| {
+                                            el.child(
+                                                div()
+                                                    .w(px(6.0))
+                                                    .h(px(6.0))
+                                                    .flex_shrink_0()
+                                                    .rounded(px(3.0))
+                                                    .bg(t_a.red),
+                                            )
+                                        })
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                                .text_color(if unread {
+                                                    t_a.accent
+                                                } else {
+                                                    t_a.fg_muted
+                                                })
+                                                .truncate()
+                                                .child(article.feed_title.clone()),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .flex_shrink_0()
+                                        .text_color(if unread { t_a.red } else { t_a.fg_subtle })
+                                        .child(article.relative_time()),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .line_height(px(17.0))
+                                .font_weight(if unread {
+                                    gpui::FontWeight::SEMIBOLD
+                                } else {
+                                    gpui::FontWeight::NORMAL
+                                })
+                                .text_color(if unread { t_a.fg_bright } else { t_a.fg })
+                                .child(article.title.clone()),
+                        )
+                        .when(!article.feed_category.is_empty(), |el| {
+                            el.child(
+                                div()
+                                    .text_xs()
+                                    .text_color(t_a.fg_subtle)
+                                    .truncate()
+                                    .child(article.feed_category.clone()),
+                            )
+                        }),
+                );
+            }
+        }
+
+        div()
+            .flex()
+            .flex_col()
+            .w(px(300.0))
+            .flex_shrink_0()
+            .h_full()
+            .bg(t.bg_dark)
+            .border_l_1()
+            .border_color(t.border_subtle)
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .px_3p5()
+                    .py_2p5()
+                    .border_b_1()
+                    .border_color(t.border_subtle)
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_1p5()
+                            .child(div().w(px(7.0)).h(px(7.0)).rounded(px(4.0)).bg(t.red))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(gpui::FontWeight::BOLD)
+                                    .text_color(t.fg_bright)
+                                    .child("BREAKING NEWS"),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .id("wire-sync-feeds-btn")
+                            .cursor_pointer()
+                            .px_2()
+                            .py_0p5()
+                            .rounded(t.small_radius())
+                            .bg(t.bg_elevated)
+                            .text_xs()
+                            .text_color(t.fg_muted)
+                            .hover(|s| s.bg(t.surface_hover).text_color(t.fg_bright))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.refresh_all_feeds(cx);
+                            }))
+                            .child(if self.refreshing {
+                                "Syncing…"
+                            } else {
+                                "↻ Sync"
+                            }),
+                    ),
+            )
+            .child(
+                div()
+                    .id("breaking-wire-scroll")
+                    .flex_1()
+                    .min_h(px(0.0))
+                    .overflow_y_scroll()
+                    .track_scroll(&self.breaking_wire_scroll)
+                    .child(items_col),
+            )
+    }
+
+    fn render_news_front_page(
+        &self,
+        digest: &crate::models::DigestRecord,
+        edition: &DailyBriefEdition,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let t = self.theme.clone();
+        let active_agent = self.active_agent_label();
+        let date_label = digest
+            .created_at
+            .with_timezone(&chrono::Local)
+            .format("%A, %B %d, %Y · %H:%M")
+            .to_string();
+
+        let mut page = div()
+            .w_full()
+            .max_w(px(1080.0))
+            .flex()
+            .flex_col()
+            .gap_6()
+            // Live refreshing banner if regenerating in the background
+            .when(self.digest_busy, |el| {
+                el.child(
+                    div()
+                        .px_4()
+                        .py_2p5()
+                        .rounded(t.small_radius())
+                        .bg(t.magenta.opacity(0.14))
+                        .border_1()
+                        .border_color(t.magenta.opacity(0.4))
+                        .text_xs()
+                        .font_weight(gpui::FontWeight::MEDIUM)
+                        .text_color(t.magenta)
+                        .child(format!(
+                            "✦ Filtering duplicate stories and building a fresh front page with {active_agent}…"
+                        )),
+                )
+            })
+            // Newspaper Masthead
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .pb_4()
+                    .border_b_2()
+                    .border_color(t.border_subtle)
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .flex_wrap()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap_0p5()
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .font_weight(gpui::FontWeight::BOLD)
+                                            .text_color(t.accent)
+                                            .child(date_label.to_uppercase()),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_2xl()
+                                            .font_weight(gpui::FontWeight::EXTRA_BOLD)
+                                            .text_color(t.fg_bright)
+                                            .child(if edition.masthead.is_empty() {
+                                                "OMAFEED DAILY".to_string()
+                                            } else {
+                                                edition.masthead.clone()
+                                            }),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .flex_wrap()
+                                    .gap_1p5()
+                                    .when(edition.duplicates_filtered > 0, |d| {
+                                        d.child(
+                                            div()
+                                                .text_xs()
+                                                .px_2p5()
+                                                .py_1()
+                                                .rounded(t.small_radius())
+                                                .bg(t.green.opacity(0.15))
+                                                .text_color(t.green)
+                                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                                .child(format!(
+                                                    "✓ {} duplicate{} merged",
+                                                    edition.duplicates_filtered,
+                                                    if edition.duplicates_filtered == 1 {
+                                                        ""
+                                                    } else {
+                                                        "s"
+                                                    }
+                                                )),
+                                        )
+                                    })
+                                    .when(edition.total_articles_considered > 0, |d| {
+                                        d.child(
+                                            div()
+                                                .text_xs()
+                                                .px_2p5()
+                                                .py_1()
+                                                .rounded(t.small_radius())
+                                                .bg(t.bg_elevated)
+                                                .text_color(t.fg_muted)
+                                                .child(format!(
+                                                    "{} feed items scanned",
+                                                    edition.total_articles_considered
+                                                )),
+                                        )
+                                    })
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .px_2p5()
+                                            .py_1()
+                                            .rounded(t.small_radius())
+                                            .bg(t.magenta.opacity(0.15))
+                                            .text_color(t.magenta)
+                                            .child(format!("✦ {}", digest.agent_name)),
+                                    ),
+                            ),
+                    )
+                    .when(!edition.edition_summary.is_empty(), |el| {
+                        el.child(
+                            div()
+                                .text_sm()
+                                .line_height(px(22.0))
+                                .text_color(t.fg_muted)
+                                .child(edition.edition_summary.clone()),
+                        )
+                    }),
+            );
+
+        // Hero Lead Story
+        if let Some(lead) = &edition.lead_story {
+            page = page.child(self.render_brief_lead_story(lead, cx));
+        }
+
+        // Top Stories Grid
+        if !edition.top_stories.is_empty() {
+            let mut grid = div().flex().flex_wrap().gap_4().w_full();
+            for (idx, story) in edition.top_stories.iter().enumerate() {
+                grid = grid.child(self.render_brief_story_card(
+                    story,
+                    format!("top-{idx}"),
+                    true,
+                    cx,
+                ));
+            }
+            page = page.child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_3()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(gpui::FontWeight::BOLD)
+                                    .text_color(t.accent)
+                                    .child("TOP STORIES"),
+                            )
+                            .child(div().flex_1().h(px(1.0)).bg(t.border_subtle)),
+                    )
+                    .child(grid),
+            );
+        }
+
+        // Thematic News Desks / Sections
+        for (s_idx, section) in edition.sections.iter().enumerate() {
+            let mut sec_grid = div().flex().flex_wrap().gap_3p5().w_full();
+            for (idx, story) in section.stories.iter().enumerate() {
+                sec_grid = sec_grid.child(self.render_brief_story_card(
+                    story,
+                    format!("sec-{s_idx}-{idx}"),
+                    false,
+                    cx,
+                ));
+            }
+            page = page.child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_3()
+                    .pt_2()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .w(px(3.0))
+                                    .h(px(14.0))
+                                    .rounded(px(2.0))
+                                    .bg(t.accent),
+                            )
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .font_weight(gpui::FontWeight::BOLD)
+                                    .text_color(t.fg_bright)
+                                    .child(section.title.clone()),
+                            )
+                            .child(div().flex_1().h(px(1.0)).bg(t.border_subtle)),
+                    )
+                    .child(sec_grid),
+            );
+        }
+
+        // Worth a Deep Read Strip
+        if !edition.deep_reads.is_empty() {
+            let mut deep_grid = div().flex().flex_wrap().gap_3p5().w_full();
+            for (idx, story) in edition.deep_reads.iter().enumerate() {
+                deep_grid = deep_grid.child(self.render_brief_story_card(
+                    story,
+                    format!("deep-{idx}"),
+                    false,
+                    cx,
+                ));
+            }
+            page = page.child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_3()
+                    .p_5()
+                    .rounded(t.radius())
+                    .bg(t.bg_dark)
+                    .border_1()
+                    .border_color(t.border_subtle)
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(gpui::FontWeight::BOLD)
+                                    .text_color(t.magenta)
+                                    .child("✦ WORTH A DEEP READ"),
+                            )
+                            .child(div().flex_1().h(px(1.0)).bg(t.border_subtle)),
+                    )
+                    .child(deep_grid),
+            );
+        }
+
+        div()
+            .id("digest-content-scroll")
+            .flex_1()
+            .h_full()
+            .overflow_y_scroll()
+            .track_scroll(&self.digest_scroll)
+            .px_8()
+            .py_6()
+            .flex()
+            .flex_col()
+            .items_center()
+            .child(page)
+    }
+
+    fn render_brief_lead_story(
+        &self,
+        story: &BriefStory,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let t = self.theme.clone();
+        let art_id = story.article_id;
+        let url_open = story.url.clone();
+        let hero_path = if self.settings.show_thumbnails {
+            story
+                .image_url
+                .as_ref()
+                .and_then(|u| self.image_paths.get(u))
+                .and_then(|p| p.clone())
+        } else {
+            None
+        };
+
+        let coverage_row = self.render_brief_coverage_chips(&story.also_covered_by, "lead", cx);
+
+        div()
+            .id(("brief-lead", art_id as usize))
+            .cursor_pointer()
+            .w_full()
+            .rounded(t.radius())
+            .bg(t.bg_dark)
+            .border_1()
+            .border_color(t.border_subtle)
+            .overflow_hidden()
+            .hover(|s| s.border_color(t.accent))
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.open_article_in_reader(art_id, cx);
+            }))
+            .child(div().w_full().h(px(3.0)).bg(t.accent))
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .gap_6()
+                    .p_6()
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .flex()
+                            .flex_col()
+                            .gap_3()
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .font_weight(gpui::FontWeight::BOLD)
+                                            .px_2()
+                                            .py_0p5()
+                                            .rounded(t.small_radius())
+                                            .bg(t.accent)
+                                            .text_color(t.accent_fg)
+                                            .child("LEAD STORY"),
+                                    )
+                                    .when(!story.category.is_empty(), |el| {
+                                        el.child(
+                                            div()
+                                                .text_xs()
+                                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                                .text_color(t.accent)
+                                                .child(story.category.to_uppercase()),
+                                        )
+                                    })
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(t.fg_subtle)
+                                            .child(format!(
+                                                "{} · {}",
+                                                story.source_name, story.published_label
+                                            )),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .text_2xl()
+                                    .font_weight(gpui::FontWeight::BOLD)
+                                    .line_height(px(32.0))
+                                    .text_color(t.fg_bright)
+                                    .child(story.headline.clone()),
+                            )
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .line_height(px(22.0))
+                                    .text_color(t.fg)
+                                    .child(story.summary.clone()),
+                            )
+                            .when(!story.why_it_matters.is_empty(), |el| {
+                                el.child(
+                                    div()
+                                        .pl_3()
+                                        .py_1()
+                                        .border_l_2()
+                                        .border_color(t.accent)
+                                        .bg(t.accent_soft)
+                                        .rounded_r(t.small_radius())
+                                        .text_xs()
+                                        .line_height(px(19.0))
+                                        .text_color(t.fg)
+                                        .child(format!("Why it matters: {}", story.why_it_matters)),
+                                )
+                            })
+                            .when_some(coverage_row, |el, row| el.child(row))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .pt_1()
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                                            .text_color(t.accent)
+                                            .child("Read in Omafeed →"),
+                                    )
+                                    .when(!url_open.is_empty(), |el| {
+                                        let u = url_open.clone();
+                                        el.child(
+                                            div()
+                                                .id(("brief-lead-ext", art_id as usize))
+                                                .cursor_pointer()
+                                                .px_2()
+                                                .py_0p5()
+                                                .rounded(t.small_radius())
+                                                .bg(t.bg_elevated)
+                                                .text_xs()
+                                                .text_color(t.fg_muted)
+                                                .hover(|s| {
+                                                    s.bg(t.surface_hover).text_color(t.fg_bright)
+                                                })
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    cx.stop_propagation();
+                                                    this.open_article_in_browser(&u, cx);
+                                                }))
+                                                .child("↗ Browser"),
+                                        )
+                                    }),
+                            ),
+                    )
+                    .when_some(hero_path, |el, path| {
+                        el.child(
+                            div()
+                                .w(px(340.0))
+                                .h(px(230.0))
+                                .flex_shrink_0()
+                                .rounded(t.small_radius())
+                                .overflow_hidden()
+                                .bg(t.bg_elevated)
+                                .child(
+                                    img(path)
+                                        .w(px(340.0))
+                                        .h(px(230.0))
+                                        .object_fit(ObjectFit::Cover),
+                                ),
+                        )
+                    }),
+            )
+    }
+
+    fn render_brief_story_card(
+        &self,
+        story: &BriefStory,
+        key_prefix: String,
+        show_thumb: bool,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let t = self.theme.clone();
+        let art_id = story.article_id;
+        let url_open = story.url.clone();
+        let thumb_path = if show_thumb && self.settings.show_thumbnails {
+            story
+                .image_url
+                .as_ref()
+                .and_then(|u| self.image_paths.get(u))
+                .and_then(|p| p.clone())
+        } else {
+            None
+        };
+        let coverage_row =
+            self.render_brief_coverage_chips(&story.also_covered_by, &key_prefix, cx);
+
+        div()
+            .id(gpui::SharedString::from(format!("brief-card-{key_prefix}-{art_id}")))
+            .cursor_pointer()
+            .flex()
+            .flex_col()
+            .justify_between()
+            .flex_1()
+            .min_w(px(290.0))
+            .rounded(t.radius())
+            .bg(t.bg_dark)
+            .border_1()
+            .border_color(t.border_subtle)
+            .overflow_hidden()
+            .hover(|s| s.border_color(t.accent).bg(t.bg_elevated))
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.open_article_in_reader(art_id, cx);
+            }))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .when_some(thumb_path, |el, path| {
+                        el.child(
+                            div()
+                                .w_full()
+                                .h(px(144.0))
+                                .bg(t.bg_elevated)
+                                .overflow_hidden()
+                                .child(
+                                    img(path)
+                                        .w_full()
+                                        .h(px(144.0))
+                                        .object_fit(ObjectFit::Cover),
+                                ),
+                        )
+                    })
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_2()
+                            .p_4()
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap_2()
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                                            .text_color(t.accent)
+                                            .truncate()
+                                            .child(story.source_name.clone()),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(t.fg_subtle)
+                                            .flex_shrink_0()
+                                            .child(story.published_label.clone()),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .text_base()
+                                    .font_weight(gpui::FontWeight::BOLD)
+                                    .line_height(px(22.0))
+                                    .text_color(t.fg_bright)
+                                    .child(story.headline.clone()),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .line_height(px(19.0))
+                                    .text_color(t.fg_muted)
+                                    .child(story.summary.clone()),
+                            )
+                            .when(!story.why_it_matters.is_empty(), |el| {
+                                el.child(
+                                    div()
+                                        .text_xs()
+                                        .line_height(px(18.0))
+                                        .text_color(t.fg)
+                                        .child(format!("→ {}", story.why_it_matters)),
+                                )
+                            }),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .px_4()
+                    .pb_3p5()
+                    .when_some(coverage_row, |el, row| el.child(row))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .pt_2()
+                            .border_t_1()
+                            .border_color(t.border_subtle)
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(t.fg_subtle)
+                                    .truncate()
+                                    .child(story.category.clone()),
+                            )
+                            .when(!url_open.is_empty(), |el| {
+                                let u = url_open.clone();
+                                el.child(
+                                    div()
+                                        .id(gpui::SharedString::from(format!(
+                                            "brief-ext-{key_prefix}-{art_id}"
+                                        )))
+                                        .cursor_pointer()
+                                        .px_2()
+                                        .py_0p5()
+                                        .rounded(t.small_radius())
+                                        .bg(t.bg_elevated)
+                                        .text_xs()
+                                        .text_color(t.fg_muted)
+                                        .hover(|s| s.bg(t.surface_hover).text_color(t.fg_bright))
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            cx.stop_propagation();
+                                            this.open_article_in_browser(&u, cx);
+                                        }))
+                                        .child("↗"),
+                                )
+                            }),
+                    ),
+            )
+    }
+
+    fn render_brief_coverage_chips(
+        &self,
+        coverage: &[BriefCoverage],
+        prefix: &str,
+        cx: &mut Context<Self>,
+    ) -> Option<gpui::Div> {
+        if coverage.is_empty() {
+            return None;
+        }
+        let t = self.theme.clone();
+        let mut row = div().flex().flex_wrap().items_center().gap_1p5().child(
+            div()
+                .text_xs()
+                .text_color(t.fg_subtle)
+                .child("Also covered by:"),
+        );
+        for cov in coverage {
+            let cov_id = cov.article_id;
+            let t_c = t.clone();
+            row = row.child(
+                div()
+                    .id(gpui::SharedString::from(format!(
+                        "brief-cov-{prefix}-{cov_id}"
+                    )))
+                    .cursor_pointer()
+                    .px_2()
+                    .py_0p5()
+                    .rounded(t_c.small_radius())
+                    .bg(t_c.bg_elevated)
+                    .border_1()
+                    .border_color(t_c.border_subtle)
+                    .text_xs()
+                    .text_color(t_c.fg_muted)
+                    .hover(|s| {
+                        s.border_color(t_c.accent)
+                            .bg(t_c.accent_soft)
+                            .text_color(t_c.accent)
+                    })
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        cx.stop_propagation();
+                        this.open_article_in_reader(cov_id, cx);
+                    }))
+                    .child(cov.source_name.clone()),
+            );
+        }
+        Some(row)
     }
 }

@@ -561,11 +561,11 @@ impl Storage {
                 "INSERT INTO catalog_feeds (title, url, site_url, category, description, tags, source, verified)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
                  ON CONFLICT(url) DO UPDATE SET
-                    title = excluded.title,
+                    title = CASE WHEN catalog_feeds.source = 'curated' THEN catalog_feeds.title ELSE excluded.title END,
                     site_url = CASE WHEN excluded.site_url != '' THEN excluded.site_url ELSE catalog_feeds.site_url END,
-                    category = excluded.category,
-                    description = CASE WHEN excluded.description != '' THEN excluded.description ELSE catalog_feeds.description END,
-                    tags = CASE WHEN excluded.tags != '' THEN excluded.tags ELSE catalog_feeds.tags END,
+                    category = CASE WHEN catalog_feeds.source = 'curated' THEN catalog_feeds.category ELSE excluded.category END,
+                    description = CASE WHEN excluded.description != '' AND catalog_feeds.description = '' THEN excluded.description ELSE catalog_feeds.description END,
+                    tags = CASE WHEN excluded.tags != '' AND catalog_feeds.tags = '' THEN excluded.tags ELSE catalog_feeds.tags END,
                     verified = MAX(catalog_feeds.verified, excluded.verified)",
             )?;
 
@@ -593,6 +593,19 @@ impl Storage {
         }
         tx.commit()?;
         Ok(inserted)
+    }
+
+    pub fn delete_catalog_urls(&self, urls: &[String]) -> Result<usize> {
+        let mut deleted = 0usize;
+        let tx = self.conn.unchecked_transaction()?;
+        {
+            let mut stmt = tx.prepare("DELETE FROM catalog_feeds WHERE url = ?1")?;
+            for url in urls {
+                deleted += stmt.execute(params![url])?;
+            }
+        }
+        tx.commit()?;
+        Ok(deleted)
     }
 
     pub fn list_catalog(

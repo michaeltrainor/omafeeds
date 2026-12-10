@@ -221,6 +221,72 @@ pub struct DigestRecord {
     pub created_at: DateTime<Utc>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DailyBriefEdition {
+    pub masthead: String,
+    pub edition_summary: String,
+    pub lead_story: Option<BriefStory>,
+    #[serde(default)]
+    pub top_stories: Vec<BriefStory>,
+    #[serde(default)]
+    pub sections: Vec<BriefSection>,
+    #[serde(default)]
+    pub deep_reads: Vec<BriefStory>,
+    #[serde(default)]
+    pub duplicates_filtered: usize,
+    #[serde(default)]
+    pub total_articles_considered: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct BriefSection {
+    pub title: String,
+    #[serde(default)]
+    pub stories: Vec<BriefStory>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct BriefStory {
+    pub article_id: i64,
+    pub headline: String,
+    pub summary: String,
+    #[serde(default)]
+    pub why_it_matters: String,
+    #[serde(default)]
+    pub source_name: String,
+    #[serde(default)]
+    pub category: String,
+    #[serde(default)]
+    pub url: String,
+    #[serde(default)]
+    pub image_url: Option<String>,
+    #[serde(default)]
+    pub published_label: String,
+    #[serde(default)]
+    pub also_covered_by: Vec<BriefCoverage>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct BriefCoverage {
+    pub article_id: i64,
+    pub source_name: String,
+    pub title: String,
+    #[serde(default)]
+    pub url: String,
+}
+
+impl DailyBriefEdition {
+    /// Parses a stored digest's `content` as a structured `DailyBriefEdition`,
+    /// returning `None` for legacy plain-text digests.
+    pub fn from_digest_content(content: &str) -> Option<Self> {
+        let trimmed = content.trim();
+        if !trimmed.starts_with('{') {
+            return None;
+        }
+        serde_json::from_str(trimmed).ok()
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AgentInfo {
     pub id: String,

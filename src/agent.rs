@@ -1,13 +1,17 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use anyhow::{Context, Result, anyhow};
 use serde::Deserialize;
 
+use crate::catalog::all_catalog_categories;
 use crate::config::UserSettings;
 use crate::feeds::verify_feed_url;
-use crate::models::{AgentInfo, AiActionKind, Article, CatalogEntry};
+use crate::models::{
+    AgentInfo, AiActionKind, Article, BriefCoverage, BriefSection, BriefStory, CatalogEntry,
+    DailyBriefEdition,
+};
 
 struct KnownAgentSpec {
     id: &'static str,
@@ -215,12 +219,25 @@ fn is_executable(path: &Path) -> bool {
 
 /// Invokes the chosen Omarchy agent non-interactively with `prompt` and returns its text output.
 pub fn run_agent_prompt(settings: &UserSettings, prompt: &str) -> Result<(String, String)> {
+    run_agent_prompt_with_schema(settings, prompt, None)
+}
+
+fn run_agent_prompt_with_schema(
+    settings: &UserSettings,
+    prompt: &str,
+    json_schema: Option<&str>,
+) -> Result<(String, String)> {
     let (agent_id, bin) = resolve_active_agent(settings)?;
-    let output_text = invoke_agent_binary(&agent_id, &bin, prompt)?;
+    let output_text = invoke_agent_binary(&agent_id, &bin, prompt, json_schema)?;
     Ok((agent_id, output_text))
 }
 
-fn invoke_agent_binary(agent_id: &str, bin: &str, prompt: &str) -> Result<String> {
+fn invoke_agent_binary(
+    agent_id: &str,
+    bin: &str,
+    prompt: &str,
+    json_schema: Option<&str>,
+) -> Result<String> {
     let mut cmd = match agent_id {
         "agy" => {
             let mut c = Command::new(bin);
@@ -247,6 +264,18 @@ fn invoke_agent_binary(agent_id: &str, bin: &str, prompt: &str) -> Result<String
         }
         "grok" => {
             let mut c = Command::new(bin);
+            c.args([
+                "--no-memory",
+                "--no-subagents",
+                "--no-plan",
+                "--max-turns",
+                "1",
+            ]);
+            if let Some(schema) = json_schema {
+                c.args(["--output-format", "json", "--json-schema", schema]);
+            } else {
+                c.args(["--output-format", "plain"]);
+            }
             c.args(["-p", prompt]);
             c
         }
@@ -406,6 +435,41 @@ pub fn run_article_ai_action(
     run_agent_prompt(settings, &prompt)
 }
 
+const DAILY_BRIEF_JSON_SCHEMA: &str = r#"{"type":"object","properties":{"edition_summary":{"type":"string"},"lead_story":{"type":"object","properties":{"article_id":{"type":"integer"},"headline":{"type":"string"},"summary":{"type":"string"},"why_it_matters":{"type":"string"},"duplicate_article_ids":{"type":"array","items":{"type":"integer"}}},"required":["article_id","headline","summary","why_it_matters","duplicate_article_ids"],"additionalProperties":false},"top_stories":{"type":"array","items":{"type":"object","properties":{"article_id":{"type":"integer"},"headline":{"type":"string"},"summary":{"type":"string"},"why_it_matters":{"type":"string"},"duplicate_article_ids":{"type":"array","items":{"type":"integer"}}},"required":["article_id","headline","summary","why_it_matters","duplicate_article_ids"],"additionalProperties":false}},"sections":{"type":"array","items":{"type":"object","properties":{"title":{"type":"string"},"stories":{"type":"array","items":{"type":"object","properties":{"article_id":{"type":"integer"},"headline":{"type":"string"},"summary":{"type":"string"},"why_it_matters":{"type":"string"},"duplicate_article_ids":{"type":"array","items":{"type":"integer"}}},"required":["article_id","headline","summary","why_it_matters","duplicate_article_ids"],"additionalProperties":false}}},"required":["title","stories"],"additionalProperties":false}},"deep_reads":{"type":"array","items":{"type":"object","properties":{"article_id":{"type":"integer"},"headline":{"type":"string"},"summary":{"type":"string"},"why_it_matters":{"type":"string"},"duplicate_article_ids":{"type":"array","items":{"type":"integer"}}},"required":["article_id","headline","summary","why_it_matters","duplicate_article_ids"],"additionalProperties":false}}},"required":["edition_summary","lead_story","top_stories","sections","deep_reads"],"additionalProperties":false}"#;
+
+#[derive(Debug, Deserialize)]
+struct RawDailyBrief {
+    #[serde(default)]
+    edition_summary: String,
+    lead_story: Option<RawBriefStory>,
+    #[serde(default)]
+    top_stories: Vec<RawBriefStory>,
+    #[serde(default)]
+    sections: Vec<RawBriefSection>,
+    #[serde(default)]
+    deep_reads: Vec<RawBriefStory>,
+}
+
+#[derive(Debug, Deserialize)]
+struct RawBriefSection {
+    title: String,
+    #[serde(default)]
+    stories: Vec<RawBriefStory>,
+}
+
+#[derive(Debug, Deserialize)]
+struct RawBriefStory {
+    article_id: i64,
+    #[serde(default)]
+    headline: String,
+    #[serde(default)]
+    summary: String,
+    #[serde(default)]
+    why_it_matters: String,
+    #[serde(default)]
+    duplicate_article_ids: Vec<i64>,
+}
+
 pub fn run_daily_digest(
     settings: &UserSettings,
     articles: &[Article],
@@ -414,27 +478,232 @@ pub fn run_daily_digest(
         return Err(anyhow!("No articles available to build a digest."));
     }
 
+    let sample: &[Article] = &articles[..articles.len().min(50)];
     let mut items_text = String::new();
-    for (idx, a) in articles.iter().take(25).enumerate() {
+    for a in sample {
         items_text.push_str(&format!(
-            "{}. [{}] {} — {}\n",
-            idx + 1,
+            "[id={}] [{} | {} | {}] {} — {}\n",
+            a.id,
             a.feed_title,
+            a.feed_category,
+            a.relative_time(),
             a.title,
-            a.excerpt(180)
+            a.excerpt(160)
         ));
     }
 
     let prompt = format!(
-        "You are an editorial briefing assistant for an RSS reader (like Feedly Leo). \
-Create a concise, beautifully structured Daily Briefing from these recent articles:\n\
-- Start with 'TOP HEADLINES' (3 most important stories with 1-sentence why-it-matters).\n\
-- Then group related stories under 2 to 4 thematic headings (ALL CAPS).\n\
-- Finish with 'WORTH A DEEP READ' (2 picks).\n\
-Plain clean text, no markdown code fences, no meta-commentary.\n\nArticles:\n{items_text}"
+        "You are the front-page editor of a modern digital newspaper building today's Daily Brief from a user's RSS feeds.\n\
+Do NOT run shell commands, curl, or other tools.\n\
+CRITICAL — DEDUPLICATION & CLUSTERING:\n\
+- Many RSS feeds cover the exact same underlying news story, announcement, or event.\n\
+- Group overlapping/duplicate articles into ONE story card: pick the strongest, most informative article as `article_id`, and list all other overlapping article IDs in `duplicate_article_ids`.\n\
+- Never repeat the same `article_id` or the same underlying story across `lead_story`, `top_stories`, `sections`, and `deep_reads`.\n\
+- Every `article_id` and every ID in `duplicate_article_ids` MUST come verbatim from the `[id=...]` list below.\n\n\
+Return ONLY a valid JSON object matching this shape:\n\
+- `edition_summary`: 1-2 crisp sentences summarizing today's front page.\n\
+- `lead_story`: The single biggest story of the day.\n\
+- `top_stories`: 3 to 4 major front-page stories (excluding `lead_story`).\n\
+- `sections`: 2 to 4 thematic news desks (e.g. \"Technology & AI\", \"Open Source & Systems\", \"World & Policy\") with 2 to 4 deduplicated stories each.\n\
+- `deep_reads`: 2 to 3 standout essays, analyses, or long-form picks.\n\
+Each story object has: `article_id`, `headline` (crisp newspaper headline), `summary` (1-2 sharp sentences), `why_it_matters` (1 short sentence), and `duplicate_article_ids` (array of merged duplicate IDs, or `[]`).\n\n\
+Articles:\n{items_text}"
     );
 
-    run_agent_prompt(settings, &prompt)
+    let (agent_id, raw) =
+        run_agent_prompt_with_schema(settings, &prompt, Some(DAILY_BRIEF_JSON_SCHEMA))?;
+
+    match parse_daily_brief_json(&raw, sample) {
+        Ok(edition) => {
+            let serialized = serde_json::to_string_pretty(&edition)
+                .context("serializing structured daily brief")?;
+            Ok((agent_id, serialized))
+        }
+        Err(_) if agent_id != "grok" => Ok((agent_id, raw)),
+        Err(err) => Err(err),
+    }
+}
+
+/// Parses and hydrates a structured `DailyBriefEdition` from an agent response (including Grok's
+/// `--output-format json` envelope, direct JSON, or markdown-fenced JSON), deduplicating all
+/// article IDs against the real `articles` slice.
+pub fn parse_daily_brief_json(raw: &str, articles: &[Article]) -> Result<DailyBriefEdition> {
+    let parsed = extract_raw_daily_brief(raw)?;
+    let by_id: HashMap<i64, &Article> = articles.iter().map(|a| (a.id, a)).collect();
+
+    let mut used_ids: HashSet<i64> = HashSet::new();
+    let mut duplicates_filtered = 0usize;
+
+    let mut hydrate = |story: RawBriefStory| -> Option<BriefStory> {
+        let primary = by_id.get(&story.article_id).copied()?;
+        if !used_ids.insert(primary.id) {
+            return None;
+        }
+
+        let mut also_covered_by = Vec::new();
+        let mut seen_sources: HashSet<String> = HashSet::new();
+        seen_sources.insert(primary.feed_title.to_lowercase());
+
+        for dup_id in story.duplicate_article_ids {
+            if dup_id == primary.id {
+                continue;
+            }
+            if let Some(dup) = by_id.get(&dup_id).copied()
+                && used_ids.insert(dup.id)
+            {
+                duplicates_filtered += 1;
+                if seen_sources.insert(dup.feed_title.to_lowercase()) {
+                    also_covered_by.push(BriefCoverage {
+                        article_id: dup.id,
+                        source_name: dup.feed_title.clone(),
+                        title: dup.title.clone(),
+                        url: dup.url.clone(),
+                    });
+                }
+            }
+        }
+
+        let headline = if story.headline.trim().is_empty() {
+            primary.title.clone()
+        } else {
+            story.headline.trim().to_string()
+        };
+        let summary = if story.summary.trim().is_empty() {
+            primary.excerpt(200)
+        } else {
+            story.summary.trim().to_string()
+        };
+
+        Some(BriefStory {
+            article_id: primary.id,
+            headline,
+            summary,
+            why_it_matters: story.why_it_matters.trim().to_string(),
+            source_name: primary.feed_title.clone(),
+            category: primary.feed_category.clone(),
+            url: primary.url.clone(),
+            image_url: primary.image_url.clone(),
+            published_label: primary.relative_time(),
+            also_covered_by,
+        })
+    };
+
+    let mut lead_story = parsed.lead_story.and_then(&mut hydrate);
+    let mut top_stories: Vec<BriefStory> = parsed
+        .top_stories
+        .into_iter()
+        .filter_map(&mut hydrate)
+        .collect();
+    if lead_story.is_none() && !top_stories.is_empty() {
+        lead_story = Some(top_stories.remove(0));
+    }
+
+    let mut sections = Vec::new();
+    for sec in parsed.sections {
+        let title = sec.title.trim().to_string();
+        let stories: Vec<BriefStory> = sec.stories.into_iter().filter_map(&mut hydrate).collect();
+        if !title.is_empty() && !stories.is_empty() {
+            sections.push(BriefSection { title, stories });
+        }
+    }
+
+    let deep_reads: Vec<BriefStory> = parsed
+        .deep_reads
+        .into_iter()
+        .filter_map(&mut hydrate)
+        .collect();
+
+    if lead_story.is_none()
+        && top_stories.is_empty()
+        && sections.is_empty()
+        && deep_reads.is_empty()
+    {
+        return Err(anyhow!(
+            "Daily brief response did not reference any valid articles from your feeds"
+        ));
+    }
+
+    Ok(DailyBriefEdition {
+        masthead: "OMAFEED DAILY".into(),
+        edition_summary: parsed.edition_summary.trim().to_string(),
+        lead_story,
+        top_stories,
+        sections,
+        deep_reads,
+        duplicates_filtered,
+        total_articles_considered: articles.len(),
+    })
+}
+
+fn extract_raw_daily_brief(raw: &str) -> Result<RawDailyBrief> {
+    let trimmed = raw.trim();
+    if let Ok(value) = serde_json::from_str::<serde_json::Value>(trimmed)
+        && let Some(brief) = extract_brief_from_value(&value)?
+    {
+        return Ok(brief);
+    }
+
+    if let Some(obj_slice) = extract_json_object(trimmed)
+        && let Ok(value) = serde_json::from_str::<serde_json::Value>(obj_slice)
+        && let Some(brief) = extract_brief_from_value(&value)?
+    {
+        return Ok(brief);
+    }
+
+    Err(anyhow!(
+        "Agent response did not contain a valid structured Daily Brief JSON object"
+    ))
+}
+
+fn extract_brief_from_value(value: &serde_json::Value) -> Result<Option<RawDailyBrief>> {
+    match value {
+        serde_json::Value::Object(map) => {
+            if map.get("is_error").and_then(|v| v.as_bool()) == Some(true) {
+                let msg = map
+                    .get("result")
+                    .or_else(|| map.get("text"))
+                    .or_else(|| map.get("error"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("unknown agent error");
+                return Err(anyhow!("Agent returned an error: {msg}"));
+            }
+            if map.contains_key("lead_story")
+                || map.contains_key("top_stories")
+                || map.contains_key("sections")
+            {
+                let brief: RawDailyBrief =
+                    serde_json::from_value(value.clone()).context("parsing daily brief JSON")?;
+                return Ok(Some(brief));
+            }
+            for key in ["structured_output", "structuredOutput"] {
+                if let Some(inner) = map.get(key)
+                    && !inner.is_null()
+                    && let Some(brief) = extract_brief_from_value(inner)?
+                {
+                    return Ok(Some(brief));
+                }
+            }
+            for key in ["result", "text"] {
+                if let Some(text) = map.get(key).and_then(|v| v.as_str())
+                    && !text.trim().is_empty()
+                    && let Ok(brief) = extract_raw_daily_brief(text)
+                {
+                    return Ok(Some(brief));
+                }
+            }
+            Ok(None)
+        }
+        serde_json::Value::String(text) => {
+            if text.trim().is_empty() {
+                return Ok(None);
+            }
+            match extract_raw_daily_brief(text) {
+                Ok(brief) => Ok(Some(brief)),
+                Err(_) => Ok(None),
+            }
+        }
+        _ => Ok(None),
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -451,20 +720,26 @@ struct RawSuggestedFeed {
     tags: Vec<String>,
 }
 
+const SUGGESTED_FEEDS_JSON_SCHEMA: &str = r#"{"type":"object","properties":{"feeds":{"type":"array","items":{"type":"object","properties":{"title":{"type":"string"},"url":{"type":"string"},"site_url":{"type":"string"},"category":{"type":"string"},"description":{"type":"string"},"tags":{"type":"array","items":{"type":"string"}}},"required":["title","url","site_url","category","description","tags"],"additionalProperties":false}}},"required":["feeds"],"additionalProperties":false}"#;
+
 /// Uses the active Omarchy agent to search for high-quality RSS/Atom feeds matching `query`.
 pub fn search_feeds_with_agent(
     settings: &UserSettings,
     query: &str,
     limit: usize,
 ) -> Result<(String, Vec<CatalogEntry>)> {
+    let categories = all_catalog_categories().join(", ");
     let prompt = format!(
         "Find {limit} real, active, well-known RSS or Atom feed URLs for the topic: \"{query}\".\n\
-Return ONLY a valid JSON array with no extra text before or after. Each element must have:\n\
+Do NOT run shell commands, curl, or other tools to verify URLs; the app verifies feed URLs itself.\n\
+Prefer one of these catalog categories when it fits: {categories}.\n\
+Return ONLY valid JSON with no extra text before or after, as a JSON array (or object with a \"feeds\" array) where each element has:\n\
 {{\"title\": \"Feed Name\", \"url\": \"https://.../rss.xml\", \"site_url\": \"https://...\", \"category\": \"Best matching category\", \"description\": \"One concise sentence\", \"tags\": [\"tag1\", \"tag2\"]}}\n\
 Only include genuine, working RSS/Atom/JSON feed URLs you are confident exist."
     );
 
-    let (agent_id, raw) = run_agent_prompt(settings, &prompt)?;
+    let (agent_id, raw) =
+        run_agent_prompt_with_schema(settings, &prompt, Some(SUGGESTED_FEEDS_JSON_SCHEMA))?;
     let parsed = parse_suggested_feeds_json(&raw, "Discovered", &agent_id)?;
     let verified = maybe_verify_feeds(parsed, settings.auto_verify_agent_feeds);
     Ok((agent_id, verified))
@@ -489,12 +764,14 @@ pub fn populate_category_with_agent(
 
     let prompt = format!(
         "Curate {count} outstanding, real, active RSS or Atom feeds for the category \"{category}\".{exclude_note}\n\
-Return ONLY a valid JSON array (no markdown fences, no commentary). Each object must have:\n\
+Do NOT run shell commands, curl, or other tools to verify URLs; the app verifies feed URLs itself.\n\
+Return ONLY valid JSON (no markdown fences, no commentary) as a JSON array (or object with a \"feeds\" array) where each object has:\n\
 {{\"title\": \"Publication Name\", \"url\": \"https://.../feed\", \"site_url\": \"https://...\", \"category\": \"{category}\", \"description\": \"Concise 1-sentence description\", \"tags\": [\"tag1\", \"tag2\"]}}\n\
 Only include genuine, reliable RSS/Atom feeds."
     );
 
-    let (agent_id, raw) = run_agent_prompt(settings, &prompt)?;
+    let (agent_id, raw) =
+        run_agent_prompt_with_schema(settings, &prompt, Some(SUGGESTED_FEEDS_JSON_SCHEMA))?;
     let mut parsed = parse_suggested_feeds_json(&raw, category, &agent_id)?;
     parsed.retain(|e| {
         !existing_urls.contains(&e.url.trim_end_matches('/').to_lowercase())
@@ -503,13 +780,34 @@ Only include genuine, reliable RSS/Atom feeds."
     Ok((agent_id, verified))
 }
 
-fn maybe_verify_feeds(entries: Vec<CatalogEntry>, verify: bool) -> Vec<CatalogEntry> {
-    if !verify {
-        return entries;
-    }
-    let mut out = Vec::with_capacity(entries.len());
-    for mut entry in entries {
-        if let Some(fetched) = verify_feed_url(&entry.url) {
+/// Verifies catalog entries concurrently via HTTP RSS/Atom parsing, returning
+/// `(live_verified_entries, dead_urls)`.
+pub fn verify_catalog_entries_parallel(
+    entries: Vec<CatalogEntry>,
+) -> (Vec<CatalogEntry>, Vec<String>) {
+    let checked: Vec<(CatalogEntry, Option<crate::feeds::FetchedFeed>)> =
+        std::thread::scope(|s| {
+            let handles: Vec<_> = entries
+                .into_iter()
+                .map(|entry| {
+                    s.spawn(move || {
+                        if entry.verified {
+                            return (entry, None);
+                        }
+                        let fetched = verify_feed_url(&entry.url);
+                        (entry, fetched)
+                    })
+                })
+                .collect();
+            handles.into_iter().filter_map(|h| h.join().ok()).collect()
+        });
+
+    let mut live = Vec::new();
+    let mut dead_urls = Vec::new();
+    for (mut entry, fetched_opt) in checked {
+        if entry.verified {
+            live.push(entry);
+        } else if let Some(fetched) = fetched_opt {
             entry.url = fetched.url;
             if entry.site_url.is_empty() {
                 entry.site_url = fetched.site_url;
@@ -518,27 +816,42 @@ fn maybe_verify_feeds(entries: Vec<CatalogEntry>, verify: bool) -> Vec<CatalogEn
                 entry.title = fetched.title;
             }
             entry.verified = true;
-            out.push(entry);
+            live.push(entry);
         } else {
-            // Keep unverified entries marked clearly so users still see agent suggestions
-            // even on offline/firewalled networks, while verified feeds sort cleanly.
-            entry.verified = false;
-            out.push(entry);
+            dead_urls.push(entry.url);
         }
     }
-    out
+    (live, dead_urls)
 }
 
-/// Extracts and parses a JSON array of suggested feeds even when wrapped in prose or ```json fences.
+fn maybe_verify_feeds(entries: Vec<CatalogEntry>, verify: bool) -> Vec<CatalogEntry> {
+    if !verify || entries.is_empty() {
+        return entries;
+    }
+    let fallback = entries.clone();
+    let (live, _dead) = verify_catalog_entries_parallel(entries);
+    if !live.is_empty() {
+        live
+    } else {
+        // Offline / firewalled fallback: keep suggestions marked unverified.
+        fallback
+            .into_iter()
+            .map(|mut e| {
+                e.verified = false;
+                e
+            })
+            .collect()
+    }
+}
+
+/// Extracts and parses suggested feeds from a raw JSON array, a `{ "feeds": [...] }` object,
+/// a Grok `--output-format json` / `--json-schema` envelope, or prose/markdown-fenced JSON.
 pub fn parse_suggested_feeds_json(
     raw: &str,
     default_category: &str,
     agent_id: &str,
 ) -> Result<Vec<CatalogEntry>> {
-    let json_slice = extract_json_array(raw)
-        .ok_or_else(|| anyhow!("Agent response did not contain a valid JSON array of feeds"))?;
-    let items: Vec<RawSuggestedFeed> =
-        serde_json::from_str(json_slice).context("parsing suggested feeds JSON")?;
+    let items = extract_suggested_feeds_items(raw)?;
 
     let mut out = Vec::new();
     let mut seen = HashSet::new();
@@ -576,6 +889,88 @@ pub fn parse_suggested_feeds_json(
         });
     }
     Ok(out)
+}
+
+fn extract_suggested_feeds_items(raw: &str) -> Result<Vec<RawSuggestedFeed>> {
+    let trimmed = raw.trim();
+    if let Ok(value) = serde_json::from_str::<serde_json::Value>(trimmed)
+        && let Some(items) = extract_feeds_from_value(&value)?
+    {
+        return Ok(items);
+    }
+
+    if let Some(obj_slice) = extract_json_object(trimmed)
+        && let Ok(value) = serde_json::from_str::<serde_json::Value>(obj_slice)
+        && let Some(items) = extract_feeds_from_value(&value)?
+    {
+        return Ok(items);
+    }
+
+    let json_slice = extract_json_array(trimmed)
+        .ok_or_else(|| anyhow!("Agent response did not contain a valid JSON array of feeds"))?;
+    serde_json::from_str(json_slice).context("parsing suggested feeds JSON")
+}
+
+fn extract_feeds_from_value(value: &serde_json::Value) -> Result<Option<Vec<RawSuggestedFeed>>> {
+    match value {
+        serde_json::Value::Array(_) => {
+            let items: Vec<RawSuggestedFeed> =
+                serde_json::from_value(value.clone()).context("parsing suggested feeds JSON")?;
+            Ok(Some(items))
+        }
+        serde_json::Value::Object(map) => {
+            if map.get("is_error").and_then(|v| v.as_bool()) == Some(true) {
+                let msg = map
+                    .get("result")
+                    .or_else(|| map.get("text"))
+                    .or_else(|| map.get("error"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("unknown agent error");
+                return Err(anyhow!("Agent returned an error: {msg}"));
+            }
+            for key in ["structured_output", "structuredOutput", "feeds", "items", "results"] {
+                if let Some(inner) = map.get(key)
+                    && !inner.is_null()
+                    && let Some(items) = extract_feeds_from_value(inner)?
+                {
+                    return Ok(Some(items));
+                }
+            }
+            for key in ["result", "text"] {
+                if let Some(text) = map.get(key).and_then(|v| v.as_str())
+                    && !text.trim().is_empty()
+                    && let Ok(items) = extract_suggested_feeds_items(text)
+                {
+                    return Ok(Some(items));
+                }
+            }
+            Ok(None)
+        }
+        serde_json::Value::String(text) => {
+            if text.trim().is_empty() {
+                return Ok(None);
+            }
+            match extract_suggested_feeds_items(text) {
+                Ok(items) => Ok(Some(items)),
+                Err(_) => Ok(None),
+            }
+        }
+        _ => Ok(None),
+    }
+}
+
+fn extract_json_object(raw: &str) -> Option<&str> {
+    let trimmed = raw.trim();
+    if trimmed.starts_with('{') && trimmed.ends_with('}') {
+        return Some(trimmed);
+    }
+    let start = raw.find('{')?;
+    let end = raw.rfind('}')?;
+    if end > start {
+        Some(&raw[start..=end])
+    } else {
+        None
+    }
 }
 
 pub fn extract_json_array(raw: &str) -> Option<&str> {

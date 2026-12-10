@@ -2,13 +2,16 @@ use std::fs;
 use std::os::unix::fs::PermissionsExt;
 
 use omafeed::agent::{
-    extract_json_array, parse_suggested_feeds_json, run_agent_prompt, search_feeds_with_agent,
+    extract_json_array, parse_daily_brief_json, parse_suggested_feeds_json, run_agent_prompt,
+    search_feeds_with_agent,
 };
 use omafeed::config::UserSettings;
 use omafeed::feeds::{
     extract_feed_links_from_html, parse_content_blocks, parse_feed_bytes,
 };
-use omafeed::models::{ContentBlock, NavTarget, PresentationMode, SortOrder};
+use omafeed::models::{
+    Article, ContentBlock, DailyBriefEdition, NavTarget, PresentationMode, SortOrder,
+};
 use omafeed::storage::Storage;
 use omafeed::theme::{OmarchyTheme, parse_colors_toml, read_shell_base_font_size};
 use tempfile::TempDir;
@@ -265,6 +268,225 @@ EOF
     assert_eq!(agent_id2, "custom");
     assert_eq!(feeds.len(), 1);
     assert_eq!(feeds[0].title, "Mock Feed");
+}
+
+#[test]
+fn parses_grok_structured_json_envelope_and_persists_to_catalog() {
+    let grok_envelope = r#"{
+      "text": "{\"feeds\":[{\"title\":\"Rust Blog\",\"url\":\"https://blog.rust-lang.org/feed.xml\",\"site_url\":\"https://blog.rust-lang.org/\",\"category\":\"Programming & Software\",\"description\":\"Official Rust blog.\",\"tags\":[\"Rust\",\"Official\"]}]}",
+      "stopReason": "end_turn",
+      "is_error": false,
+      "structuredOutput": {
+        "feeds": [
+          {
+            "title": "Rust Blog",
+            "url": "https://blog.rust-lang.org/feed.xml",
+            "site_url": "https://blog.rust-lang.org/",
+            "category": "Programming & Software",
+            "description": "Official Rust blog.",
+            "tags": ["Rust", "Official"]
+          },
+          {
+            "title": "Boiling Steam",
+            "url": "https://boilingsteam.com/feed/",
+            "site_url": "https://boilingsteam.com/",
+            "category": "",
+            "description": "Linux gaming news.",
+            "tags": ["Linux", "Gaming"]
+          }
+        ]
+      },
+      "structured_output": {
+        "feeds": [
+          {
+            "title": "Rust Blog",
+            "url": "https://blog.rust-lang.org/feed.xml",
+            "site_url": "https://blog.rust-lang.org/",
+            "category": "Programming & Software",
+            "description": "Official Rust blog.",
+            "tags": ["Rust", "Official"]
+          },
+          {
+            "title": "Boiling Steam",
+            "url": "https://boilingsteam.com/feed/",
+            "site_url": "https://boilingsteam.com/",
+            "category": "",
+            "description": "Linux gaming news.",
+            "tags": ["Linux", "Gaming"]
+          }
+        ]
+      }
+    }"#;
+
+    let parsed = parse_suggested_feeds_json(grok_envelope, "Discovered", "grok").unwrap();
+    assert_eq!(parsed.len(), 2);
+    assert_eq!(parsed[0].title, "Rust Blog");
+    assert_eq!(parsed[0].url, "https://blog.rust-lang.org/feed.xml");
+    assert_eq!(parsed[0].site_url, "https://blog.rust-lang.org/");
+    assert_eq!(parsed[0].category, "Programming & Software");
+    assert_eq!(parsed[0].tags, vec!["rust", "official"]);
+    assert_eq!(parsed[0].source, "agent:grok");
+    // Empty category falls back to default_category.
+    assert_eq!(parsed[1].category, "Discovered");
+
+    // Verify catalog storage accepts and searches the parsed entries cleanly.
+    let db = Storage::open_in_memory().unwrap();
+    let inserted = db.upsert_catalog_entries(&parsed).unwrap();
+    assert_eq!(inserted, 2);
+    let hits = db.list_catalog(Some("Programming & Software"), "Rust Blog").unwrap();
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0].source, "agent:grok");
+
+    // Direct {"feeds": [...]} object wrapped in prose/fences also parses.
+    let wrapped_obj = "Here you go:\n```json\n{\"feeds\":[{\"title\":\"LWN\",\"url\":\"https://lwn.net/headlines/rss\",\"site_url\":\"https://lwn.net\",\"category\":\"Linux & Open Source\",\"description\":\"Kernel news\",\"tags\":[\"linux\"]}]}\n```";
+    let parsed_obj = parse_suggested_feeds_json(wrapped_obj, "Discovered", "grok").unwrap();
+    assert_eq!(parsed_obj.len(), 1);
+    assert_eq!(parsed_obj[0].title, "LWN");
+
+    // Grok error envelope surfaces the agent error cleanly.
+    let err_envelope = r#"{"is_error": true, "result": "Not signed in"}"#;
+    let err = parse_suggested_feeds_json(err_envelope, "Discovered", "grok").unwrap_err();
+    assert!(err.to_string().contains("Not signed in"));
+}
+
+#[test]
+fn parses_and_deduplicates_structured_daily_brief_from_grok_envelope() {
+    let now = chrono::Utc::now();
+    let make_article = |id: i64, feed: &str, cat: &str, title: &str, url: &str| Article {
+        id,
+        feed_id: id,
+        feed_title: feed.into(),
+        feed_category: cat.into(),
+        guid: format!("guid-{id}"),
+        title: title.into(),
+        url: url.into(),
+        author: None,
+        summary: format!("Summary for {title}"),
+        content_html: String::new(),
+        content_text: format!("Body for {title}"),
+        image_url: Some(format!("https://img.example/{id}.jpg")),
+        published_at: now,
+        is_read: false,
+        is_starred: false,
+        is_read_later: false,
+        ai_summary: None,
+        ai_takeaways: None,
+    };
+
+    let articles = vec![
+        make_article(10, "Ars Technica", "Tech & Gadgets", "Linux 7.0 Released", "https://ars.example/linux-7"),
+        make_article(11, "Phoronix", "Linux & Open Source", "Linux 7.0 Kernel Launches Today", "https://phoronix.example/linux-7"),
+        make_article(12, "LWN.net", "Linux & Open Source", "Linux 7.0 Highlights", "https://lwn.example/linux-7"),
+        make_article(20, "Zed Blog", "Programming & Software", "GPUI 0.4 Performance", "https://zed.example/gpui-04"),
+        make_article(30, "Quanta Magazine", "Science & Research", "New Prime Gap Bound", "https://quanta.example/primes"),
+    ];
+
+    let grok_envelope = r#"{
+      "is_error": false,
+      "structured_output": {
+        "edition_summary": "Linux 7.0 headlines today alongside Rust UI performance gains and math breakthroughs.",
+        "lead_story": {
+          "article_id": 10,
+          "headline": "Linux 7.0 Arrives With Major Scheduler Upgrades",
+          "summary": "The new kernel release brings broad hardware support and scheduling improvements.",
+          "why_it_matters": "Desktop Linux responsiveness improves out of the box.",
+          "duplicate_article_ids": [11, 12, 9999]
+        },
+        "top_stories": [
+          {
+            "article_id": 11,
+            "headline": "Duplicate that must be dropped",
+            "summary": "Already merged into lead story.",
+            "why_it_matters": "",
+            "duplicate_article_ids": []
+          },
+          {
+            "article_id": 20,
+            "headline": "GPUI 0.4 Cuts Frame Times in Half",
+            "summary": "GPU text and layout batching speeds up Linux rendering.",
+            "why_it_matters": "Native Rust apps feel even snappier on Wayland.",
+            "duplicate_article_ids": []
+          }
+        ],
+        "sections": [
+          {
+            "title": "Science & Ideas",
+            "stories": [
+              {
+                "article_id": 30,
+                "headline": "Mathematicians Tighten Prime Gap Bounds",
+                "summary": "A new analytic technique narrows the distance between consecutive primes.",
+                "why_it_matters": "Advances number theory methods.",
+                "duplicate_article_ids": []
+              }
+            ]
+          }
+        ],
+        "deep_reads": []
+      }
+    }"#;
+
+    let edition = parse_daily_brief_json(grok_envelope, &articles).unwrap();
+    assert_eq!(edition.duplicates_filtered, 2);
+    assert_eq!(edition.total_articles_considered, 5);
+
+    let lead = edition.lead_story.as_ref().unwrap();
+    assert_eq!(lead.article_id, 10);
+    assert_eq!(lead.source_name, "Ars Technica");
+    assert_eq!(lead.url, "https://ars.example/linux-7");
+    assert_eq!(lead.image_url.as_deref(), Some("https://img.example/10.jpg"));
+    assert_eq!(lead.also_covered_by.len(), 2);
+    assert_eq!(lead.also_covered_by[0].source_name, "Phoronix");
+    assert_eq!(lead.also_covered_by[1].source_name, "LWN.net");
+
+    // Article 11 was already merged into lead_story, so top_stories must only have article 20.
+    assert_eq!(edition.top_stories.len(), 1);
+    assert_eq!(edition.top_stories[0].article_id, 20);
+    assert_eq!(edition.sections.len(), 1);
+    assert_eq!(edition.sections[0].stories[0].article_id, 30);
+
+    // Serialization round-trip + legacy plain-text fallback detection.
+    let json_str = serde_json::to_string(&edition).unwrap();
+    let parsed_back = DailyBriefEdition::from_digest_content(&json_str).unwrap();
+    assert_eq!(parsed_back, edition);
+    assert!(DailyBriefEdition::from_digest_content("TOP HEADLINES\n- Plain text").is_none());
+}
+
+#[test]
+fn parses_community_opml_directory_and_prunes_dead_urls() {
+    let opml = r#"<?xml version="1.0" encoding="UTF-8"?>
+    <opml version="1.0">
+      <body>
+        <outline text="Engineering">
+          <outline text="Stripe Blog" title="Stripe Engineering" type="rss" xmlUrl="https://stripe.com/blog/feed.rss" htmlUrl="https://stripe.com/blog" />
+          <outline text="Duplicate Stripe" type="rss" xmlUrl="https://stripe.com/blog/feed.rss/" />
+          <outline text="Dead Feed" type="rss" xmlUrl="https://dead.example/rss.xml" />
+          <outline text="Invalid Scheme" type="rss" xmlUrl="ftp://bad.example/rss.xml" />
+        </outline>
+      </body>
+    </opml>"#;
+
+    let entries = omafeed::catalog::parse_opml_catalog_entries(
+        opml,
+        "Programming & Software",
+        &["engineering"],
+        "engineering-blogs",
+    );
+    assert_eq!(entries.len(), 2);
+    assert_eq!(entries[0].title, "Stripe Engineering");
+    assert_eq!(entries[0].source, "directory:engineering-blogs");
+    assert!(!entries[0].verified);
+
+    let db = Storage::open_in_memory().unwrap();
+    assert_eq!(db.upsert_catalog_entries(&entries).unwrap(), 2);
+    assert_eq!(
+        db.delete_catalog_urls(&["https://dead.example/rss.xml".into()])
+            .unwrap(),
+        1
+    );
+    let remaining = db.list_catalog(Some("Programming & Software"), "").unwrap();
+    assert_eq!(remaining.len(), 1);
+    assert_eq!(remaining[0].url, "https://stripe.com/blog/feed.rss");
 }
 
 #[test]

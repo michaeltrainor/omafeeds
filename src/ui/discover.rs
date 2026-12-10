@@ -365,6 +365,25 @@ impl OmafeedApp {
                                     .flex()
                                     .items_center()
                                     .gap_2()
+                                    .child(
+                                        div()
+                                            .id("sync-community-dir-btn")
+                                            .cursor_pointer()
+                                            .px_3()
+                                            .py_1p5()
+                                            .rounded(t.small_radius())
+                                            .bg(t.bg_elevated)
+                                            .border_1()
+                                            .border_color(t.border_subtle)
+                                            .text_xs()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(t.fg)
+                                            .hover(|s| s.bg(t.surface_hover).text_color(t.fg_bright))
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.sync_community_directories(cx);
+                                            }))
+                                            .child("↓ Sync Free Directory"),
+                                    )
                                     .when(is_specific_cat && unsubscribed_in_cat > 0, |el| {
                                         let cat_bundle = selected_cat.clone();
                                         el.child(
@@ -478,7 +497,7 @@ impl OmafeedApp {
                                         let q =
                                             this.discover_input.read(cx).text().trim().to_string();
                                         if !q.is_empty() {
-                                            this.search_discover_with_agent(q, cx);
+                                            this.search_discover_with_agent(q, true, cx);
                                         }
                                     }))
                                     .child(format!("✦ Search with {active_agent}")),
@@ -588,6 +607,7 @@ impl OmafeedApp {
                                             .on_click(cx.listener(move |this, _, _, cx| {
                                                 this.search_discover_with_agent(
                                                     q_copy.clone(),
+                                                    true,
                                                     cx,
                                                 );
                                             }))

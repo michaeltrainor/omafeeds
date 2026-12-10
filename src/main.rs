@@ -6,7 +6,11 @@ use gpui::{
     App, Bounds, TitlebarOptions, WindowBounds, WindowOptions, prelude::*, px, size,
 };
 use gpui_platform::application;
-use omafeed::agent::{discover_agents, populate_category_with_agent, search_feeds_with_agent};
+use omafeed::agent::{
+    discover_agents, populate_category_with_agent, search_feeds_with_agent,
+    verify_catalog_entries_parallel,
+};
+use omafeed::catalog::fetch_community_directories;
 use omafeed::config::UserSettings;
 use omafeed::feeds::fetch_and_parse_feed;
 use omafeed::models::{NavTarget, PresentationMode};
@@ -32,6 +36,7 @@ fn main() -> ExitCode {
             "agents" => return cli_agents(&args[i + 1..]),
             "sync" => return cli_sync(&args[i + 1..]),
             "discover" => return cli_discover(&args[i + 1..]),
+            "sync-catalog" => return cli_sync_catalog(&args[i + 1..]),
             "fill-catalog" => return cli_fill_catalog(&args[i + 1..]),
             "export-opml" => return cli_export_opml(),
             "open" => {}
@@ -72,7 +77,8 @@ Usage:\n  \
   omafeed open                         Launch the desktop RSS reader\n  \
   omafeed agents [--json]              List detected Omarchy AI agents\n  \
   omafeed sync [--json]                Refresh all subscribed feeds headlessly\n  \
-  omafeed discover <topic> [--json]    Search for feeds using your Omarchy agent\n  \
+  omafeed discover <topic> [--json]    Search feeds (cache-first, then Omarchy agent)\n  \
+  omafeed sync-catalog [--json]        Cache 1,000+ feeds from free OPML directories\n  \
   omafeed fill-catalog <cat> [--json]  Populate a catalog category using your Omarchy agent\n  \
   omafeed export-opml                  Print subscriptions as OPML 2.0 XML\n  \
   omafeed --version                    Print version\n  \
@@ -166,19 +172,109 @@ fn cli_sync(args: &[String]) -> ExitCode {
     ExitCode::SUCCESS
 }
 
+fn cli_sync_catalog(args: &[String]) -> ExitCode {
+    let as_json = args.iter().any(|a| a == "--json");
+    let db = match Storage::open_default() {
+        Ok(db) => db,
+        Err(e) => {
+            eprintln!("error: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let _ = db.seed_defaults_if_first_run();
+    let (entries, ok_sources, fail_sources) = fetch_community_directories();
+    let total_fetched = entries.len();
+    let inserted = db.upsert_catalog_entries(&entries).unwrap_or(0);
+    let catalog_total = db.list_catalog(None, "").map(|v| v.len()).unwrap_or(0);
+
+    if as_json {
+        println!(
+            "{}",
+            serde_json::json!({
+                "sources_ok": ok_sources,
+                "sources_failed": fail_sources,
+                "fetched": total_fetched,
+                "inserted": inserted,
+                "catalog_total": catalog_total,
+            })
+        );
+    } else {
+        println!(
+            "Synced {ok_sources} free OPML directories ({fail_sources} failed): {total_fetched} feeds fetched, {inserted} new ({catalog_total} total in catalog)"
+        );
+    }
+    if ok_sources == 0 {
+        ExitCode::FAILURE
+    } else {
+        ExitCode::SUCCESS
+    }
+}
+
 fn cli_discover(args: &[String]) -> ExitCode {
     let as_json = args.iter().any(|a| a == "--json");
+    let force_agent = args.iter().any(|a| a == "--force-agent");
     let topic: Vec<&str> = args
         .iter()
-        .filter(|a| *a != "--json")
+        .filter(|a| *a != "--json" && *a != "--force-agent")
         .map(String::as_str)
         .collect();
     let query = topic.join(" ");
     if query.is_empty() {
-        eprintln!("Usage: omafeed discover <topic> [--json]");
+        eprintln!("Usage: omafeed discover <topic> [--json] [--force-agent]");
         return ExitCode::from(2);
     }
     let settings = UserSettings::load();
+
+    // Cache-first lookup: verify matching local directory feeds before invoking Grok.
+    if !force_agent
+        && let Ok(db) = Storage::open_default()
+        && let Ok(cached) = db.list_catalog(None, &query)
+        && cached.len() >= 3
+    {
+        let candidates: Vec<_> = cached.into_iter().take(8).collect();
+        let (live, dead) = if settings.auto_verify_agent_feeds {
+            verify_catalog_entries_parallel(candidates)
+        } else {
+            (candidates, Vec::new())
+        };
+        if !dead.is_empty() {
+            let _ = db.delete_catalog_urls(&dead);
+        }
+        if !live.is_empty() {
+            let _ = db.upsert_catalog_entries(&live);
+        }
+        if live.len() >= 3 {
+            let top: Vec<_> = live.into_iter().take(6).collect();
+            if as_json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "agent": "cache",
+                        "dead_pruned": dead.len(),
+                        "feeds": top,
+                    }))
+                    .unwrap_or_default()
+                );
+            } else {
+                println!(
+                    "Found {} live feeds in local catalog cache (0 AI tokens, {} dead pruned):",
+                    top.len(),
+                    dead.len()
+                );
+                for e in top {
+                    println!(
+                        "- {} [{}] ({}) {}",
+                        e.title,
+                        e.category,
+                        if e.verified { "verified" } else { "unverified" },
+                        e.url
+                    );
+                }
+            }
+            return ExitCode::SUCCESS;
+        }
+    }
+
     match search_feeds_with_agent(&settings, &query, 6) {
         Ok((agent_id, entries)) => {
             if let Ok(db) = Storage::open_default() {

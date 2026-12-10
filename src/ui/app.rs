@@ -10,15 +10,15 @@ use gpui::{
 
 use crate::agent::{
     discover_agents, populate_category_with_agent, resolve_active_agent, run_article_ai_action,
-    run_daily_digest, search_feeds_with_agent,
+    run_daily_digest, search_feeds_with_agent, verify_catalog_entries_parallel,
 };
-use crate::catalog::all_catalog_categories;
+use crate::catalog::{all_catalog_categories, fetch_community_directories};
 use crate::config::UserSettings;
 use crate::feeds::{discover_and_fetch_feed, fetch_and_parse_feed};
 use crate::images::{cached_path_for, fetch_image_cached};
 use crate::models::{
-    AgentInfo, AiActionKind, Article, CatalogEntry, DigestRecord, Feed, NavTarget,
-    PresentationMode, SmartCounts, SortOrder,
+    AgentInfo, AiActionKind, Article, CatalogEntry, DailyBriefEdition, DigestRecord, Feed,
+    NavTarget, PresentationMode, SmartCounts, SortOrder,
 };
 use crate::storage::Storage;
 use crate::theme::{OmarchyTheme, spawn_theme_watcher};
@@ -142,6 +142,9 @@ pub struct OmafeedApp {
     pub digests: Vec<DigestRecord>,
     pub selected_digest_id: Option<i64>,
     pub digest_busy: bool,
+    pub show_digest_history: bool,
+    pub show_breaking_wire: bool,
+    pub breaking_articles: Vec<Article>,
 
     // Cached local image paths (None = fetch in flight / unavailable)
     pub image_paths: HashMap<String, Option<PathBuf>>,
@@ -170,6 +173,7 @@ pub struct OmafeedApp {
     pub discover_scroll: ScrollHandle,
     pub discover_cats_scroll: ScrollHandle,
     pub digest_scroll: ScrollHandle,
+    pub breaking_wire_scroll: ScrollHandle,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -250,7 +254,7 @@ impl OmafeedApp {
                 TextInputEvent::Submit(q) => {
                     let trimmed = q.trim().to_string();
                     if !trimmed.is_empty() {
-                        this.search_discover_with_agent(trimmed, cx);
+                        this.search_discover_with_agent(trimmed, false, cx);
                     }
                 }
                 TextInputEvent::Escape => {
@@ -321,7 +325,7 @@ impl OmafeedApp {
             unread_only: settings.unread_only_default,
             settings,
             agents,
-            nav: opts.initial_nav.unwrap_or(NavTarget::AllArticles),
+            nav: opts.initial_nav.unwrap_or(NavTarget::AiBriefing),
             search_query: String::new(),
             feeds: Vec::new(),
             collapsed_categories: HashSet::new(),
@@ -342,6 +346,9 @@ impl OmafeedApp {
             digests: Vec::new(),
             selected_digest_id: None,
             digest_busy: false,
+            show_digest_history: false,
+            show_breaking_wire: true,
+            breaking_articles: Vec::new(),
             image_paths: HashMap::new(),
             active_modal: opts.initial_modal,
             settings_tab: SettingsTab::Agents,
@@ -362,6 +369,7 @@ impl OmafeedApp {
             discover_scroll: ScrollHandle::new(),
             discover_cats_scroll: ScrollHandle::new(),
             digest_scroll: ScrollHandle::new(),
+            breaking_wire_scroll: ScrollHandle::new(),
         };
 
         app.reload_all_from_db(cx);
@@ -371,6 +379,8 @@ impl OmafeedApp {
         // Fetch starter feeds automatically on first launch or if database has no articles yet.
         if first_run || app.counts.all == 0 {
             app.refresh_all_feeds(cx);
+        } else {
+            app.maybe_auto_refresh_briefing(cx);
         }
 
         app
@@ -473,6 +483,9 @@ impl OmafeedApp {
             if self.selected_digest_id.is_none() {
                 self.selected_digest_id = self.digests.first().map(|d| d.id);
             }
+            self.breaking_articles = db
+                .query_articles(&NavTarget::AllArticles, false, "", SortOrder::NewestFirst, 30)
+                .unwrap_or_default();
         }
         self.reload_articles(cx);
         self.reload_catalog(cx);
@@ -533,6 +546,30 @@ impl OmafeedApp {
         let mut to_fetch = Vec::new();
         for article in self.articles.iter().take(40) {
             if let Some(url) = &article.image_url {
+                if self.image_paths.contains_key(url) {
+                    continue;
+                }
+                if let Some(cached) = cached_path_for(url) {
+                    self.image_paths.insert(url.clone(), Some(cached));
+                } else {
+                    self.image_paths.insert(url.clone(), None);
+                    to_fetch.push(url.clone());
+                }
+            }
+        }
+        // Also prefetch hero/top-story images for the currently selected Daily Brief edition.
+        if let Some(digest) = self
+            .selected_digest_id
+            .and_then(|id| self.digests.iter().find(|d| d.id == id))
+            .or_else(|| self.digests.first())
+            && let Some(edition) = DailyBriefEdition::from_digest_content(&digest.content)
+        {
+            let brief_urls = edition
+                .lead_story
+                .iter()
+                .chain(edition.top_stories.iter())
+                .filter_map(|s| s.image_url.as_ref());
+            for url in brief_urls {
                 if self.image_paths.contains_key(url) {
                     continue;
                 }
@@ -642,6 +679,14 @@ impl OmafeedApp {
         }
     }
 
+    pub fn open_article_in_reader(&mut self, article_id: i64, cx: &mut Context<Self>) {
+        self.nav = NavTarget::AllArticles;
+        self.unread_only = false;
+        self.search_query.clear();
+        self.reload_articles(cx);
+        self.select_article(article_id, cx);
+    }
+
     pub fn open_article_in_browser(&mut self, url: &str, cx: &mut Context<Self>) {
         if let Err(err) = open::that(url) {
             self.error_message = Some(format!("Could not open browser: {err}"));
@@ -734,6 +779,11 @@ impl OmafeedApp {
                     )
                 });
                 app.reload_all_from_db(cx);
+                if new_articles > 0 && app.nav == NavTarget::AiBriefing {
+                    app.generate_daily_briefing(cx);
+                } else {
+                    app.maybe_auto_refresh_briefing(cx);
+                }
             });
         })
         .detach();
@@ -970,6 +1020,28 @@ impl OmafeedApp {
         .detach();
     }
 
+    pub fn should_auto_refresh_briefing(&self) -> bool {
+        if self.digest_busy
+            || self.counts.all == 0
+            || resolve_active_agent(&self.settings).is_err()
+        {
+            return false;
+        }
+        let Some(latest) = self.digests.first() else {
+            return true;
+        };
+        if DailyBriefEdition::from_digest_content(&latest.content).is_none() {
+            return true;
+        }
+        chrono::Utc::now().signed_duration_since(latest.created_at) >= chrono::Duration::hours(2)
+    }
+
+    pub fn maybe_auto_refresh_briefing(&mut self, cx: &mut Context<Self>) {
+        if self.should_auto_refresh_briefing() {
+            self.generate_daily_briefing(cx);
+        }
+    }
+
     pub fn generate_daily_briefing(&mut self, cx: &mut Context<Self>) {
         if self.digest_busy {
             return;
@@ -978,12 +1050,12 @@ impl OmafeedApp {
         let storage = self.storage.clone();
         let articles = if let Ok(db) = self.storage.lock() {
             let unread = db
-                .query_articles(&NavTarget::Unread, true, "", SortOrder::NewestFirst, 25)
+                .query_articles(&NavTarget::Unread, true, "", SortOrder::NewestFirst, 50)
                 .unwrap_or_default();
-            if unread.len() >= 3 {
+            if unread.len() >= 8 {
                 unread
             } else {
-                db.query_articles(&NavTarget::AllArticles, false, "", SortOrder::NewestFirst, 25)
+                db.query_articles(&NavTarget::AllArticles, false, "", SortOrder::NewestFirst, 50)
                     .unwrap_or_default()
             }
         } else {
@@ -1000,7 +1072,7 @@ impl OmafeedApp {
         self.digest_busy = true;
         self.error_message = None;
         self.status_message = Some(format!(
-            "Building AI Daily Briefing with {}…",
+            "Curating deduplicated Daily Brief with {}…",
             self.active_agent_label()
         ));
         cx.notify();
@@ -1011,7 +1083,7 @@ impl OmafeedApp {
                 .spawn(async move {
                     let (agent_id, text) = run_daily_digest(&settings, &articles)?;
                     let title = format!(
-                        "Daily Briefing · {}",
+                        "Edition · {}",
                         chrono::Local::now().format("%b %d, %H:%M")
                     );
                     let db = storage
@@ -1043,15 +1115,12 @@ impl OmafeedApp {
         .detach();
     }
 
-    pub fn search_discover_with_agent(&mut self, query: String, cx: &mut Context<Self>) {
+    pub fn sync_community_directories(&mut self, cx: &mut Context<Self>) {
         if self.discover_busy.is_some() {
             return;
         }
-        let settings = self.settings.clone();
         let storage = self.storage.clone();
-        let agent_label = self.active_agent_label();
-
-        self.discover_busy = Some(format!("Searching feeds for \"{query}\" with {agent_label}…"));
+        self.discover_busy = Some("Syncing free community OPML directories into local cache…".into());
         self.error_message = None;
         cx.notify();
 
@@ -1059,23 +1128,128 @@ impl OmafeedApp {
             let result = cx
                 .background_executor()
                 .spawn(async move {
+                    let (entries, ok_sources, fail_sources) = fetch_community_directories();
+                    let total_fetched = entries.len();
+                    let inserted = if let Ok(db) = storage.lock() {
+                        db.upsert_catalog_entries(&entries).unwrap_or(0)
+                    } else {
+                        0
+                    };
+                    (total_fetched, inserted, ok_sources, fail_sources)
+                })
+                .await;
+
+            let _ = this.update(cx, |app, cx| {
+                app.discover_busy = None;
+                let (total_fetched, inserted, ok_sources, fail_sources) = result;
+                if ok_sources == 0 {
+                    app.error_message = Some(
+                        "Could not reach community OPML directories. Check your internet connection."
+                            .into(),
+                    );
+                } else {
+                    app.status_message = Some(format!(
+                        "Cached {total_fetched} directory feeds ({inserted} new) from {ok_sources} free OPML lists{}",
+                        if fail_sources > 0 {
+                            format!(" ({fail_sources} unreachable)")
+                        } else {
+                            String::new()
+                        }
+                    ));
+                }
+                app.reload_catalog(cx);
+            });
+        })
+        .detach();
+    }
+
+    pub fn search_discover_with_agent(
+        &mut self,
+        query: String,
+        force_agent: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if self.discover_busy.is_some() {
+            return;
+        }
+        let settings = self.settings.clone();
+        let storage = self.storage.clone();
+        let agent_label = self.active_agent_label();
+
+        self.discover_busy = Some(if force_agent {
+            format!("Searching feeds for \"{query}\" with {agent_label}…")
+        } else {
+            format!("Checking local directory cache & verifying feeds for \"{query}\"…")
+        });
+        self.error_message = None;
+        cx.notify();
+
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    // Cache-first: verify matching local directory entries concurrently before spending AI tokens.
+                    if !force_agent
+                        && let Ok(cached) = storage
+                            .lock()
+                            .ok()
+                            .map(|db| db.list_catalog(None, &query))
+                            .transpose()
+                            .map(|opt| opt.unwrap_or_default())
+                        && cached.len() >= 3
+                    {
+                        let candidates: Vec<CatalogEntry> = cached.into_iter().take(8).collect();
+                        let (live, dead) = if settings.auto_verify_agent_feeds {
+                            verify_catalog_entries_parallel(candidates)
+                        } else {
+                            (candidates, Vec::new())
+                        };
+                        if let Ok(db) = storage.lock() {
+                            if !dead.is_empty() {
+                                let _ = db.delete_catalog_urls(&dead);
+                            }
+                            if !live.is_empty() {
+                                let _ = db.upsert_catalog_entries(&live);
+                            }
+                        }
+                        if live.len() >= 3 {
+                            return Ok::<(String, Vec<CatalogEntry>, usize), anyhow::Error>((
+                                "cache".into(),
+                                live.into_iter().take(6).collect(),
+                                dead.len(),
+                            ));
+                        }
+                    }
+
                     let (agent_id, entries) = search_feeds_with_agent(&settings, &query, 6)?;
                     if let Ok(db) = storage.lock() {
                         let _ = db.upsert_catalog_entries(&entries);
                     }
-                    Ok::<(String, Vec<CatalogEntry>), anyhow::Error>((agent_id, entries))
+                    Ok::<(String, Vec<CatalogEntry>, usize), anyhow::Error>((agent_id, entries, 0))
                 })
                 .await;
 
             let _ = this.update(cx, |app, cx| {
                 app.discover_busy = None;
                 match result {
-                    Ok((agent_id, entries)) => {
+                    Ok((source_id, entries, dead_pruned)) => {
                         let count = entries.len();
                         app.agent_search_results = entries;
-                        app.status_message = Some(format!(
-                            "Found {count} feeds with Omarchy agent {agent_id} and added them to your catalog"
-                        ));
+                        app.status_message = Some(if source_id == "cache" {
+                            if dead_pruned > 0 {
+                                format!(
+                                    "Found {count} live feeds from local directory cache (0 AI tokens · {dead_pruned} dead links pruned)"
+                                )
+                            } else {
+                                format!(
+                                    "Found {count} live feeds from local directory cache (0 AI tokens used)"
+                                )
+                            }
+                        } else {
+                            format!(
+                                "Found {count} live feeds with {source_id} and cached them in your catalog"
+                            )
+                        });
                         app.reload_catalog(cx);
                     }
                     Err(err) => {
