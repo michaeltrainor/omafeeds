@@ -20,6 +20,9 @@ use crate::models::{
     AgentInfo, AiActionKind, Article, CatalogEntry, DailyBriefEdition, DigestRecord, Feed,
     NavTarget, PresentationMode, SmartCounts, SortOrder,
 };
+use crate::signals::{
+    add_rule, dispatch_watchlist_notifications, matched_watchlist_topics, remove_rule,
+};
 use crate::storage::Storage;
 use crate::theme::{OmarchyTheme, spawn_theme_watcher};
 use crate::ui::text_input::{TextInput, TextInputEvent, bind_text_input_keys};
@@ -102,6 +105,7 @@ pub enum ActiveModal {
 pub enum SettingsTab {
     Agents,
     Reading,
+    Signals,
     Data,
     Appearance,
 }
@@ -165,6 +169,8 @@ pub struct OmafeedApp {
     pub add_feed_category_input: Entity<TextInput>,
     pub custom_agent_input: Entity<TextInput>,
     pub opml_path_input: Entity<TextInput>,
+    pub mute_keyword_input: Entity<TextInput>,
+    pub watchlist_topic_input: Entity<TextInput>,
 
     // Scroll handles
     pub sidebar_scroll: ScrollHandle,
@@ -174,6 +180,7 @@ pub struct OmafeedApp {
     pub discover_cats_scroll: ScrollHandle,
     pub digest_scroll: ScrollHandle,
     pub breaking_wire_scroll: ScrollHandle,
+    pub settings_scroll: ScrollHandle,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -212,6 +219,8 @@ impl OmafeedApp {
         let add_feed_category_input = make_input("Category (e.g. Tech & Engineering)", cx);
         let custom_agent_input = make_input("e.g. my-agent --prompt {prompt}", cx);
         let opml_path_input = make_input("~/Downloads/subscriptions.opml", cx);
+        let mute_keyword_input = make_input("Add keyword or phrase to mute (Enter)…", cx);
+        let watchlist_topic_input = make_input("Add topic to watch & highlight (Enter)…", cx);
 
         if !settings.custom_agent_command.is_empty() {
             let cmd = settings.custom_agent_command.clone();
@@ -313,6 +322,22 @@ impl OmafeedApp {
         })
         .detach();
 
+        cx.subscribe_in(&mute_keyword_input, window, |this, _, event, window, cx| {
+            if let TextInputEvent::Submit(val) = event {
+                this.add_mute_keyword(val, cx);
+                this.mute_keyword_input.update(cx, |i, cx| i.clear(window, cx));
+            }
+        })
+        .detach();
+
+        cx.subscribe_in(&watchlist_topic_input, window, |this, _, event, window, cx| {
+            if let TextInputEvent::Submit(val) = event {
+                this.add_watchlist_topic(val, cx);
+                this.watchlist_topic_input.update(cx, |i, cx| i.clear(window, cx));
+            }
+        })
+        .detach();
+
         let focus_handle = cx.focus_handle();
         focus_handle.focus(window, cx);
 
@@ -363,6 +388,8 @@ impl OmafeedApp {
             add_feed_category_input,
             custom_agent_input,
             opml_path_input,
+            mute_keyword_input,
+            watchlist_topic_input,
             sidebar_scroll: ScrollHandle::new(),
             list_scroll: ScrollHandle::new(),
             reader_scroll: ScrollHandle::new(),
@@ -370,6 +397,7 @@ impl OmafeedApp {
             discover_cats_scroll: ScrollHandle::new(),
             digest_scroll: ScrollHandle::new(),
             breaking_wire_scroll: ScrollHandle::new(),
+            settings_scroll: ScrollHandle::new(),
         };
 
         app.reload_all_from_db(cx);
@@ -408,6 +436,8 @@ impl OmafeedApp {
             &self.add_feed_category_input,
             &self.custom_agent_input,
             &self.opml_path_input,
+            &self.mute_keyword_input,
+            &self.watchlist_topic_input,
         ] {
             inp.update(cx, |input, cx| {
                 input.apply_theme(&t);
@@ -475,16 +505,24 @@ impl OmafeedApp {
     }
 
     pub fn reload_all_from_db(&mut self, cx: &mut Context<Self>) {
+        let muted = &self.settings.mute_keywords;
         if let Ok(db) = self.storage.lock() {
-            self.feeds = db.list_feeds().unwrap_or_default();
-            self.counts = db.smart_counts().unwrap_or_default();
+            self.feeds = db.list_feeds_filtered(muted).unwrap_or_default();
+            self.counts = db.smart_counts_filtered(muted).unwrap_or_default();
             self.subscribed_urls = db.subscribed_urls().unwrap_or_default();
             self.digests = db.list_digests(15).unwrap_or_default();
             if self.selected_digest_id.is_none() {
                 self.selected_digest_id = self.digests.first().map(|d| d.id);
             }
             self.breaking_articles = db
-                .query_articles(&NavTarget::AllArticles, false, "", SortOrder::NewestFirst, 30)
+                .query_articles_filtered(
+                    &NavTarget::AllArticles,
+                    false,
+                    "",
+                    muted,
+                    SortOrder::NewestFirst,
+                    30,
+                )
                 .unwrap_or_default();
         }
         self.reload_articles(cx);
@@ -492,18 +530,20 @@ impl OmafeedApp {
     }
 
     pub fn reload_articles(&mut self, cx: &mut Context<Self>) {
+        let muted = &self.settings.mute_keywords;
         if let Ok(db) = self.storage.lock() {
             self.articles = db
-                .query_articles(
+                .query_articles_filtered(
                     &self.nav,
                     self.unread_only,
                     &self.search_query,
+                    muted,
                     self.sort_order,
                     250,
                 )
                 .unwrap_or_default();
-            self.counts = db.smart_counts().unwrap_or_default();
-            self.feeds = db.list_feeds().unwrap_or_default();
+            self.counts = db.smart_counts_filtered(muted).unwrap_or_default();
+            self.feeds = db.list_feeds_filtered(muted).unwrap_or_default();
         }
 
         // Preserve selection if still visible; in split views pick the first article automatically.
@@ -633,10 +673,11 @@ impl OmafeedApp {
             && !self.articles[idx].is_read
         {
             self.articles[idx].is_read = true;
+            let muted = &self.settings.mute_keywords;
             if let Ok(db) = self.storage.lock() {
                 let _ = db.set_article_read(article_id, true);
-                self.counts = db.smart_counts().unwrap_or_default();
-                self.feeds = db.list_feeds().unwrap_or_default();
+                self.counts = db.smart_counts_filtered(muted).unwrap_or_default();
+                self.feeds = db.list_feeds_filtered(muted).unwrap_or_default();
             }
         }
         cx.notify();
@@ -646,35 +687,82 @@ impl OmafeedApp {
         if let Some(idx) = self.articles.iter().position(|a| a.id == article_id) {
             let next = !self.articles[idx].is_read;
             self.articles[idx].is_read = next;
+            let muted = &self.settings.mute_keywords;
             if let Ok(db) = self.storage.lock() {
                 let _ = db.set_article_read(article_id, next);
-                self.counts = db.smart_counts().unwrap_or_default();
-                self.feeds = db.list_feeds().unwrap_or_default();
+                self.counts = db.smart_counts_filtered(muted).unwrap_or_default();
+                self.feeds = db.list_feeds_filtered(muted).unwrap_or_default();
             }
             cx.notify();
         }
     }
 
     pub fn toggle_star_for(&mut self, article_id: i64, cx: &mut Context<Self>) {
+        let muted = &self.settings.mute_keywords;
         if let Ok(db) = self.storage.lock()
             && let Ok(starred) = db.toggle_article_starred(article_id)
         {
             if let Some(a) = self.articles.iter_mut().find(|a| a.id == article_id) {
                 a.is_starred = starred;
             }
-            self.counts = db.smart_counts().unwrap_or_default();
+            self.counts = db.smart_counts_filtered(muted).unwrap_or_default();
             cx.notify();
         }
     }
 
     pub fn toggle_read_later_for(&mut self, article_id: i64, cx: &mut Context<Self>) {
+        let muted = &self.settings.mute_keywords;
         if let Ok(db) = self.storage.lock()
             && let Ok(saved) = db.toggle_article_read_later(article_id)
         {
             if let Some(a) = self.articles.iter_mut().find(|a| a.id == article_id) {
                 a.is_read_later = saved;
             }
-            self.counts = db.smart_counts().unwrap_or_default();
+            self.counts = db.smart_counts_filtered(muted).unwrap_or_default();
+            cx.notify();
+        }
+    }
+
+    pub fn add_mute_keyword(&mut self, raw: &str, cx: &mut Context<Self>) {
+        if add_rule(&mut self.settings.mute_keywords, raw) {
+            let _ = self.settings.save();
+            self.reload_all_from_db(cx);
+        }
+    }
+
+    pub fn remove_mute_keyword(&mut self, keyword: &str, cx: &mut Context<Self>) {
+        if remove_rule(&mut self.settings.mute_keywords, keyword) {
+            let _ = self.settings.save();
+            self.reload_all_from_db(cx);
+        }
+    }
+
+    pub fn clear_mute_keywords(&mut self, cx: &mut Context<Self>) {
+        if !self.settings.mute_keywords.is_empty() {
+            self.settings.mute_keywords.clear();
+            let _ = self.settings.save();
+            self.reload_all_from_db(cx);
+        }
+    }
+
+    pub fn add_watchlist_topic(&mut self, raw: &str, cx: &mut Context<Self>) {
+        if add_rule(&mut self.settings.watchlist_topics, raw) {
+            let _ = self.settings.save();
+            cx.notify();
+        }
+    }
+
+    pub fn remove_watchlist_topic(&mut self, topic: &str, cx: &mut Context<Self>) {
+        if remove_rule(&mut self.settings.watchlist_topics, topic) {
+            let _ = self.settings.save();
+            cx.notify();
+        }
+    }
+
+    pub fn clear_watchlist_topics(&mut self, cx: &mut Context<Self>) {
+        if !self.settings.watchlist_topics.is_empty() {
+            self.settings.watchlist_topics.clear();
+            let _ = self.settings.save();
             cx.notify();
         }
     }
@@ -731,11 +819,16 @@ impl OmafeedApp {
         cx.notify();
 
         let storage = self.storage.clone();
+        let mute_keywords = self.settings.mute_keywords.clone();
+        let watchlist_topics = self.settings.watchlist_topics.clone();
+        let notify_watchlist = self.settings.notify_watchlist_on_sync;
+        let had_articles_before = self.counts.all > 0;
         cx.spawn(async move |this, cx| {
             let summary = cx
                 .background_executor()
                 .spawn(async move {
                     let mut new_articles = 0usize;
+                    let mut new_article_ids = Vec::new();
                     let mut failures = 0usize;
                     let total = feeds_snapshot.len();
 
@@ -750,9 +843,11 @@ impl OmafeedApp {
                                         Some(&fetched.description),
                                         fetched.icon_url.as_deref(),
                                     );
-                                    if let Ok(added) = db.upsert_articles(feed.id, &fetched.articles)
+                                    if let Ok(ids) =
+                                        db.upsert_articles_returning_new_ids(feed.id, &fetched.articles)
                                     {
-                                        new_articles += added;
+                                        new_articles += ids.len();
+                                        new_article_ids.extend(ids);
                                     }
                                 }
                             }
@@ -764,18 +859,52 @@ impl OmafeedApp {
                             }
                         }
                     }
-                    (total, new_articles, failures)
+
+                    let mut watchlist_hits = 0usize;
+                    if !new_article_ids.is_empty() && !watchlist_topics.is_empty() {
+                        let newly_added = storage
+                            .lock()
+                            .ok()
+                            .and_then(|db| db.get_articles_by_ids(&new_article_ids).ok())
+                            .unwrap_or_default();
+                        let matched: Vec<(&Article, Vec<String>)> = newly_added
+                            .iter()
+                            .filter_map(|article| {
+                                let topics = matched_watchlist_topics(
+                                    article,
+                                    &watchlist_topics,
+                                    &mute_keywords,
+                                );
+                                if topics.is_empty() {
+                                    None
+                                } else {
+                                    Some((article, topics))
+                                }
+                            })
+                            .collect();
+                        watchlist_hits = matched.len();
+                        if had_articles_before && notify_watchlist && !matched.is_empty() {
+                            dispatch_watchlist_notifications(&matched);
+                        }
+                    }
+
+                    (total, new_articles, failures, watchlist_hits)
                 })
                 .await;
 
             let _ = this.update(cx, |app, cx| {
                 app.refreshing = false;
-                let (total, new_articles, failures) = summary;
+                let (total, new_articles, failures, watchlist_hits) = summary;
+                let watch_note = if watchlist_hits > 0 {
+                    format!(" · ★ {watchlist_hits} watchlist")
+                } else {
+                    String::new()
+                };
                 app.status_message = Some(if failures == 0 {
-                    format!("Synced {total} feeds · {new_articles} new articles")
+                    format!("Synced {total} feeds · {new_articles} new articles{watch_note}")
                 } else {
                     format!(
-                        "Synced {total} feeds · {new_articles} new · {failures} failed"
+                        "Synced {total} feeds · {new_articles} new · {failures} failed{watch_note}"
                     )
                 });
                 app.reload_all_from_db(cx);
@@ -1048,15 +1177,30 @@ impl OmafeedApp {
         }
         let settings = self.settings.clone();
         let storage = self.storage.clone();
+        let muted = &self.settings.mute_keywords;
         let articles = if let Ok(db) = self.storage.lock() {
             let unread = db
-                .query_articles(&NavTarget::Unread, true, "", SortOrder::NewestFirst, 50)
+                .query_articles_filtered(
+                    &NavTarget::Unread,
+                    true,
+                    "",
+                    muted,
+                    SortOrder::NewestFirst,
+                    50,
+                )
                 .unwrap_or_default();
             if unread.len() >= 8 {
                 unread
             } else {
-                db.query_articles(&NavTarget::AllArticles, false, "", SortOrder::NewestFirst, 50)
-                    .unwrap_or_default()
+                db.query_articles_filtered(
+                    &NavTarget::AllArticles,
+                    false,
+                    "",
+                    muted,
+                    SortOrder::NewestFirst,
+                    50,
+                )
+                .unwrap_or_default()
             }
         } else {
             Vec::new()

@@ -22,6 +22,12 @@ pub struct UserSettings {
     pub catalog_feeds_per_category: usize,
     pub auto_verify_agent_feeds: bool,
     pub show_ai_sidebar_hints: bool,
+    #[serde(default)]
+    pub mute_keywords: Vec<String>,
+    #[serde(default)]
+    pub watchlist_topics: Vec<String>,
+    #[serde(default)]
+    pub notify_watchlist_on_sync: bool,
 }
 
 impl Default for UserSettings {
@@ -40,6 +46,9 @@ impl Default for UserSettings {
             catalog_feeds_per_category: 6,
             auto_verify_agent_feeds: true,
             show_ai_sidebar_hints: true,
+            mute_keywords: Vec::new(),
+            watchlist_topics: Vec::new(),
+            notify_watchlist_on_sync: false,
         }
     }
 }

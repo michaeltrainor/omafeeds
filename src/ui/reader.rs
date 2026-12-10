@@ -4,6 +4,7 @@ use crate::feeds::parse_content_blocks;
 use crate::models::{
     AiActionKind, BriefCoverage, BriefStory, ContentBlock, DailyBriefEdition, PresentationMode,
 };
+use crate::signals::{filter_daily_brief_edition, matched_watchlist_topics};
 use crate::ui::app::OmafeedApp;
 
 impl OmafeedApp {
@@ -696,7 +697,9 @@ impl OmafeedApp {
 
         let content_pane = if let Some(digest) = selected_digest {
             if let Some(edition) = DailyBriefEdition::from_digest_content(&digest.content) {
-                self.render_news_front_page(digest, &edition, cx)
+                let filtered =
+                    filter_daily_brief_edition(&edition, &self.settings.mute_keywords);
+                self.render_news_front_page(digest, &filtered, cx)
                     .into_any_element()
             } else {
                 // Graceful fallback for legacy plain-text digests.
@@ -1001,6 +1004,12 @@ impl OmafeedApp {
                 let art_id = article.id;
                 let unread = !article.is_read;
                 let t_a = t.clone();
+                let watch_hits = matched_watchlist_topics(
+                    article,
+                    &self.settings.watchlist_topics,
+                    &self.settings.mute_keywords,
+                );
+                let is_watched = !watch_hits.is_empty();
                 items_col = items_col.child(
                     div()
                         .id(("wire-item", art_id as usize))
@@ -1012,6 +1021,11 @@ impl OmafeedApp {
                         .py_2p5()
                         .border_b_1()
                         .border_color(t_a.border_subtle)
+                        .when(is_watched, |el| {
+                            el.bg(t_a.yellow.opacity(0.09))
+                                .border_l_2()
+                                .border_color(t_a.yellow)
+                        })
                         .hover(|s| s.bg(t_a.surface_hover))
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.open_article_in_reader(art_id, cx);
@@ -1035,7 +1049,7 @@ impl OmafeedApp {
                                                     .h(px(6.0))
                                                     .flex_shrink_0()
                                                     .rounded(px(3.0))
-                                                    .bg(t_a.red),
+                                                    .bg(if is_watched { t_a.yellow } else { t_a.red }),
                                             )
                                         })
                                         .child(
@@ -1071,6 +1085,31 @@ impl OmafeedApp {
                                 .text_color(if unread { t_a.fg_bright } else { t_a.fg })
                                 .child(article.title.clone()),
                         )
+                        .when(is_watched, |el| {
+                            let mut badges = div().flex().flex_wrap().items_center().gap_1();
+                            for topic in watch_hits.iter().take(2) {
+                                badges = badges.child(
+                                    div()
+                                        .px_1p5()
+                                        .py_0p5()
+                                        .rounded(t_a.small_radius())
+                                        .bg(t_a.yellow.opacity(0.18))
+                                        .text_xs()
+                                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                                        .text_color(t_a.yellow)
+                                        .child(format!("★ {topic}")),
+                                );
+                            }
+                            if watch_hits.len() > 2 {
+                                badges = badges.child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(t_a.yellow)
+                                        .child(format!("+{}", watch_hits.len() - 2)),
+                                );
+                            }
+                            el.child(badges)
+                        })
                         .when(!article.feed_category.is_empty(), |el| {
                             el.child(
                                 div()

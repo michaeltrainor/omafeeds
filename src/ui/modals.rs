@@ -208,6 +208,7 @@ impl OmafeedApp {
         let body = match self.settings_tab {
             SettingsTab::Agents => self.render_settings_agents_tab(cx).into_any_element(),
             SettingsTab::Reading => self.render_settings_reading_tab(cx).into_any_element(),
+            SettingsTab::Signals => self.render_settings_signals_tab(cx).into_any_element(),
             SettingsTab::Data => self.render_settings_data_tab(cx).into_any_element(),
             SettingsTab::Appearance => self.render_settings_appearance_tab().into_any_element(),
         };
@@ -262,10 +263,19 @@ impl OmafeedApp {
                     .border_color(t.border_subtle)
                     .child(tab_btn(SettingsTab::Agents, "✦ Omarchy Agents", cx))
                     .child(tab_btn(SettingsTab::Reading, "Reading & Sync", cx))
+                    .child(tab_btn(SettingsTab::Signals, "Signal Control", cx))
                     .child(tab_btn(SettingsTab::Data, "OPML & Data", cx))
                     .child(tab_btn(SettingsTab::Appearance, "Omarchy Theme", cx)),
             )
-            .child(body)
+            .child(
+                div()
+                    .id("settings-body-scroll")
+                    .flex_1()
+                    .min_h(px(0.0))
+                    .overflow_y_scroll()
+                    .track_scroll(&self.settings_scroll)
+                    .child(body),
+            )
     }
 
     fn render_settings_agents_tab(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -713,6 +723,317 @@ impl OmafeedApp {
                                 cx.notify();
                             }))
                             .child(if self.settings.show_thumbnails { "On" } else { "Off" }),
+                    ),
+            )
+    }
+
+    fn render_settings_signals_tab(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let t = self.theme.clone();
+
+        let mut mute_chips = div().flex().flex_wrap().gap_1p5();
+        if self.settings.mute_keywords.is_empty() {
+            mute_chips = mute_chips.child(
+                div()
+                    .text_xs()
+                    .text_color(t.fg_subtle)
+                    .child("No muted keywords yet. Example: sponsored, crypto, clickbait"),
+            );
+        } else {
+            for (idx, kw) in self.settings.mute_keywords.iter().enumerate() {
+                let kw_remove = kw.clone();
+                let t_c = t.clone();
+                mute_chips = mute_chips.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_1()
+                        .px_2()
+                        .py_0p5()
+                        .rounded(t_c.small_radius())
+                        .bg(t_c.red.opacity(0.12))
+                        .border_1()
+                        .border_color(t_c.red.opacity(0.35))
+                        .text_xs()
+                        .text_color(t_c.fg_bright)
+                        .child(kw.clone())
+                        .child(
+                            div()
+                                .id(("remove-mute", idx))
+                                .cursor_pointer()
+                                .px_0p5()
+                                .text_color(t_c.red)
+                                .hover(|s| s.opacity(0.75))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.remove_mute_keyword(&kw_remove, cx);
+                                }))
+                                .child("×"),
+                        ),
+                );
+            }
+        }
+
+        let mut watch_chips = div().flex().flex_wrap().gap_1p5();
+        if self.settings.watchlist_topics.is_empty() {
+            watch_chips = watch_chips.child(
+                div()
+                    .text_xs()
+                    .text_color(t.fg_subtle)
+                    .child("No watchlist topics yet. Example: Rust, Hyprland, AI, Linux"),
+            );
+        } else {
+            for (idx, topic) in self.settings.watchlist_topics.iter().enumerate() {
+                let topic_remove = topic.clone();
+                let t_c = t.clone();
+                watch_chips = watch_chips.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_1()
+                        .px_2()
+                        .py_0p5()
+                        .rounded(t_c.small_radius())
+                        .bg(t_c.yellow.opacity(0.14))
+                        .border_1()
+                        .border_color(t_c.yellow.opacity(0.4))
+                        .text_xs()
+                        .text_color(t_c.fg_bright)
+                        .child(format!("★ {topic}"))
+                        .child(
+                            div()
+                                .id(("remove-watch", idx))
+                                .cursor_pointer()
+                                .px_0p5()
+                                .text_color(t_c.yellow)
+                                .hover(|s| s.opacity(0.75))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.remove_watchlist_topic(&topic_remove, cx);
+                                }))
+                                .child("×"),
+                        ),
+                );
+            }
+        }
+
+        div()
+            .flex()
+            .flex_col()
+            .gap_3p5()
+            // Section 1: Keyword Mute Filters
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .p_3p5()
+                    .rounded(t.small_radius())
+                    .bg(t.bg_dark)
+                    .border_1()
+                    .border_color(t.border_subtle)
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap_0p5()
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                                            .text_color(t.fg_bright)
+                                            .child("Keyword Mute Filters"),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(t.fg_muted)
+                                            .child("Hide noisy articles from lists, Breaking News Wire, and Daily Brief."),
+                                    ),
+                            )
+                            .when(!self.settings.mute_keywords.is_empty(), |el| {
+                                el.child(
+                                    div()
+                                        .id("clear-mute-keywords")
+                                        .cursor_pointer()
+                                        .text_xs()
+                                        .text_color(t.fg_subtle)
+                                        .hover(|s| s.text_color(t.red))
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.clear_mute_keywords(cx);
+                                        }))
+                                        .child("Clear all"),
+                                )
+                            }),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(div().flex_1().child(self.mute_keyword_input.clone()))
+                            .child(
+                                div()
+                                    .id("add-mute-keyword-btn")
+                                    .cursor_pointer()
+                                    .px_3()
+                                    .py_1p5()
+                                    .rounded(t.small_radius())
+                                    .bg(t.bg_elevated)
+                                    .border_1()
+                                    .border_color(t.border_subtle)
+                                    .text_xs()
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .text_color(t.fg_bright)
+                                    .hover(|s| s.bg(t.surface_hover))
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        let val = this.mute_keyword_input.read(cx).text();
+                                        this.add_mute_keyword(&val, cx);
+                                        this.mute_keyword_input
+                                            .update(cx, |i, cx| i.clear(window, cx));
+                                    }))
+                                    .child("+ Mute"),
+                            ),
+                    )
+                    .child(mute_chips),
+            )
+            // Section 2: Topic Watchlist Highlights
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .p_3p5()
+                    .rounded(t.small_radius())
+                    .bg(t.bg_dark)
+                    .border_1()
+                    .border_color(t.border_subtle)
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap_0p5()
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                                            .text_color(t.fg_bright)
+                                            .child("Topic Watchlist Highlights"),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(t.fg_muted)
+                                            .child("Highlight matching stories with badges in Breaking News Wire and lists."),
+                                    ),
+                            )
+                            .when(!self.settings.watchlist_topics.is_empty(), |el| {
+                                el.child(
+                                    div()
+                                        .id("clear-watchlist-topics")
+                                        .cursor_pointer()
+                                        .text_xs()
+                                        .text_color(t.fg_subtle)
+                                        .hover(|s| s.text_color(t.red))
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.clear_watchlist_topics(cx);
+                                        }))
+                                        .child("Clear all"),
+                                )
+                            }),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(div().flex_1().child(self.watchlist_topic_input.clone()))
+                            .child(
+                                div()
+                                    .id("add-watchlist-topic-btn")
+                                    .cursor_pointer()
+                                    .px_3()
+                                    .py_1p5()
+                                    .rounded(t.small_radius())
+                                    .bg(t.accent)
+                                    .text_xs()
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .text_color(t.accent_fg)
+                                    .hover(|s| s.opacity(0.9))
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        let val = this.watchlist_topic_input.read(cx).text();
+                                        this.add_watchlist_topic(&val, cx);
+                                        this.watchlist_topic_input
+                                            .update(cx, |i, cx| i.clear(window, cx));
+                                    }))
+                                    .child("+ Watch"),
+                            ),
+                    )
+                    .child(watch_chips)
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .pt_2()
+                            .border_t_1()
+                            .border_color(t.border_subtle)
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                                            .text_color(t.fg_bright)
+                                            .child("Desktop Notifications on Sync (notify-send)"),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(t.fg_muted)
+                                            .child("Alert via notify-send when newly synced stories match your watchlist."),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .id("toggle-watchlist-notify")
+                                    .cursor_pointer()
+                                    .px_3()
+                                    .py_1()
+                                    .rounded(t.small_radius())
+                                    .bg(if self.settings.notify_watchlist_on_sync {
+                                        t.accent
+                                    } else {
+                                        t.bg_elevated
+                                    })
+                                    .text_xs()
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .text_color(if self.settings.notify_watchlist_on_sync {
+                                        t.accent_fg
+                                    } else {
+                                        t.fg_muted
+                                    })
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.settings.notify_watchlist_on_sync =
+                                            !this.settings.notify_watchlist_on_sync;
+                                        let _ = this.settings.save();
+                                        cx.notify();
+                                    }))
+                                    .child(if self.settings.notify_watchlist_on_sync {
+                                        "On"
+                                    } else {
+                                        "Off"
+                                    }),
+                            ),
                     ),
             )
     }
