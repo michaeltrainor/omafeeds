@@ -12,8 +12,8 @@ use rusqlite::{Connection, OptionalExtension, params};
 use crate::catalog::curated_catalog;
 use crate::feeds::{ParsedArticle, starter_subscriptions};
 use crate::models::{
-    Article, CatalogEntry, CoverageComparison, DigestRecord, Feed, FeedHealthReport, NavTarget,
-    SmartCounts, SortOrder, classify_feed_health,
+    Article, BriefScope, BriefWindow, CatalogEntry, CoverageComparison, DigestRecord, Feed,
+    FeedHealthReport, NavTarget, SmartCounts, SortOrder, classify_feed_health,
 };
 use crate::signals::{is_article_muted, matches_keyword};
 
@@ -122,7 +122,9 @@ impl Storage {
                 title TEXT NOT NULL,
                 content TEXT NOT NULL,
                 agent_name TEXT NOT NULL,
-                created_at TEXT NOT NULL
+                created_at TEXT NOT NULL,
+                scope TEXT NOT NULL DEFAULT 'all',
+                time_window TEXT NOT NULL DEFAULT 'today'
             );
 
             CREATE TABLE IF NOT EXISTS app_meta (
@@ -141,6 +143,7 @@ impl Storage {
         )?;
         self.ensure_feed_health_columns()?;
         self.migrate_articles_full_content_columns()?;
+        self.migrate_digests_columns()?;
         Ok(())
     }
 
@@ -182,6 +185,27 @@ impl Storage {
                     [],
                 )?;
             }
+        }
+        Ok(())
+    }
+
+    fn migrate_digests_columns(&self) -> Result<()> {
+        let mut stmt = self.conn.prepare("PRAGMA table_info(digests)")?;
+        let cols: HashSet<String> = stmt
+            .query_map([], |row| row.get::<_, String>(1))?
+            .filter_map(Result::ok)
+            .collect();
+        if !cols.contains("scope") {
+            self.conn.execute(
+                "ALTER TABLE digests ADD COLUMN scope TEXT NOT NULL DEFAULT 'all'",
+                [],
+            )?;
+        }
+        if !cols.contains("time_window") {
+            self.conn.execute(
+                "ALTER TABLE digests ADD COLUMN time_window TEXT NOT NULL DEFAULT 'today'",
+                [],
+            )?;
         }
         Ok(())
     }
@@ -926,6 +950,85 @@ impl Storage {
         Ok(ordered)
     }
 
+    /// Queries articles filtered by a `BriefScope` (all feeds or a specific category) and a
+    /// `BriefWindow` (Today / 48h / 7d), ordered newest-first.
+    pub fn query_articles_for_brief(
+        &self,
+        scope: &BriefScope,
+        window: BriefWindow,
+        unread_only: bool,
+        limit: usize,
+    ) -> Result<Vec<Article>> {
+        let cutoff = window.cutoff(Utc::now()).to_rfc3339();
+        let mut sql = String::from(
+            "SELECT
+                a.id, a.feed_id, f.title, f.category, a.guid, a.title, a.url, a.author,
+                a.summary, a.content_html, a.content_text, a.image_url, a.published_at,
+                a.is_read, a.is_starred, a.is_read_later, a.ai_summary, a.ai_takeaways,
+                a.full_content_html, a.full_content_text, a.full_image_url, a.full_fetched_at
+             FROM articles a
+             JOIN feeds f ON f.id = a.feed_id
+             WHERE datetime(a.published_at) >= datetime(?)",
+        );
+
+        let mut dyn_params: Vec<rusqlite::types::Value> =
+            vec![rusqlite::types::Value::Text(cutoff)];
+
+        if let BriefScope::Category(cat) = scope {
+            sql.push_str(" AND f.category = ?");
+            dyn_params.push(rusqlite::types::Value::Text(cat.clone()));
+        }
+
+        if unread_only {
+            sql.push_str(" AND a.is_read = 0");
+        }
+
+        sql.push_str(" ORDER BY a.published_at DESC LIMIT ?");
+        dyn_params.push(rusqlite::types::Value::Integer(limit as i64));
+
+        let mut stmt = self.conn.prepare(&sql)?;
+        let rows = stmt.query_map(rusqlite::params_from_iter(dyn_params.iter()), |row| {
+            let pub_raw: String = row.get(12)?;
+            let published_at = DateTime::parse_from_rfc3339(&pub_raw)
+                .map(|dt| dt.with_timezone(&Utc))
+                .unwrap_or_else(|_| Utc::now());
+            let full_fetched_raw: Option<String> = row.get(21)?;
+            let full_fetched_at = full_fetched_raw
+                .and_then(|s| DateTime::parse_from_rfc3339(&s).ok())
+                .map(|dt| dt.with_timezone(&Utc));
+            Ok(Article {
+                id: row.get(0)?,
+                feed_id: row.get(1)?,
+                feed_title: row.get(2)?,
+                feed_category: row.get(3)?,
+                guid: row.get(4)?,
+                title: row.get(5)?,
+                url: row.get(6)?,
+                author: row.get(7)?,
+                summary: row.get(8)?,
+                content_html: row.get(9)?,
+                content_text: row.get(10)?,
+                image_url: row.get(11)?,
+                published_at,
+                is_read: row.get::<_, i64>(13)? != 0,
+                is_starred: row.get::<_, i64>(14)? != 0,
+                is_read_later: row.get::<_, i64>(15)? != 0,
+                ai_summary: row.get(16)?,
+                ai_takeaways: row.get(17)?,
+                full_content_html: row.get(18)?,
+                full_content_text: row.get(19)?,
+                full_image_url: row.get(20)?,
+                full_fetched_at,
+            })
+        })?;
+
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
     pub fn smart_counts(&self) -> Result<SmartCounts> {
         let (all, unread, starred, read_later): (i64, i64, i64, i64) = self.conn.query_row(
             "SELECT
@@ -1174,10 +1277,24 @@ impl Storage {
     // --- Digests ---
 
     pub fn save_digest(&self, title: &str, content: &str, agent_name: &str) -> Result<DigestRecord> {
+        self.save_digest_scoped(title, content, agent_name, &BriefScope::AllFeeds, BriefWindow::Today)
+    }
+
+    pub fn save_digest_scoped(
+        &self,
+        title: &str,
+        content: &str,
+        agent_name: &str,
+        scope: &BriefScope,
+        window: BriefWindow,
+    ) -> Result<DigestRecord> {
         let now = Utc::now();
+        let scope_str = scope.as_db_str();
+        let window_str = window.as_db_str();
         self.conn.execute(
-            "INSERT INTO digests (title, content, agent_name, created_at) VALUES (?1, ?2, ?3, ?4)",
-            params![title, content, agent_name, now.to_rfc3339()],
+            "INSERT INTO digests (title, content, agent_name, created_at, scope, time_window)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![title, content, agent_name, now.to_rfc3339(), scope_str, window_str],
         )?;
         let id = self.conn.last_insert_rowid();
         Ok(DigestRecord {
@@ -1186,24 +1303,31 @@ impl Storage {
             content: content.to_string(),
             agent_name: agent_name.to_string(),
             created_at: now,
+            scope: scope.clone(),
+            window,
         })
     }
 
     pub fn list_digests(&self, limit: usize) -> Result<Vec<DigestRecord>> {
         let mut stmt = self.conn.prepare(
-            "SELECT id, title, content, agent_name, created_at FROM digests ORDER BY created_at DESC LIMIT ?1",
+            "SELECT id, title, content, agent_name, created_at, scope, time_window
+             FROM digests ORDER BY created_at DESC LIMIT ?1",
         )?;
         let rows = stmt.query_map(params![limit as i64], |row| {
             let raw: String = row.get(4)?;
             let created_at = DateTime::parse_from_rfc3339(&raw)
                 .map(|d| d.with_timezone(&Utc))
                 .unwrap_or_else(|_| Utc::now());
+            let scope_raw: String = row.get(5)?;
+            let window_raw: String = row.get(6)?;
             Ok(DigestRecord {
                 id: row.get(0)?,
                 title: row.get(1)?,
                 content: row.get(2)?,
                 agent_name: row.get(3)?,
                 created_at,
+                scope: BriefScope::from_db_str(&scope_raw),
+                window: BriefWindow::from_db_str(&window_raw),
             })
         })?;
         let mut out = Vec::new();

@@ -10,7 +10,7 @@ use gpui::{
 
 use crate::agent::{
     discover_agents, populate_category_with_agent, resolve_active_agent, run_article_ai_action,
-    run_coverage_comparison, run_daily_digest, search_feeds_with_agent,
+    run_coverage_comparison, run_daily_digest, run_scoped_daily_digest, search_feeds_with_agent,
     verify_catalog_entries_parallel,
 };
 use crate::catalog::{all_catalog_categories, fetch_community_directories};
@@ -18,9 +18,9 @@ use crate::config::UserSettings;
 use crate::feeds::{discover_and_fetch_feed, fetch_and_parse_feed, repair_feed_from_site};
 use crate::images::{cached_path_for, fetch_image_cached};
 use crate::models::{
-    AgentInfo, AiActionKind, Article, BriefStory, CatalogEntry, CoverageComparison,
-    DailyBriefEdition, DigestRecord, Feed, FeedHealthReport, FeedHealthStatus, NavTarget,
-    PresentationMode, SmartCounts, SortOrder,
+    AgentInfo, AiActionKind, Article, BriefScope, BriefStory, BriefWindow, CatalogEntry,
+    CoverageComparison, DailyBriefEdition, DigestRecord, Feed, FeedHealthReport, FeedHealthStatus,
+    NavTarget, PresentationMode, SmartCounts, SortOrder,
 };
 use crate::signals::{
     add_rule, dispatch_watchlist_notifications, matched_watchlist_topics, remove_rule,
@@ -57,6 +57,7 @@ actions!(
         GoDiscover,
         GoBriefing,
         AiSummarizeCurrent,
+        ToggleFocusMode,
         CloseOverlay,
         QuitApp,
         ToggleCommandPalette,
@@ -109,6 +110,7 @@ pub fn bind_app_keys(cx: &mut App) {
         KeyBinding::new("g d", GoDiscover, reader),
         KeyBinding::new("g b", GoBriefing, reader),
         KeyBinding::new("i", AiSummarizeCurrent, reader),
+        KeyBinding::new("z", ToggleFocusMode, reader),
     ]);
 }
 
@@ -142,6 +144,7 @@ pub struct OmafeedApp {
     pub view_mode: PresentationMode,
     pub sort_order: SortOrder,
     pub unread_only: bool,
+    pub focus_mode: bool,
     pub search_query: String,
 
     pub feeds: Vec<Feed>,
@@ -166,6 +169,8 @@ pub struct OmafeedApp {
     pub ai_ephemeral_agent: Option<String>,
     pub digests: Vec<DigestRecord>,
     pub selected_digest_id: Option<i64>,
+    pub brief_window: BriefWindow,
+    pub brief_scope: BriefScope,
     pub digest_busy: bool,
     pub show_digest_history: bool,
     pub show_breaking_wire: bool,
@@ -414,6 +419,7 @@ impl OmafeedApp {
             view_mode: opts.initial_view.unwrap_or(settings.default_view),
             sort_order: settings.sort_order,
             unread_only: settings.unread_only_default,
+            focus_mode: false,
             settings,
             agents,
             nav: opts.initial_nav.unwrap_or(NavTarget::AiBriefing),
@@ -436,6 +442,8 @@ impl OmafeedApp {
             ai_ephemeral_agent: None,
             digests: Vec::new(),
             selected_digest_id: None,
+            brief_window: BriefWindow::Today,
+            brief_scope: BriefScope::AllFeeds,
             digest_busy: false,
             show_digest_history: false,
             show_breaking_wire: true,
@@ -733,6 +741,7 @@ impl OmafeedApp {
 
     pub fn select_nav(&mut self, target: NavTarget, cx: &mut Context<Self>) {
         self.nav = target;
+        self.focus_mode = false;
         self.error_message = None;
         self.selected_article_id = None;
         self.reload_articles(cx);
@@ -741,7 +750,23 @@ impl OmafeedApp {
         }
     }
 
+    pub fn toggle_focus_mode(&mut self, cx: &mut Context<Self>) {
+        if self.focus_mode {
+            self.focus_mode = false;
+            cx.notify();
+            return;
+        }
+        if !matches!(self.nav, NavTarget::AiBriefing | NavTarget::Discover)
+            && self.selected_article_id.is_none()
+        {
+            self.selected_article_id = self.articles.first().map(|a| a.id);
+        }
+        self.focus_mode = true;
+        cx.notify();
+    }
+
     pub fn set_view_mode(&mut self, mode: PresentationMode, cx: &mut Context<Self>) {
+        self.focus_mode = false;
         self.view_mode = mode;
         self.settings.default_view = mode;
         let _ = self.settings.save();
@@ -1465,7 +1490,11 @@ impl OmafeedApp {
         {
             return false;
         }
-        let Some(latest) = self.digests.first() else {
+        let Some(latest) = self
+            .digests
+            .iter()
+            .find(|d| d.scope == BriefScope::AllFeeds && d.window == BriefWindow::Today)
+        else {
             return true;
         };
         if DailyBriefEdition::from_digest_content(&latest.content).is_none() {
@@ -1480,6 +1509,45 @@ impl OmafeedApp {
         }
     }
 
+    pub fn set_brief_window(&mut self, window: BriefWindow, cx: &mut Context<Self>) {
+        self.brief_window = window;
+        let fresh_match = self.digests.iter().find(|d| {
+            d.scope == self.brief_scope
+                && d.window == window
+                && chrono::Utc::now().signed_duration_since(d.created_at)
+                    < chrono::Duration::hours(2)
+        });
+        if let Some(existing) = fresh_match {
+            self.selected_digest_id = Some(existing.id);
+            self.error_message = None;
+            cx.notify();
+        } else {
+            self.generate_daily_briefing(cx);
+        }
+    }
+
+    pub fn brief_category(&mut self, category: String, cx: &mut Context<Self>) {
+        self.brief_scope = BriefScope::Category(category);
+        self.nav = NavTarget::AiBriefing;
+        self.focus_mode = false;
+        self.error_message = None;
+        self.generate_daily_briefing(cx);
+    }
+
+    pub fn reset_brief_scope(&mut self, cx: &mut Context<Self>) {
+        self.brief_scope = BriefScope::AllFeeds;
+        self.error_message = None;
+        if let Some(existing) = self
+            .digests
+            .iter()
+            .find(|d| d.scope == BriefScope::AllFeeds && d.window == self.brief_window)
+            .or_else(|| self.digests.iter().find(|d| d.scope == BriefScope::AllFeeds))
+        {
+            self.selected_digest_id = Some(existing.id);
+        }
+        cx.notify();
+    }
+
     pub fn generate_daily_briefing(&mut self, cx: &mut Context<Self>) {
         if self.digest_busy {
             return;
@@ -1487,37 +1555,36 @@ impl OmafeedApp {
         let settings = self.settings.clone();
         let storage = self.storage.clone();
         let muted = &self.settings.mute_keywords;
+        let scope = self.brief_scope.clone();
+        let window = self.brief_window;
+        let sample_limit = window.sample_limit();
+
         let articles = if let Ok(db) = self.storage.lock() {
-            let unread = db
-                .query_articles_filtered(
-                    &NavTarget::Unread,
-                    true,
-                    "",
-                    muted,
-                    SortOrder::NewestFirst,
-                    50,
-                )
-                .unwrap_or_default();
+            let unread: Vec<Article> = db
+                .query_articles_for_brief(&scope, window, true, sample_limit)
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|a| !crate::signals::is_article_muted(a, muted))
+                .collect();
             if unread.len() >= 8 {
                 unread
             } else {
-                db.query_articles_filtered(
-                    &NavTarget::AllArticles,
-                    false,
-                    "",
-                    muted,
-                    SortOrder::NewestFirst,
-                    50,
-                )
-                .unwrap_or_default()
+                db.query_articles_for_brief(&scope, window, false, sample_limit)
+                    .unwrap_or_default()
+                    .into_iter()
+                    .filter(|a| !crate::signals::is_article_muted(a, muted))
+                    .collect()
             }
         } else {
             Vec::new()
         };
 
         if articles.is_empty() {
-            self.error_message =
-                Some("No articles yet. Refresh your feeds first, then generate a briefing.".into());
+            self.error_message = Some(format!(
+                "No articles in \"{}\" from {}. Try a wider time window (48h / 7d) or refresh feeds.",
+                scope.label(),
+                window.label()
+            ));
             cx.notify();
             return;
         }
@@ -1525,7 +1592,9 @@ impl OmafeedApp {
         self.digest_busy = true;
         self.error_message = None;
         self.status_message = Some(format!(
-            "Curating deduplicated Daily Brief with {}…",
+            "Curating {} ({}) brief with {}…",
+            scope.label(),
+            window.label(),
             self.active_agent_label()
         ));
         cx.notify();
@@ -1534,15 +1603,18 @@ impl OmafeedApp {
             let result = cx
                 .background_executor()
                 .spawn(async move {
-                    let (agent_id, text) = run_daily_digest(&settings, &articles)?;
+                    let (agent_id, text) =
+                        run_scoped_daily_digest(&settings, &articles, &scope, window)?;
                     let title = format!(
-                        "Edition · {}",
+                        "{} · {} · {}",
+                        scope.label(),
+                        window.short_label(),
                         chrono::Local::now().format("%b %d, %H:%M")
                     );
                     let db = storage
                         .lock()
                         .map_err(|_| anyhow::anyhow!("database lock poisoned"))?;
-                    let record = db.save_digest(&title, &text, &agent_id)?;
+                    let record = db.save_digest_scoped(&title, &text, &agent_id, &scope, window)?;
                     Ok::<DigestRecord, anyhow::Error>(record)
                 })
                 .await;
@@ -1553,7 +1625,9 @@ impl OmafeedApp {
                     Ok(record) => {
                         app.selected_digest_id = Some(record.id);
                         app.status_message = Some(format!(
-                            "Daily Briefing generated by {}",
+                            "{} ({}) brief generated by {}",
+                            record.scope.label(),
+                            record.window.label(),
                             record.agent_name
                         ));
                         app.reload_all_from_db(cx);
@@ -2228,10 +2302,22 @@ impl OmafeedApp {
         cx.notify();
     }
 
+    fn on_toggle_focus_mode(
+        &mut self,
+        _: &ToggleFocusMode,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.toggle_focus_mode(cx);
+    }
+
     fn on_close_overlay(&mut self, _: &CloseOverlay, window: &mut Window, cx: &mut Context<Self>) {
         if self.active_modal.is_some() {
             self.active_modal = None;
             self.focus_handle.focus(window, cx);
+            cx.notify();
+        } else if self.focus_mode {
+            self.focus_mode = false;
             cx.notify();
         } else if self.view_mode == PresentationMode::Cards && self.selected_article_id.is_some() {
             self.selected_article_id = None;
@@ -2314,6 +2400,7 @@ impl Render for OmafeedApp {
             .on_action(cx.listener(|this, _: &AiSummarizeCurrent, _, cx| {
                 this.run_ai_on_selected(AiActionKind::Summarize, cx);
             }))
+            .on_action(cx.listener(Self::on_toggle_focus_mode))
             .relative()
             .flex()
             .flex_row()
@@ -2321,7 +2408,9 @@ impl Render for OmafeedApp {
             .font_family(t.ui_font.clone())
             .bg(t.bg)
             .text_color(t.fg)
-            .child(self.render_sidebar(window, cx))
+            .when(!self.focus_mode, |el| {
+                el.child(self.render_sidebar(window, cx))
+            })
             .child(
                 div()
                     .flex()
