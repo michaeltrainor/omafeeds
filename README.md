@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="docs/banner.jpg" alt="Omafeeds — GPU-Accelerated RSS & AI Daily Newsroom · Made with Omarchy" width="100%" />
+  <img src="docs/omafeeds-banner.jpg" alt="Omafeeds — GPU-Accelerated RSS & AI Daily Newsroom · Made with Omarchy" width="100%" />
 </p>
 
 <p align="center">
@@ -74,4 +74,4 @@ omafeeds export-opml                     # Print subscriptions as OPML 2.0
 
 Omafeeds was designed, built, and themed natively on **[Omarchy](https://omarchy.org)** — Arch Linux + Hyprland + live theme sync + Omarchy AI agent integration.
 
-> Social preview graphic included at [`docs/social-preview.jpg`](docs/social-preview.jpg) for GitHub repository settings.
+> Social preview graphic included at [`docs/omafeeds-social-preview.jpg`](docs/omafeeds-social-preview.jpg) for GitHub repository settings.
