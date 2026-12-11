@@ -580,6 +580,15 @@ pub fn build_palette_items(ctx: &PaletteContext<'_>) -> Vec<PaletteItem> {
             (!ctx.catalog.is_empty()).then(|| format!("{}", ctx.catalog.len())),
             NavTarget::Discover,
         ),
+        (
+            "nav-dossiers",
+            "Go to Dossiers",
+            "Pin articles, notes, synthesis memos, and Markdown export",
+            "dossier research notes pins synthesize export",
+            Some("G O"),
+            None,
+            NavTarget::Dossiers,
+        ),
     ];
     for (id, title, subtitle, keywords, shortcut, badge, target) in smart_views {
         items.push(PaletteItem {

@@ -1,6 +1,7 @@
 pub mod agent;
 pub mod catalog;
 pub mod config;
+pub mod dossiers;
 pub mod feeds;
 pub mod images;
 pub mod ipc;

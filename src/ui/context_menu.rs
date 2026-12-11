@@ -71,6 +71,7 @@ pub enum ContextMenuAction {
     ToggleStar(i64),
     ToggleReadLater(i64),
     FetchFullArticle { article_id: i64, force_refetch: bool },
+    PinToDossier(i64),
     AiSummarizeArticle(i64),
     CompareStoryCoverage(BriefStory),
     SubscribeCatalog(CatalogEntry),
@@ -308,6 +309,14 @@ pub fn build_context_menu_entries(target: &ContextMenuTarget) -> Vec<ContextMenu
                 shortcut: Some("L"),
                 danger: false,
                 action: ContextMenuAction::ToggleReadLater(*article_id),
+            });
+            items.push(ContextMenuEntry::Item {
+                id: "ctx-art-pin-dossier",
+                icon: "▤",
+                label: "Pin to Dossier".into(),
+                shortcut: None,
+                danger: false,
+                action: ContextMenuAction::PinToDossier(*article_id),
             });
             items.push(ContextMenuEntry::Separator);
             items.push(ContextMenuEntry::Item {
@@ -643,6 +652,9 @@ impl OmafeedsApp {
                 force_refetch,
             } => {
                 self.fetch_full_article_for(article_id, force_refetch, cx);
+            }
+            ContextMenuAction::PinToDossier(article_id) => {
+                self.begin_pin_to_dossier(article_id, cx);
             }
             ContextMenuAction::AiSummarizeArticle(article_id) => {
                 if let Some(article) = self.find_article_anywhere(article_id) {

@@ -3150,6 +3150,34 @@ fn context_menu_builders_and_viewport_clamping() {
             ..
         }
     )));
+    assert!(list_art.iter().any(|e| matches!(
+        e,
+        ContextMenuEntry::Item {
+            action: ContextMenuAction::PinToDossier(5),
+            ..
+        }
+    )));
+    assert!(reader_art.iter().any(|e| matches!(
+        e,
+        ContextMenuEntry::Item {
+            action: ContextMenuAction::PinToDossier(5),
+            ..
+        }
+    )));
+    assert!(!feed_entries.iter().any(|e| matches!(
+        e,
+        ContextMenuEntry::Item {
+            action: ContextMenuAction::PinToDossier(_),
+            ..
+        }
+    )));
+    assert!(!cat_entries.iter().any(|e| matches!(
+        e,
+        ContextMenuEntry::Item {
+            action: ContextMenuAction::PinToDossier(_),
+            ..
+        }
+    )));
 
     // Daily Brief story with multiple sources includes Compare Coverage.
     let brief_story = BriefStory {
@@ -3180,6 +3208,13 @@ fn context_menu_builders_and_viewport_clamping() {
         e,
         ContextMenuEntry::Item {
             action: ContextMenuAction::CompareStoryCoverage(_),
+            ..
+        }
+    )));
+    assert!(!brief_entries.iter().any(|e| matches!(
+        e,
+        ContextMenuEntry::Item {
+            action: ContextMenuAction::PinToDossier(_),
             ..
         }
     )));
@@ -3714,4 +3749,190 @@ EOF
     assert_eq!(stored[0].slug, "linux-wayland-hdr");
     assert_eq!(stored[0].articles.len(), 2);
     assert_eq!(stored[0].stage_counts(), (1, 0, 1));
+}
+
+#[test]
+fn dossier_pins_notes_memo_and_markdown_roundtrip() {
+    use omafeeds::dossiers::{
+        DossierFinding, DossierMemo, render_dossier_markdown, write_dossier_markdown,
+    };
+
+    let db = Storage::open_in_memory().unwrap();
+    let rss = br#"<?xml version="1.0" encoding="UTF-8"?>
+    <rss version="2.0"><channel><title>LWN</title><link>https://lwn.net</link>
+      <item><guid>k1</guid><title>EEVDF lands</title><link>https://lwn.net/eevdf</link><description>The scheduler changed.</description></item>
+      <item><guid>k2</guid><title>EEVDF follow-up</title><link>https://lwn.net/eevdf-2</link><description>More scheduler notes.</description></item>
+    </channel></rss>"#;
+    let parsed = parse_feed_bytes(rss, "https://lwn.net/rss").unwrap();
+    let feed_id = db
+        .add_feed(&parsed.title, &parsed.url, &parsed.site_url, "Linux", "", None)
+        .unwrap();
+    assert_eq!(db.upsert_articles(feed_id, &parsed.articles).unwrap(), 2);
+    let articles = db
+        .query_articles(&NavTarget::AllArticles, false, "", SortOrder::NewestFirst, 10)
+        .unwrap();
+    assert_eq!(articles.len(), 2);
+    let first = articles[0].id;
+    let second = articles[1].id;
+
+    let dossier = db.create_dossier("Kernel scheduling").unwrap();
+    assert!(db.pin_article(dossier.id, first).unwrap());
+    assert!(db.pin_article(dossier.id, second).unwrap());
+    let pins = db.list_pins(dossier.id).unwrap();
+    let original_pinned_at = pins
+        .iter()
+        .find(|pin| pin.article_id == first)
+        .unwrap()
+        .pinned_at;
+    assert!(!db.pin_article(dossier.id, first).unwrap());
+    let pins = db.list_pins(dossier.id).unwrap();
+    assert_eq!(pins.len(), 2);
+    assert_eq!(
+        pins.iter().find(|pin| pin.article_id == first).unwrap().pinned_at,
+        original_pinned_at
+    );
+
+    db.set_dossier_notes(dossier.id, "line one\nline two").unwrap();
+    db.set_pin_annotation(dossier.id, first, "read this first").unwrap();
+    let memo = DossierMemo {
+        thesis: "EEVDF replaced CFS.".into(),
+        findings: vec![DossierFinding {
+            claim: "The merge landed in mainline.".into(),
+            article_ids: vec![first],
+        }],
+        tensions: vec!["Latency numbers differ.".into()],
+        open_questions: vec!["How does it behave on tickless kernels?".into()],
+        agent_name: "grok".into(),
+        generated_at: chrono::Utc::now(),
+    };
+    db.save_dossier_memo(dossier.id, &memo).unwrap();
+
+    let loaded = db.get_dossier(dossier.id).unwrap().unwrap();
+    assert_eq!(loaded.notes, "line one\nline two");
+    assert_eq!(loaded.pin_count, 2);
+    let loaded_memo = loaded.memo.clone().unwrap();
+    assert_eq!(loaded_memo.thesis, memo.thesis);
+    assert_eq!(loaded_memo.findings[0].article_ids, vec![first]);
+    assert_eq!(loaded_memo.agent_name, "grok");
+    let annotated = db
+        .list_pins(dossier.id)
+        .unwrap()
+        .into_iter()
+        .find(|pin| pin.article_id == first)
+        .unwrap();
+    assert_eq!(annotated.annotation, "read this first");
+    assert_eq!(
+        annotated.article.as_ref().unwrap().url,
+        if articles[0].id == first {
+            articles[0].url.as_str()
+        } else {
+            articles[1].url.as_str()
+        }
+    );
+
+    let all_count = db
+        .query_articles(&NavTarget::AllArticles, false, "", SortOrder::NewestFirst, 10)
+        .unwrap()
+        .len();
+    let dossier_nav_count = db
+        .query_articles(&NavTarget::Dossiers, false, "", SortOrder::NewestFirst, 10)
+        .unwrap()
+        .len();
+    assert_eq!(dossier_nav_count, all_count);
+    assert_eq!(db.mark_all_read(&NavTarget::Dossiers).unwrap(), 0);
+    assert_eq!(
+        db.query_articles(&NavTarget::Unread, true, "", SortOrder::NewestFirst, 10)
+            .unwrap()
+            .len(),
+        2
+    );
+
+    let pins = db.list_pins(dossier.id).unwrap();
+    let markdown = render_dossier_markdown(&loaded, &pins);
+    assert!(markdown.contains("title: \"Kernel scheduling\""));
+    assert!(markdown.contains("line one\nline two"));
+    assert!(markdown.contains("https://lwn.net/eevdf") || markdown.contains("https://lwn.net/eevdf-2"));
+    assert!(!markdown.contains("https://evil.example"));
+    assert!(markdown.contains("## Sources"));
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = write_dossier_markdown(dir.path(), &loaded, &markdown).unwrap();
+    assert_eq!(path, dir.path().join("kernel-scheduling.md"));
+    assert_eq!(fs::read_to_string(&path).unwrap(), markdown);
+    assert!(dir.path().read_dir().unwrap().all(|entry| {
+        entry.unwrap().path().extension().is_none_or(|ext| ext != "tmp")
+    }));
+
+    db.unpin_article(dossier.id, second).unwrap();
+    assert_eq!(db.list_pins(dossier.id).unwrap().len(), 1);
+    db.delete_dossier(dossier.id).unwrap();
+    assert!(db.get_dossier(dossier.id).unwrap().is_none());
+    assert!(db.list_pins(dossier.id).unwrap().is_empty());
+
+    let other = db.create_dossier("Still here").unwrap();
+    let survivor = articles.iter().find(|article| article.id == first).unwrap();
+    db.pin_article(other.id, survivor.id).unwrap();
+    db.delete_feed(feed_id).unwrap();
+    assert!(db.get_dossier(other.id).unwrap().is_some());
+    assert!(db.list_pins(other.id).unwrap().is_empty());
+}
+
+#[test]
+fn parse_dossier_memo_accepts_envelope_and_drops_unknown_ids() {
+    use chrono::Utc;
+    use omafeeds::dossiers::{build_dossier_synthesis_prompt, parse_dossier_memo};
+
+    let raw = r#"{"thesis":"EEVDF replaced CFS.","findings":[{"claim":"The merge landed.","article_ids":[7, 99]}],"tensions":[" "],"open_questions":["What about latency?"]}"#;
+    let memo = parse_dossier_memo(raw, &[7], "grok").unwrap();
+    assert_eq!(memo.thesis, "EEVDF replaced CFS.");
+    assert_eq!(memo.findings.len(), 1);
+    assert_eq!(memo.findings[0].article_ids, vec![7]);
+    assert!(memo.tensions.is_empty());
+    assert_eq!(memo.open_questions, vec!["What about latency?".to_string()]);
+
+    let fenced = format!("```json\n{raw}\n```");
+    let fenced_memo = parse_dossier_memo(&fenced, &[7], "agy").unwrap();
+    assert_eq!(fenced_memo.findings[0].claim, "The merge landed.");
+    assert_eq!(fenced_memo.agent_name, "agy");
+
+    let envelope = format!(r#"{{"is_error":false,"structured_output":{raw}}}"#);
+    let envelope_memo = parse_dossier_memo(&envelope, &[7], "grok").unwrap();
+    assert_eq!(envelope_memo.thesis, memo.thesis);
+
+    let empty = r#"{"thesis":"  ","findings":[{"claim":"Ungrounded","article_ids":[404]}],"tensions":[],"open_questions":[]}"#;
+    assert!(parse_dossier_memo(empty, &[7], "grok").is_err());
+
+    let now = Utc::now();
+    let mut article = Article {
+        id: 7,
+        feed_id: 1,
+        feed_title: "LWN".into(),
+        feed_category: "Linux".into(),
+        guid: "k".into(),
+        title: "EEVDF".into(),
+        url: "https://lwn.net/eevdf".into(),
+        author: None,
+        summary: String::new(),
+        content_html: String::new(),
+        content_text: "A".repeat(2000) + "TAILMARKER",
+        image_url: None,
+        published_at: now,
+        is_read: false,
+        is_starred: false,
+        is_read_later: false,
+        ai_summary: None,
+        ai_takeaways: None,
+        full_content_html: None,
+        full_content_text: None,
+        full_image_url: None,
+        full_fetched_at: None,
+    };
+    let prompt = build_dossier_synthesis_prompt("Kernel", "private note", &[article.clone()]);
+    assert!(prompt.contains("[id=7]"));
+    assert!(prompt.contains(&"A".repeat(2000)));
+    assert!(!prompt.contains("TAILMARKER"));
+    article.content_text = "short".into();
+    let short_prompt = build_dossier_synthesis_prompt("Kernel", "private note", &[article]);
+    assert!(short_prompt.contains("private note"));
+    assert!(short_prompt.contains("short"));
 }

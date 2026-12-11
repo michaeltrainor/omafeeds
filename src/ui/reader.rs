@@ -585,6 +585,38 @@ impl OmafeedsApp {
                                         "▤ Full Article"
                                     }),
                             )
+                            .child({
+                                let pinned = self.pinned_article_ids.contains(&id);
+                                div()
+                                    .id("reader-pin-dossier")
+                                    .cursor_pointer()
+                                    .px_2p5()
+                                    .py_1()
+                                    .rounded(t.small_radius())
+                                    .bg(if pinned {
+                                        t.accent_soft
+                                    } else {
+                                        t.bg_elevated
+                                    })
+                                    .border_1()
+                                    .border_color(if pinned {
+                                        t.accent.opacity(0.45)
+                                    } else {
+                                        t.border_subtle
+                                    })
+                                    .text_xs()
+                                    .font_weight(gpui::FontWeight::MEDIUM)
+                                    .text_color(if pinned { t.accent } else { t.fg })
+                                    .hover(|s| s.bg(t.surface_hover).text_color(t.fg_bright))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.begin_pin_to_dossier(id, cx);
+                                    }))
+                                    .child(if pinned {
+                                        "✓ Pinned"
+                                    } else {
+                                        "Pin to Dossier"
+                                    })
+                            })
                             .child(
                                 div()
                                     .id("reader-open-browser")
