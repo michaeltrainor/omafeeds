@@ -681,6 +681,7 @@ impl Storage {
         match nav {
             NavTarget::AllArticles
             | NavTarget::AiBriefing
+            | NavTarget::Constellations
             | NavTarget::Storylines
             | NavTarget::Discover => {}
             NavTarget::Unread => {

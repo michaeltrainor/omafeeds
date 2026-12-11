@@ -536,6 +536,15 @@ pub fn build_palette_items(ctx: &PaletteContext<'_>) -> Vec<PaletteItem> {
             NavTarget::AiBriefing,
         ),
         (
+            "nav-constellations",
+            "Go to Story Constellations",
+            "Interactive visual relationship map across top stories",
+            "constellations graph map relationships visual network",
+            Some("G C"),
+            None,
+            NavTarget::Constellations,
+        ),
+        (
             "nav-all",
             "Go to All Articles",
             "Every article across subscribed feeds",

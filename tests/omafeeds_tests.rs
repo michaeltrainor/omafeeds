@@ -3716,6 +3716,327 @@ EOF
     assert_eq!(stored[0].stage_counts(), (1, 0, 1));
 }
 
+// --- Story Constellations Tests ---
+
+#[test]
+fn constellation_builder_caps_nodes_and_derives_typed_edges_and_ai_bridges() {
+    use chrono::{Duration, Utc};
+    use omafeeds::ui::constellations::{
+        CONSTELLATION_MAX_NODES, ConstellationBridge, EdgeKind, EdgeSource, build_constellation,
+    };
+
+    let now = Utc::now();
+    let make_art = |id: i64,
+                    title: &str,
+                    summary: &str,
+                    feed: &str,
+                    category: &str,
+                    url: &str,
+                    hours_ago: i64|
+     -> Article {
+        Article {
+            id,
+            feed_id: (id % 5) + 1,
+            feed_title: feed.into(),
+            feed_category: category.into(),
+            guid: format!("guid-{id}"),
+            title: title.into(),
+            url: url.into(),
+            author: None,
+            summary: summary.into(),
+            content_html: String::new(),
+            content_text: summary.into(),
+            image_url: None,
+            published_at: now - Duration::hours(hours_ago),
+            is_read: false,
+            is_starred: id == 1,
+            is_read_later: false,
+            ai_summary: None,
+            ai_takeaways: None,
+            full_content_html: None,
+            full_content_text: None,
+            full_image_url: None,
+            full_fetched_at: None,
+        }
+    };
+
+    // Build 32 articles across multiple categories so the builder must select 15-25 cleanly.
+    let mut articles = vec![
+        make_art(
+            1,
+            "Vulkan Wayland Compositor Release Announces Zero-Copy Frames",
+            "New compositor release introduces zero-copy Vulkan scheduling on Linux desktops.",
+            "Phoronix",
+            "Linux",
+            "https://phoronix.example/vulkan-wayland-1",
+            36,
+        ),
+        make_art(
+            2,
+            "Following Vulkan Wayland Release, Gaming Drivers Push Immediate Patch",
+            "Driver maintainers react after the Vulkan Wayland compositor launch with a frame pacing patch.",
+            "GamingOnLinux",
+            "Linux",
+            "https://gaming.example/vulkan-wayland-patch",
+            6,
+        ),
+        make_art(
+            3,
+            "Deep Dive Explainer: How Vulkan Wayland Zero-Copy Scheduling Works",
+            "A technical breakdown explaining Vulkan Wayland zero-copy frame queues.",
+            "LWN",
+            "Linux",
+            "https://lwn.example/vulkan-wayland-explainer",
+            12,
+        ),
+        make_art(
+            4,
+            "Critique: Why Vulkan Wayland Zero-Copy Benchmarks Are Overrated",
+            "A skeptical rebuttal arguing Vulkan Wayland frame scheduling claims miss latency flaws.",
+            "SystemsBlog",
+            "Linux",
+            "https://systems.example/vulkan-critique",
+            10,
+        ),
+        make_art(
+            5,
+            "Local LLM Quantization Reaches 4-Bit Parity on Consumer GPUs",
+            "New quantization kernels speed up local inference on desktop GPUs.",
+            "AI Weekly",
+            "AI",
+            "https://aiweekly.example/llm-quantization",
+            20,
+        ),
+        make_art(
+            6,
+            "Open Weights Inference Runtime Adopts 4-Bit Quantization Kernels",
+            "Runtime builds on consumer GPU quantization benchmarks for faster local LLM serving.",
+            "ML Dispatch",
+            "AI",
+            "https://mldispatch.example/inference-quant",
+            14,
+        ),
+    ];
+
+    let cats = ["Linux", "AI", "Rust", "Design", "Security"];
+    for id in 7..=32 {
+        let idx = (id as usize) % cats.len();
+        let cat = cats[idx];
+        let subtopic = format!("subtopic{id}");
+        articles.push(make_art(
+            id,
+            &format!("{cat} {subtopic} milestone{id}"),
+            &format!("Summary for {subtopic} alpha{id} beta{id}."),
+            &format!("{cat} Wire"),
+            cat,
+            &format!("https://{}.example/story-{id}", cat.to_lowercase()),
+            id % 48,
+        ));
+    }
+
+    let edition = DailyBriefEdition {
+        masthead: "OMAFEEDS DAILY".into(),
+        edition_summary: "Top stories".into(),
+        lead_story: Some(BriefStory {
+            article_id: 1,
+            headline: "Vulkan Wayland Release".into(),
+            summary: "Zero-copy frames".into(),
+            why_it_matters: "Smoother desktop".into(),
+            source_name: "Phoronix".into(),
+            category: "Linux".into(),
+            url: "https://phoronix.example/vulkan-wayland-1".into(),
+            image_url: None,
+            published_label: "1d ago".into(),
+            also_covered_by: vec![BriefCoverage {
+                article_id: 2,
+                source_name: "GamingOnLinux".into(),
+                title: "Driver Patch".into(),
+                url: "https://gaming.example/vulkan-wayland-patch".into(),
+            }],
+        }),
+        top_stories: vec![],
+        sections: vec![],
+        deep_reads: vec![],
+        duplicates_filtered: 1,
+        total_articles_considered: 32,
+        scope: BriefScope::AllFeeds,
+        window: BriefWindow::ThisWeek,
+    };
+
+    let bridges = vec![ConstellationBridge {
+        from_article_id: 5,
+        to_article_id: 6,
+        kind: EdgeKind::BuildsOn,
+        confidence: 0.94,
+        explanation: "AI bridge: runtime directly adopts the new 4-bit quantization kernels."
+            .into(),
+        shared_topics: vec!["quantization".into(), "inference".into()],
+    }];
+
+    let graph = build_constellation(
+        &articles,
+        Some(&edition),
+        &bridges,
+        BriefWindow::ThisWeek,
+        now,
+    );
+
+    assert!(
+        graph.nodes.len() >= 15 && graph.nodes.len() <= CONSTELLATION_MAX_NODES,
+        "expected 15..=25 nodes, got {}",
+        graph.nodes.len()
+    );
+    assert!(!graph.edges.is_empty(), "expected derived edges");
+    assert!(graph.categories.len() >= 3);
+    assert!(graph.domains.len() >= 3);
+
+    // No self-loops and no duplicate unordered node pairs.
+    let mut seen_pairs = std::collections::HashSet::new();
+    for edge in &graph.edges {
+        assert_ne!(edge.from_idx, edge.to_idx, "no self-loops allowed");
+        assert!(!edge.explanation.trim().is_empty());
+        let pair = (edge.from_idx.min(edge.to_idx), edge.from_idx.max(edge.to_idx));
+        assert!(seen_pairs.insert(pair), "duplicate edge pair {pair:?}");
+    }
+
+    // Verify AI bridge was ingested with AiBridge provenance.
+    let ai_edge = graph
+        .edges
+        .iter()
+        .find(|e| e.source == EdgeSource::AiBridge)
+        .expect("expected ingested AI bridge edge");
+    assert_eq!(ai_edge.kind, EdgeKind::BuildsOn);
+    assert!(ai_edge.explanation.contains("4-bit quantization"));
+
+    // Verify Explainer and Contradiction edge kinds were derived for the Linux cluster.
+    assert!(
+        graph.edges.iter().any(|e| e.kind == EdgeKind::Explains),
+        "expected an Explains edge from the deep-dive explainer story"
+    );
+    assert!(
+        graph.edges.iter().any(|e| e.kind == EdgeKind::Contradicts),
+        "expected a Contradicts edge from the critique/rebuttal story"
+    );
+}
+
+#[test]
+fn constellation_layout_is_deterministic_bounded_separated_and_hit_testable() {
+    use chrono::{Duration, Utc};
+    use omafeeds::ui::constellations::{
+        ConstellationState, EdgeKind, build_constellation, edge_bezier_geometry, hit_test_edge,
+    };
+
+    let now = Utc::now();
+    let cats = ["Linux", "AI", "Rust", "Design"];
+    let articles: Vec<Article> = (1..=20)
+        .map(|id| {
+            let cat = cats[(id as usize) % cats.len()];
+            Article {
+                id,
+                feed_id: (id % 4) + 1,
+                feed_title: format!("{cat} Feed"),
+                feed_category: cat.into(),
+                guid: format!("layout-guid-{id}"),
+                title: format!("{cat} Story {id}: Wayland Graphics Shader Pipeline"),
+                url: format!("https://{}.example/post-{id}", cat.to_lowercase()),
+                author: None,
+                summary: format!("Shared shader pipeline graphics notes for {cat}."),
+                content_html: String::new(),
+                content_text: String::new(),
+                image_url: None,
+                published_at: now - Duration::hours(id * 2),
+                is_read: false,
+                is_starred: false,
+                is_read_later: false,
+                ai_summary: None,
+                ai_takeaways: None,
+                full_content_html: None,
+                full_content_text: None,
+                full_image_url: None,
+                full_fetched_at: None,
+            }
+        })
+        .collect();
+
+    let g1 = build_constellation(&articles, None, &[], BriefWindow::ThisWeek, now);
+    let g2 = build_constellation(&articles, None, &[], BriefWindow::ThisWeek, now);
+
+    assert_eq!(g1.nodes.len(), 20);
+    assert_eq!(g1.nodes.len(), g2.nodes.len());
+
+    // 1. Bit-identical determinism across runs.
+    for (a, b) in g1.nodes.iter().zip(g2.nodes.iter()) {
+        assert_eq!(a.article_id, b.article_id);
+        assert_eq!(a.x.to_bits(), b.x.to_bits());
+        assert_eq!(a.y.to_bits(), b.y.to_bits());
+    }
+
+    // 2. Strict normalized bounds [0.08, 0.92].
+    for n in &g1.nodes {
+        assert!(
+            (0.08..=0.92).contains(&n.x) && (0.08..=0.92).contains(&n.y),
+            "node {} out of bounds: ({}, {})",
+            n.article_id,
+            n.x,
+            n.y
+        );
+    }
+
+    // 3. No collapsed / overlapping nodes.
+    let mut min_dist = f32::MAX;
+    for i in 0..g1.nodes.len() {
+        for j in (i + 1)..g1.nodes.len() {
+            let d = ((g1.nodes[i].x - g1.nodes[j].x).powi(2)
+                + (g1.nodes[i].y - g1.nodes[j].y).powi(2))
+            .sqrt();
+            if d < min_dist {
+                min_dist = d;
+            }
+        }
+    }
+    assert!(
+        min_dist >= 0.06,
+        "expected well-separated nodes, min pairwise distance was {min_dist}"
+    );
+
+    // 4. Bézier midpoint hit-test hits the edge and misses far corners.
+    assert!(!g1.edges.is_empty());
+    let e0 = &g1.edges[0];
+    let n_from = &g1.nodes[e0.from_idx];
+    let n_to = &g1.nodes[e0.to_idx];
+    let (_, (mx, my)) = edge_bezier_geometry(n_from.x, n_from.y, n_to.x, n_to.y, e0.id);
+    let hit = hit_test_edge(&g1, mx, my, 0.02, |_| true);
+    assert!(hit.is_some(), "expected hit_test_edge to hit midpoint");
+    let miss = hit_test_edge(&g1, 0.001, 0.001, 0.015, |_| true);
+    assert!(miss.is_none(), "expected corner miss, got {miss:?}");
+
+    // 5. Category & edge-kind filter invariants in ConstellationState.
+    let mut state = ConstellationState {
+        graph: g1,
+        ..Default::default()
+    };
+    state.category_filter = Some("Linux".into());
+    assert!(
+        state
+            .graph
+            .nodes
+            .iter()
+            .filter(|n| state.node_matches_filters(n))
+            .all(|n| n.category == "Linux")
+    );
+    state.edge_kind_filter = Some(EdgeKind::Triggers);
+    assert!(
+        state
+            .graph
+            .edges
+            .iter()
+            .filter(|e| state.edge_matches_filters(e))
+            .all(|e| e.kind == EdgeKind::Triggers)
+    );
+}
+
+// --- Cross-Feed Bridges & Tension Radar Tests ---
+
 fn sense_article(id: i64, feed_id: i64, source: &str, category: &str, title: &str) -> Article {
     Article {
         id,
