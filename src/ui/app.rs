@@ -180,6 +180,7 @@ pub struct OmafeedsApp {
     pub digest_busy: bool,
     pub show_digest_history: bool,
     pub show_breaking_wire: bool,
+    pub return_to_briefing: bool,
     pub breaking_articles: Vec<Article>,
 
     // Compare Coverage (local Ground News)
@@ -460,6 +461,7 @@ impl OmafeedsApp {
             digest_busy: false,
             show_digest_history: false,
             show_breaking_wire: true,
+            return_to_briefing: false,
             breaking_articles: Vec::new(),
             coverage_cache: HashMap::new(),
             cached_coverage_keys: HashSet::new(),
@@ -875,6 +877,7 @@ impl OmafeedsApp {
     }
 
     pub fn select_nav(&mut self, target: NavTarget, cx: &mut Context<Self>) {
+        self.return_to_briefing = false;
         self.nav = target;
         self.focus_mode = false;
         self.error_message = None;
@@ -1274,10 +1277,25 @@ impl OmafeedsApp {
     }
 
     pub fn open_article_in_reader(&mut self, article_id: i64, cx: &mut Context<Self>) {
+        let from_briefing = self.nav == NavTarget::AiBriefing;
+        self.return_to_briefing = from_briefing;
         self.nav = NavTarget::AllArticles;
         self.unread_only = false;
         self.search_query.clear();
+        if self.view_mode == PresentationMode::Post {
+            self.view_mode = PresentationMode::Magazine;
+        }
         self.reload_articles(cx);
+
+        // Ensure the clicked article is in `self.articles` even when sort_order is OldestFirst
+        // or the article falls outside the top-250 slice.
+        if !self.articles.iter().any(|a| a.id == article_id)
+            && let Ok(db) = self.storage.lock()
+            && let Ok(Some(article)) = db.get_article_by_id(article_id)
+        {
+            self.articles.insert(0, article);
+        }
+
         self.select_article(article_id, cx);
     }
 
