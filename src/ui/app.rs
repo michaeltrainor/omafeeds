@@ -30,6 +30,7 @@ use crate::signals::{
 };
 use crate::readability::{fetch_full_article, is_likely_truncated_teaser};
 use crate::storage::Storage;
+use crate::storylines::{DEFAULT_STORYLINES_WINDOW_DAYS, Storyline};
 use crate::theme::{OmarchyTheme, spawn_theme_watcher};
 use crate::top_stories::{BarPluginStatus, refresh_bar_status_file, refresh_bar_status_file_with_settings};
 use crate::ui::command_palette::{PaletteItem, PaletteMatch};
@@ -66,6 +67,7 @@ actions!(
         GoDiscover,
         GoBriefing,
         GoConstellations,
+        GoStorylines,
         NavigateBack,
         NavigateForward,
         AiSummarizeCurrent,
@@ -122,6 +124,7 @@ pub fn bind_app_keys(cx: &mut App) {
         KeyBinding::new("g d", GoDiscover, reader),
         KeyBinding::new("g b", GoBriefing, reader),
         KeyBinding::new("g c", GoConstellations, reader),
+        KeyBinding::new("g l", GoStorylines, reader),
         KeyBinding::new("alt-left", NavigateBack, Some("Reader && !TextInput")),
         KeyBinding::new("alt-right", NavigateForward, Some("Reader && !TextInput")),
         KeyBinding::new("i", AiSummarizeCurrent, reader),
@@ -192,6 +195,16 @@ pub struct OmafeedsApp {
     pub show_breaking_wire: bool,
     pub return_to_briefing: bool,
     pub breaking_articles: Vec<Article>,
+
+    // Living Storylines
+    pub storylines: Vec<Storyline>,
+    pub selected_storyline_id: Option<i64>,
+    pub storylines_busy: bool,
+    pub storylines_window_days: i64,
+    pub storylines_filter_pinned: bool,
+    pub return_to_storylines: bool,
+    pub storylines_list_scroll: ScrollHandle,
+    pub storylines_timeline_scroll: ScrollHandle,
 
     // Compare Coverage (local Ground News)
     pub coverage_cache: HashMap<String, CoverageComparison>,
@@ -485,6 +498,14 @@ impl OmafeedsApp {
             show_breaking_wire: true,
             return_to_briefing: false,
             breaking_articles: Vec::new(),
+            storylines: Vec::new(),
+            selected_storyline_id: None,
+            storylines_busy: false,
+            storylines_window_days: DEFAULT_STORYLINES_WINDOW_DAYS,
+            storylines_filter_pinned: false,
+            return_to_storylines: false,
+            storylines_list_scroll: ScrollHandle::new(),
+            storylines_timeline_scroll: ScrollHandle::new(),
             coverage_cache: HashMap::new(),
             cached_coverage_keys: HashSet::new(),
             active_coverage_story: None,
@@ -684,6 +705,7 @@ impl OmafeedsApp {
                 let target = match nav.as_str() {
                     "briefing" => NavTarget::AiBriefing,
                     "constellations" => NavTarget::Constellations,
+                    "storylines" => NavTarget::Storylines,
                     "discover" => NavTarget::Discover,
                     "unread" => NavTarget::Unread,
                     "starred" => NavTarget::Starred,
@@ -787,6 +809,13 @@ impl OmafeedsApp {
                 .unwrap_or_default();
             self.feed_health = db.list_feed_health().unwrap_or_default();
             self.cached_coverage_keys = db.list_cached_coverage_keys().unwrap_or_default();
+            self.storylines = db.list_storylines().unwrap_or_default();
+            if self
+                .selected_storyline_id
+                .is_none_or(|id| !self.storylines.iter().any(|s| s.id == id))
+            {
+                self.selected_storyline_id = self.storylines.first().map(|s| s.id);
+            }
         }
         self.reload_articles(cx);
         self.reload_catalog(cx);
@@ -951,7 +980,10 @@ impl OmafeedsApp {
         self.selected_catalog_category = entry.selected_catalog_category;
         if matches!(
             self.nav,
-            NavTarget::AiBriefing | NavTarget::Discover | NavTarget::Constellations
+            NavTarget::AiBriefing
+                | NavTarget::Constellations
+                | NavTarget::Storylines
+                | NavTarget::Discover
         ) {
             self.focus_mode = false;
         }
@@ -1006,6 +1038,7 @@ impl OmafeedsApp {
     pub fn select_nav(&mut self, target: NavTarget, cx: &mut Context<Self>) {
         self.context_menu = None;
         self.return_to_briefing = false;
+        self.return_to_storylines = false;
         self.nav = target;
         self.focus_mode = false;
         self.error_message = None;
@@ -1030,7 +1063,10 @@ impl OmafeedsApp {
         }
         if !matches!(
             self.nav,
-            NavTarget::AiBriefing | NavTarget::Discover | NavTarget::Constellations
+            NavTarget::AiBriefing
+                | NavTarget::Constellations
+                | NavTarget::Storylines
+                | NavTarget::Discover
         ) && self.selected_article_id.is_none()
         {
             self.selected_article_id = self.articles.first().map(|a| a.id);
@@ -1446,7 +1482,9 @@ impl OmafeedsApp {
     pub fn open_article_in_reader(&mut self, article_id: i64, cx: &mut Context<Self>) {
         self.context_menu = None;
         let from_briefing = self.nav == NavTarget::AiBriefing;
+        let from_storylines = self.nav == NavTarget::Storylines;
         self.return_to_briefing = from_briefing;
+        self.return_to_storylines = from_storylines;
         self.nav = NavTarget::AllArticles;
         self.unread_only = false;
         self.search_query.clear();
@@ -2923,6 +2961,7 @@ impl Render for OmafeedsApp {
             NavTarget::Constellations => self
                 .render_constellations_view(window, cx)
                 .into_any_element(),
+            NavTarget::Storylines => self.render_storylines_view(window, cx).into_any_element(),
             _ => self.render_reader_workspace(window, cx).into_any_element(),
         };
 
@@ -2976,6 +3015,9 @@ impl Render for OmafeedsApp {
             }))
             .on_action(cx.listener(|this, _: &GoConstellations, _, cx| {
                 this.select_nav(NavTarget::Constellations, cx);
+            }))
+            .on_action(cx.listener(|this, _: &GoStorylines, _, cx| {
+                this.select_nav(NavTarget::Storylines, cx);
             }))
             .on_action(cx.listener(|this, _: &NavigateBack, window, cx| {
                 this.handle_mouse_back(window, cx);

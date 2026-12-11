@@ -9,6 +9,7 @@ pub mod readability;
 pub mod service;
 pub mod signals;
 pub mod storage;
+pub mod storylines;
 pub mod theme;
 pub mod top_stories;
 pub mod ui;
