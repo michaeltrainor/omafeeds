@@ -31,7 +31,7 @@ use crate::signals::{
 use crate::readability::{fetch_full_article, is_likely_truncated_teaser};
 use crate::storage::Storage;
 use crate::theme::{OmarchyTheme, spawn_theme_watcher};
-use crate::top_stories::refresh_bar_status_file;
+use crate::top_stories::{BarPluginStatus, refresh_bar_status_file, refresh_bar_status_file_with_settings};
 use crate::ui::command_palette::{PaletteItem, PaletteMatch};
 use crate::ui::text_input::{TextInput, TextInputEvent, bind_text_input_keys};
 use crate::video::{LaunchOutcome, PlaybackPoll, VideoPlayer};
@@ -136,6 +136,7 @@ pub enum SettingsTab {
     Health,
     Signals,
     Data,
+    Plugin,
     Appearance,
 }
 
@@ -205,6 +206,8 @@ pub struct OmafeedsApp {
     // Modals & notifications
     pub active_modal: Option<ActiveModal>,
     pub settings_tab: SettingsTab,
+    pub bar_plugin_status: BarPluginStatus,
+    pub bar_plugin_busy: bool,
     pub feed_health: Vec<FeedHealthReport>,
     pub health_filter: Option<FeedHealthStatus>,
     pub repairing_feed_ids: HashSet<i64>,
@@ -476,6 +479,8 @@ impl OmafeedsApp {
             playing_video_url: None,
             active_modal: opts.initial_modal,
             settings_tab: SettingsTab::Agents,
+            bar_plugin_status: BarPluginStatus::default(),
+            bar_plugin_busy: false,
             feed_health: Vec::new(),
             health_filter: None,
             repairing_feed_ids: HashSet::new(),
@@ -595,9 +600,9 @@ impl OmafeedsApp {
         .detach();
     }
 
-    fn sync_bar_status(&self) {
+    pub(crate) fn sync_bar_status(&self) {
         if let Ok(db) = self.storage.lock() {
-            let _ = refresh_bar_status_file(&db);
+            let _ = refresh_bar_status_file_with_settings(&db, &self.settings);
         }
     }
 

@@ -2,7 +2,13 @@
 set -euo pipefail
 
 src_dir="$(cd "$(dirname "$0")" && pwd)"
-target_dir="${XDG_CONFIG_HOME:-$HOME/.config}/omarchy/plugins/mtd3v.omafeeds"
+plugins_dir="${XDG_CONFIG_HOME:-$HOME/.config}/omarchy/plugins"
+target_dir="$plugins_dir/mtd3v.omafeeds"
+legacy_dir="$plugins_dir/mtd3v.omafeed"
+
+if [ -d "$legacy_dir" ]; then
+  rm -rf "$legacy_dir"
+fi
 
 rm -rf "$target_dir"
 mkdir -p "$target_dir/i18n"

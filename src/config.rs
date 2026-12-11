@@ -6,6 +6,14 @@ use serde::{Deserialize, Serialize};
 
 use crate::models::{PresentationMode, SortOrder};
 
+fn default_bar_plugin_story_count() -> usize {
+    5
+}
+
+fn default_true() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct UserSettings {
@@ -30,6 +38,14 @@ pub struct UserSettings {
     pub notify_watchlist_on_sync: bool,
     #[serde(default)]
     pub auto_fetch_full_articles: bool,
+    #[serde(default = "default_bar_plugin_story_count")]
+    pub bar_plugin_story_count: usize,
+    #[serde(default = "default_true")]
+    pub bar_plugin_show_unread_badge: bool,
+    #[serde(default = "default_true")]
+    pub bar_plugin_highlight_breaking: bool,
+    #[serde(default = "default_true")]
+    pub bar_plugin_show_summaries: bool,
 }
 
 impl Default for UserSettings {
@@ -52,6 +68,10 @@ impl Default for UserSettings {
             watchlist_topics: Vec::new(),
             notify_watchlist_on_sync: false,
             auto_fetch_full_articles: false,
+            bar_plugin_story_count: default_bar_plugin_story_count(),
+            bar_plugin_show_unread_badge: true,
+            bar_plugin_highlight_breaking: true,
+            bar_plugin_show_summaries: true,
         }
     }
 }

@@ -1,7 +1,7 @@
 .pragma library
 
 var MAX_PAYLOAD_BYTES = 131072;
-var MAX_STORIES = 5;
+var MAX_STORIES = 10;
 
 function sanitizePlain(value, maxLen) {
   var limit = maxLen > 0 ? maxLen : 160;
@@ -33,6 +33,14 @@ function parseNonNegativeInt(value, cap) {
   return out;
 }
 
+function defaultDisplay() {
+  return {
+    showUnreadBadge: true,
+    highlightBreaking: true,
+    showSummaries: true
+  };
+}
+
 function emptyStatus() {
   return {
     unreadCount: 0,
@@ -40,6 +48,7 @@ function emptyStatus() {
     hasBreaking: false,
     updatedAt: "",
     briefGeneratedAt: "",
+    display: defaultDisplay(),
     stories: []
   };
 }
@@ -62,6 +71,19 @@ function parseStatusJson(raw) {
   var hasBreaking = Boolean(parsed.has_breaking) || breakingCount > 0;
   var updatedAt = sanitizePlain(parsed.updated_at || "", 40);
   var briefGeneratedAt = sanitizePlain(parsed.brief_generated_at || "", 40);
+
+  var rawDisplay = parsed.display && typeof parsed.display === "object" ? parsed.display : null;
+  var display = {
+    showUnreadBadge: rawDisplay && rawDisplay.show_unread_badge !== undefined
+      ? Boolean(rawDisplay.show_unread_badge)
+      : true,
+    highlightBreaking: rawDisplay && rawDisplay.highlight_breaking !== undefined
+      ? Boolean(rawDisplay.highlight_breaking)
+      : true,
+    showSummaries: rawDisplay && rawDisplay.show_summaries !== undefined
+      ? Boolean(rawDisplay.show_summaries)
+      : true
+  };
 
   var rawStories = Array.isArray(parsed.stories) ? parsed.stories : [];
   var stories = [];
@@ -97,6 +119,7 @@ function parseStatusJson(raw) {
     hasBreaking: hasBreaking,
     updatedAt: updatedAt,
     briefGeneratedAt: briefGeneratedAt,
+    display: display,
     stories: stories
   };
 }

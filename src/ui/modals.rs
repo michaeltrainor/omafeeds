@@ -210,6 +210,8 @@ impl OmafeedsApp {
                     this.settings_tab = tab;
                     if tab == SettingsTab::Health {
                         this.reload_feed_health(cx);
+                    } else if tab == SettingsTab::Plugin {
+                        this.refresh_bar_plugin_status(cx);
                     }
                     cx.notify();
                 }))
@@ -222,13 +224,14 @@ impl OmafeedsApp {
             SettingsTab::Health => self.render_settings_health_tab(cx).into_any_element(),
             SettingsTab::Signals => self.render_settings_signals_tab(cx).into_any_element(),
             SettingsTab::Data => self.render_settings_data_tab(cx).into_any_element(),
+            SettingsTab::Plugin => self.render_settings_plugin_tab(cx).into_any_element(),
             SettingsTab::Appearance => self.render_settings_appearance_tab().into_any_element(),
         };
 
         let dialog_width = if self.settings_tab == SettingsTab::Health {
             px(820.0)
         } else {
-            px(640.0)
+            px(720.0)
         };
 
         div()
@@ -284,6 +287,7 @@ impl OmafeedsApp {
                     .child(tab_btn(SettingsTab::Health, "Feed Health", cx))
                     .child(tab_btn(SettingsTab::Signals, "Signal Control", cx))
                     .child(tab_btn(SettingsTab::Data, "OPML & Data", cx))
+                    .child(tab_btn(SettingsTab::Plugin, "Top Bar", cx))
                     .child(tab_btn(SettingsTab::Appearance, "Omarchy Theme", cx)),
             )
             .child(
