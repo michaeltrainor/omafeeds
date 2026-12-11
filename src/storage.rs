@@ -18,7 +18,7 @@ use crate::models::{
 use crate::signals::{is_article_muted, matches_keyword};
 
 pub struct Storage {
-    conn: Connection,
+    pub(crate) conn: Connection,
 }
 
 impl Storage {
@@ -144,6 +144,7 @@ impl Storage {
         self.ensure_feed_health_columns()?;
         self.migrate_articles_full_content_columns()?;
         self.migrate_digests_columns()?;
+        self.init_storylines_schema()?;
         Ok(())
     }
 
@@ -641,7 +642,10 @@ impl Storage {
         let mut dyn_params: Vec<rusqlite::types::Value> = Vec::new();
 
         match nav {
-            NavTarget::AllArticles | NavTarget::AiBriefing | NavTarget::Discover => {}
+            NavTarget::AllArticles
+            | NavTarget::AiBriefing
+            | NavTarget::Storylines
+            | NavTarget::Discover => {}
             NavTarget::Unread => {
                 sql.push_str(" AND a.is_read = 0");
             }

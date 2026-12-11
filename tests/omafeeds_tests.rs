@@ -3358,3 +3358,360 @@ fn bar_plugin_files_install_update_legacy_cleanup_and_uninstall() {
     assert!(!after.up_to_date);
     assert!(!uninstall_bar_plugin_files(plugins_dir).expect("idempotent uninstall"));
 }
+
+// --- Living Storylines ---
+
+#[test]
+fn storylines_sqlite_crud_chronological_order_pin_and_preserve() {
+    use chrono::{Duration, Utc};
+    use omafeeds::storylines::{
+        StorylineArticleLink, StorylineExtraction, StorylineStage, StorylineUpdate,
+    };
+
+    let db = Storage::open_in_memory().expect("in-memory db");
+    let feed_id = db
+        .add_feed(
+            "Systems Weekly",
+            "https://example.org/rss.xml",
+            "https://example.org",
+            "Tech",
+            "Systems engineering",
+            None,
+        )
+        .expect("add feed");
+
+    let now = Utc::now();
+    let parsed = vec![
+        ParsedArticle {
+            guid: "sl-1".into(),
+            title: "Rust Compiler Gains Parallel Frontend".into(),
+            url: "https://example.org/sl-1".into(),
+            author: Some("Alice".into()),
+            summary: "Initial announcement of parallel rustc frontend.".into(),
+            content_html: "<p>Announcement</p>".into(),
+            content_text: "Announcement".into(),
+            image_url: None,
+            published_at: now - Duration::days(10),
+        },
+        ParsedArticle {
+            guid: "sl-2".into(),
+            title: "Benchmarking Parallel Rustc on Large Workspaces".into(),
+            url: "https://example.org/sl-2".into(),
+            author: Some("Bob".into()),
+            summary: "Detailed compile-time benchmarks and memory profiles.".into(),
+            content_html: "<p>Benchmarks</p>".into(),
+            content_text: "Benchmarks".into(),
+            image_url: None,
+            published_at: now - Duration::days(5),
+        },
+        ParsedArticle {
+            guid: "sl-3".into(),
+            title: "Why Build Latency Shapes Software Architecture".into(),
+            url: "https://example.org/sl-3".into(),
+            author: Some("Carol".into()),
+            summary: "Long-form essay on fast feedback loops.".into(),
+            content_html: "<p>Essay</p>".into(),
+            content_text: "Essay".into(),
+            image_url: None,
+            published_at: now - Duration::days(1),
+        },
+    ];
+    let ids = db
+        .upsert_articles_returning_new_ids(feed_id, &parsed)
+        .expect("insert articles");
+    assert_eq!(ids.len(), 3);
+
+    // Initial extraction creates a storyline with News + Tech articles.
+    let initial = StorylineExtraction {
+        storylines: vec![StorylineUpdate {
+            existing_storyline_id: None,
+            slug: "parallel-rustc".into(),
+            title: "Parallel Rust Compiler Frontend".into(),
+            topic_summary: "Tracking rustc's move to a parallel frontend.".into(),
+            delta_summary: "Initial benchmarks landed showing 30% faster builds.".into(),
+            articles: vec![
+                StorylineArticleLink {
+                    article_id: ids[1],
+                    stage: StorylineStage::Tech,
+                    milestone_note: "First real-world workspace benchmarks.".into(),
+                },
+                StorylineArticleLink {
+                    article_id: ids[0],
+                    stage: StorylineStage::News,
+                    milestone_note: "Feature announced on nightly.".into(),
+                },
+            ],
+        }],
+    };
+    let affected = db
+        .apply_storyline_extraction(&initial, "grok")
+        .expect("apply initial");
+    assert_eq!(affected.len(), 1);
+    let sid = affected[0];
+
+    // Pin storyline and verify ordering + chronological News -> Tech articles.
+    assert!(db.toggle_storyline_pinned(sid).expect("pin storyline"));
+    let list = db.list_storylines().expect("list storylines");
+    assert_eq!(list.len(), 1);
+    assert!(list[0].is_pinned);
+    assert_eq!(list[0].articles.len(), 2);
+    assert_eq!(list[0].articles[0].article_id, ids[0]);
+    assert_eq!(list[0].articles[0].stage, StorylineStage::News);
+    assert_eq!(list[0].articles[1].article_id, ids[1]);
+    assert_eq!(list[0].articles[1].stage, StorylineStage::Tech);
+    let original_first_seen = list[0].first_seen_at;
+
+    // Subsequent update threads the Essay article in, updates delta, and preserves pin + first_seen_at.
+    let followup = StorylineExtraction {
+        storylines: vec![StorylineUpdate {
+            existing_storyline_id: Some(sid),
+            slug: "parallel-rustc".into(),
+            title: "Parallel Rust Compiler Frontend".into(),
+            topic_summary: "Tracking rustc's parallel frontend rollout and impact.".into(),
+            delta_summary: "New essays explore how faster compiles reshape monorepo design.".into(),
+            articles: vec![StorylineArticleLink {
+                article_id: ids[2],
+                stage: StorylineStage::Essay,
+                milestone_note: "Synthesizes architectural implications.".into(),
+            }],
+        }],
+    };
+    db.apply_storyline_extraction(&followup, "grok")
+        .expect("apply followup");
+
+    let updated = db
+        .get_storyline(sid)
+        .expect("get storyline")
+        .expect("storyline exists");
+    assert!(updated.is_pinned, "pin flag must be preserved across updates");
+    assert_eq!(updated.first_seen_at, original_first_seen);
+    assert_eq!(updated.articles.len(), 3);
+    assert_eq!(updated.stage_counts(), (1, 1, 1));
+    assert_eq!(updated.articles[2].article_id, ids[2]);
+    assert_eq!(updated.articles[2].stage, StorylineStage::Essay);
+    assert!(updated.delta_summary.contains("monorepo"));
+
+    // Delete cascades cleanly.
+    db.delete_storyline(sid).expect("delete storyline");
+    assert!(db.list_storylines().expect("list empty").is_empty());
+}
+
+#[test]
+fn storylines_prompt_and_grok_json_schema_parsing() {
+    use chrono::Utc;
+    use omafeeds::storylines::{
+        STORYLINES_JSON_SCHEMA, Storyline, StorylineStage, build_storylines_prompt,
+        normalize_storyline_slug, parse_storylines_json,
+    };
+
+    // Schema must be valid JSON with additionalProperties: false.
+    let schema_val: serde_json::Value =
+        serde_json::from_str(STORYLINES_JSON_SCHEMA).expect("valid storylines schema JSON");
+    assert_eq!(schema_val["additionalProperties"], false);
+
+    let now = Utc::now();
+    let articles = vec![
+        Article {
+            id: 101,
+            feed_id: 1,
+            feed_title: "TechWire".into(),
+            feed_category: "Tech".into(),
+            guid: "g1".into(),
+            title: "Open-Weight Reasoning Model v2 Ships".into(),
+            url: "https://example.org/101".into(),
+            author: None,
+            summary: "New open weights released.".into(),
+            content_html: String::new(),
+            content_text: String::new(),
+            image_url: None,
+            published_at: now,
+            is_read: false,
+            is_starred: false,
+            is_read_later: false,
+            ai_summary: None,
+            ai_takeaways: None,
+            full_content_html: None,
+            full_content_text: None,
+            full_image_url: None,
+            full_fetched_at: None,
+        },
+        Article {
+            id: 102,
+            feed_id: 2,
+            feed_title: "DeepSystems".into(),
+            feed_category: "AI".into(),
+            guid: "g2".into(),
+            title: "Inside the Attention Kernel of Model v2".into(),
+            url: "https://example.org/102".into(),
+            author: None,
+            summary: "Kernel benchmarks and quantization analysis.".into(),
+            content_html: String::new(),
+            content_text: String::new(),
+            image_url: None,
+            published_at: now,
+            is_read: false,
+            is_starred: false,
+            is_read_later: false,
+            ai_summary: None,
+            ai_takeaways: None,
+            full_content_html: None,
+            full_content_text: None,
+            full_image_url: None,
+            full_fetched_at: None,
+        },
+    ];
+
+    let existing = vec![Storyline {
+        id: 7,
+        slug: "open-weight-reasoning".into(),
+        title: "Open-Weight Reasoning Models".into(),
+        topic_summary: "Tracking open-weight reasoning releases.".into(),
+        delta_summary: "v1 launched last week.".into(),
+        is_pinned: true,
+        first_seen_at: now,
+        last_updated_at: now,
+        agent_name: "grok".into(),
+        articles: Vec::new(),
+    }];
+
+    let prompt = build_storylines_prompt(&existing, &articles, 14);
+    assert!(prompt.contains("storyline_id=7"));
+    assert!(prompt.contains("open-weight-reasoning"));
+    assert!(prompt.contains("[id=101]"));
+    assert!(prompt.contains("[id=102]"));
+
+    // Parse Grok `--output-format json --json-schema` structured_output envelope,
+    // filtering out hallucinated article_id 999 and deduplicating 101.
+    let grok_envelope = r#"{
+        "type": "result",
+        "is_error": false,
+        "structured_output": {
+            "storylines": [
+                {
+                    "existing_storyline_id": 7,
+                    "slug": "ignored-when-existing",
+                    "title": "Open-Weight Reasoning Models",
+                    "topic_summary": "Evolution of open-weight reasoning architectures.",
+                    "delta_summary": "v2 shipped this week with verified kernel speedups.",
+                    "articles": [
+                        {"article_id": 101, "stage": "news", "milestone_note": "v2 release announced."},
+                        {"article_id": 101, "stage": "news", "milestone_note": "duplicate id ignored."},
+                        {"article_id": 102, "stage": "technical", "milestone_note": "Deep dive on attention kernels."},
+                        {"article_id": 999, "stage": "essay", "milestone_note": "hallucinated id filtered out."}
+                    ]
+                }
+            ]
+        }
+    }"#;
+
+    let parsed = parse_storylines_json(grok_envelope, &articles, &existing)
+        .expect("parse grok storyline envelope");
+    assert_eq!(parsed.storylines.len(), 1);
+    let sl = &parsed.storylines[0];
+    assert_eq!(sl.existing_storyline_id, Some(7));
+    assert_eq!(sl.slug, "open-weight-reasoning");
+    assert_eq!(sl.articles.len(), 2);
+    assert_eq!(sl.articles[0].article_id, 101);
+    assert_eq!(sl.articles[0].stage, StorylineStage::News);
+    assert_eq!(sl.articles[1].article_id, 102);
+    assert_eq!(sl.articles[1].stage, StorylineStage::Tech);
+
+    // Error envelope must surface as Err.
+    let err_env = r#"{"is_error": true, "result": "rate limit exceeded"}"#;
+    assert!(parse_storylines_json(err_env, &articles, &existing).is_err());
+
+    assert_eq!(
+        normalize_storyline_slug("", "Wayland & Linux Desktop 2026!"),
+        "wayland-linux-desktop-2026"
+    );
+    assert_eq!(NavTarget::Storylines.title(&[]), "Living Storylines");
+}
+
+#[test]
+fn storylines_end_to_end_with_mock_agent() {
+    use chrono::Utc;
+    use omafeeds::storylines::run_storylines_update;
+
+    let dir = TempDir::new().expect("tempdir");
+    let script = dir.path().join("mock-storylines-agent.sh");
+    fs::write(
+        &script,
+        r#"#!/bin/sh
+cat <<'EOF'
+{
+  "storylines": [
+    {
+      "existing_storyline_id": null,
+      "slug": "linux-wayland-hdr",
+      "title": "Linux Wayland HDR Adoption",
+      "topic_summary": "Tracking HDR protocol and compositor support on Linux.",
+      "delta_summary": "Compositors merged color-management v1 and essays weigh desktop readiness.",
+      "articles": [
+        {"article_id": 1, "stage": "news", "milestone_note": "Protocol v1 merged."},
+        {"article_id": 2, "stage": "essay", "milestone_note": "State of Linux HDR reflection."}
+      ]
+    }
+  ]
+}
+EOF
+"#,
+    )
+    .expect("write mock script");
+    let mut perms = fs::metadata(&script).unwrap().permissions();
+    perms.set_mode(0o755);
+    fs::set_permissions(&script, perms).unwrap();
+
+    let db = Storage::open_in_memory().expect("db");
+    let feed_id = db
+        .add_feed("Linux Desk", "https://example.org/linux.xml", "", "Linux", "", None)
+        .unwrap();
+    let now = Utc::now();
+    db.upsert_articles(
+        feed_id,
+        &[
+            ParsedArticle {
+                guid: "hdr-1".into(),
+                title: "Wayland Color Management v1 Merged".into(),
+                url: "https://example.org/hdr-1".into(),
+                author: None,
+                summary: "Protocol milestone.".into(),
+                content_html: String::new(),
+                content_text: String::new(),
+                image_url: None,
+                published_at: now - chrono::Duration::days(6),
+            },
+            ParsedArticle {
+                guid: "hdr-2".into(),
+                title: "Reflecting on HDR on the Linux Desktop".into(),
+                url: "https://example.org/hdr-2".into(),
+                author: None,
+                summary: "Long-form essay.".into(),
+                content_html: String::new(),
+                content_text: String::new(),
+                image_url: None,
+                published_at: now - chrono::Duration::days(1),
+            },
+        ],
+    )
+    .unwrap();
+
+    let recent = db.query_articles_for_storylines(14, 50).unwrap();
+    assert_eq!(recent.len(), 2);
+
+    let mut settings = UserSettings::default();
+    settings.preferred_agent = "custom".into();
+    settings.custom_agent_command = script.to_string_lossy().into_owned();
+
+    let (agent_id, extraction) =
+        run_storylines_update(&settings, &[], &recent, 14).expect("run mock storylines");
+    assert_eq!(agent_id, "custom");
+    assert_eq!(extraction.storylines.len(), 1);
+
+    db.apply_storyline_extraction(&extraction, &agent_id)
+        .expect("persist extracted storylines");
+    let stored = db.list_storylines().expect("list stored storylines");
+    assert_eq!(stored.len(), 1);
+    assert_eq!(stored[0].slug, "linux-wayland-hdr");
+    assert_eq!(stored[0].articles.len(), 2);
+    assert_eq!(stored[0].stage_counts(), (1, 0, 1));
+}

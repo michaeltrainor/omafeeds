@@ -623,6 +623,15 @@ impl OmafeedsApp {
                                 cx,
                             ))
                             .child(smart_nav_row(
+                                "nav-storylines",
+                                "◈",
+                                "Living Storylines",
+                                Some(self.storylines.len()),
+                                false,
+                                NavTarget::Storylines,
+                                cx,
+                            ))
+                            .child(smart_nav_row(
                                 "nav-discover",
                                 "◎",
                                 "Discover & Catalog",
@@ -632,6 +641,89 @@ impl OmafeedsApp {
                                 cx,
                             )),
                     )
+                    // Pinned Storylines quick-access list
+                    .when(self.storylines.iter().any(|s| s.is_pinned), |el| {
+                        let pinned: Vec<_> = self
+                            .storylines
+                            .iter()
+                            .filter(|s| s.is_pinned)
+                            .take(6)
+                            .collect();
+                        let mut pinned_col = div().flex().flex_col().gap_0p5().child(
+                            div()
+                                .px_2()
+                                .pb_0p5()
+                                .text_xs()
+                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                .text_color(t.fg_subtle)
+                                .child("PINNED STORYLINES"),
+                        );
+                        for s in pinned {
+                            let sid = s.id;
+                            let active = self.nav == NavTarget::Storylines
+                                && self.selected_storyline_id == Some(sid);
+                            let t_p = t.clone();
+                            pinned_col = pinned_col.child(
+                                div()
+                                    .id(("sidebar-pinned-storyline", sid as usize))
+                                    .cursor_pointer()
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap_2()
+                                    .px_2p5()
+                                    .py_1()
+                                    .rounded(t_p.small_radius())
+                                    .bg(if active {
+                                        t_p.accent_soft
+                                    } else {
+                                        gpui::transparent_black()
+                                    })
+                                    .hover(|st| {
+                                        st.bg(if active {
+                                            t_p.accent_soft
+                                        } else {
+                                            t_p.surface_hover
+                                        })
+                                    })
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.open_storyline(sid, cx);
+                                    }))
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap_1p5()
+                                            .flex_1()
+                                            .min_w(px(0.0))
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .text_color(t_p.yellow)
+                                                    .child("★"),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .text_color(if active {
+                                                        t_p.fg_bright
+                                                    } else {
+                                                        t_p.fg
+                                                    })
+                                                    .truncate()
+                                                    .child(s.title.clone()),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(t_p.fg_subtle)
+                                            .child(format!("{}", s.articles.len())),
+                                    ),
+                            );
+                        }
+                        el.child(pinned_col)
+                    })
                     // Subscribed feeds tree
                     .child(
                         div()
