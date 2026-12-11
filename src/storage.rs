@@ -1,3 +1,4 @@
+use std::cell::RefCell;
 use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -14,6 +15,7 @@ use crate::bridges::{
 };
 use crate::catalog::curated_catalog;
 use crate::feeds::{ParsedArticle, starter_subscriptions};
+use crate::graph::RelatedArticle;
 use crate::models::{
     Article, BriefScope, BriefWindow, CatalogEntry, CoverageComparison, DigestRecord, Feed,
     FeedHealthReport, NavTarget, SmartCounts, SortOrder, classify_feed_health,
@@ -22,6 +24,8 @@ use crate::signals::{is_article_muted, matches_keyword};
 
 pub struct Storage {
     pub(crate) conn: Connection,
+    /// Last `find_related_articles` result, so the reader can repaint without re-querying.
+    related_cache: RefCell<Option<(i64, usize, Vec<RelatedArticle>)>>,
 }
 
 impl Storage {
@@ -51,14 +55,20 @@ impl Storage {
             .with_context(|| format!("opening SQLite DB at {}", path.display()))?;
         conn.busy_timeout(Duration::from_millis(5000))
             .context("configuring SQLite busy_timeout")?;
-        let storage = Self { conn };
+        let storage = Self {
+            conn,
+            related_cache: RefCell::new(None),
+        };
         storage.init_schema()?;
         Ok(storage)
     }
 
     pub fn open_in_memory() -> Result<Self> {
         let conn = Connection::open_in_memory().context("opening in-memory SQLite DB")?;
-        let storage = Self { conn };
+        let storage = Self {
+            conn,
+            related_cache: RefCell::new(None),
+        };
         storage.init_schema()?;
         Ok(storage)
     }
@@ -209,6 +219,10 @@ impl Storage {
         self.migrate_articles_full_content_columns()?;
         self.migrate_digests_columns()?;
         self.init_storylines_schema()?;
+        crate::graph::ensure_schema(&self.conn)?;
+        if let Err(err) = crate::graph::backfill_unindexed(&self.conn, 500) {
+            log::warn!("concept backfill failed: {err:#}");
+        }
         Ok(())
     }
 
@@ -626,6 +640,7 @@ impl Storage {
     ) -> Result<Vec<i64>> {
         let now = Utc::now().to_rfc3339();
         let mut new_ids = Vec::new();
+        let mut touched = Vec::new();
         let tx = rusqlite::Transaction::new_unchecked(
             &self.conn,
             rusqlite::TransactionBehavior::Immediate,
@@ -663,12 +678,22 @@ impl Storage {
                     a.published_at.to_rfc3339(),
                     now,
                 ])?;
+                let id: i64 = tx.query_row(
+                    "SELECT id FROM articles WHERE feed_id = ?1 AND guid = ?2",
+                    params![feed_id, a.guid],
+                    |r| r.get(0),
+                )?;
                 if existed == 0 {
-                    new_ids.push(tx.last_insert_rowid());
+                    new_ids.push(id);
                 }
+                touched.push(id);
             }
         }
         tx.commit()?;
+        self.invalidate_related_cache();
+        if let Err(err) = crate::graph::index_articles(&self.conn, &touched) {
+            log::warn!("concept index update failed: {err:#}");
+        }
         Ok(new_ids)
     }
 
@@ -1223,7 +1248,55 @@ impl Storage {
              WHERE id = ?5",
             params![full_html, full_text, hero_image_url, now.to_rfc3339(), article_id],
         )?;
+        self.invalidate_related_cache();
+        if let Err(err) = crate::graph::index_article(&self.conn, article_id) {
+            log::warn!("concept index update failed: {err:#}");
+        }
         Ok(now)
+    }
+
+    fn invalidate_related_cache(&self) {
+        *self.related_cache.borrow_mut() = None;
+    }
+
+    /// Cross-feed articles that share local concepts with `article_id`.
+    /// The last result is cached so reader repaints stay off the query path.
+    pub fn find_related_articles(
+        &self,
+        article_id: i64,
+        limit: usize,
+    ) -> Result<Vec<RelatedArticle>> {
+        {
+            let cache = self.related_cache.borrow();
+            if let Some((cached_id, cached_limit, hits)) = cache.as_ref()
+                && *cached_id == article_id
+                && *cached_limit == limit
+            {
+                return Ok(hits.clone());
+            }
+        }
+        let hits = crate::graph::find_related(&self.conn, article_id, limit)?;
+        *self.related_cache.borrow_mut() = Some((article_id, limit, hits.clone()));
+        Ok(hits)
+    }
+
+    /// Same lookup as `find_related_articles`, always reading SQLite.
+    pub fn uncached_find_related_articles(
+        &self,
+        article_id: i64,
+        limit: usize,
+    ) -> Result<Vec<RelatedArticle>> {
+        crate::graph::find_related(&self.conn, article_id, limit)
+    }
+
+    /// Concepts stored for an article, highest weight first. Omits index bookkeeping rows.
+    pub fn list_article_concepts(&self, article_id: i64) -> Result<Vec<(String, String, f64)>> {
+        crate::graph::list_article_concepts(&self.conn, article_id)
+    }
+
+    /// Article ids whose indexed text matches an FTS5 query.
+    pub fn search_fts(&self, query: &str) -> Result<Vec<i64>> {
+        crate::graph::search_fts(&self.conn, query)
     }
 
     // --- Catalog ---
