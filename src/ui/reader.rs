@@ -1,8 +1,8 @@
-use gpui::{Context, ObjectFit, Window, div, img, prelude::*, px};
+use gpui::{Context, MouseButton, MouseDownEvent, ObjectFit, Window, div, img, point, prelude::*, px};
 
 use crate::feeds::parse_content_blocks;
 use crate::models::{
-    AiActionKind, BriefScope, BriefStory, BriefWindow, ContentBlock, DailyBriefEdition,
+    AiActionKind, BriefScope, BriefStory, BriefWindow, ContentBlock, DailyBriefEdition, NavTarget,
     PresentationMode, VideoProvider,
 };
 use crate::readability::is_likely_truncated_teaser;
@@ -66,8 +66,12 @@ impl OmafeedsApp {
         };
 
         let id = article.id;
+        let feed_id = article.feed_id;
+        let feed_category = article.feed_category.clone();
         let url = article.url.clone();
         let url_for_err = url.clone();
+        let url_for_title_mid = url.clone();
+        let article_for_ctx = article.clone();
         let has_full = article.has_full_content();
         let is_fetching_full = self.full_fetch_busy.contains(&id);
         let full_fetch_err = self.full_fetch_errors.get(&id).cloned();
@@ -246,12 +250,20 @@ impl OmafeedsApp {
         let total_articles = self.articles.len();
 
         div()
+            .id("reader-pane-root")
             .flex()
             .flex_col()
             .flex_1()
             .min_w(px(340.0))
             .h_full()
             .bg(t.bg)
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
+                    cx.stop_propagation();
+                    this.open_article_context_menu(ev.position, &article_for_ctx, true, cx);
+                }),
+            )
             // Reader top action strip
             .child(
                 div()
@@ -352,6 +364,56 @@ impl OmafeedsApp {
                                     .map(|i| format!("{} / {}", i + 1, total_articles))
                                     .unwrap_or_default();
                                 el.child(
+                                    div()
+                                        .id("reader-focus-hist-back")
+                                        .cursor_pointer()
+                                        .px_1p5()
+                                        .py_1()
+                                        .rounded(t.small_radius())
+                                        .bg(t.bg_elevated)
+                                        .text_xs()
+                                        .text_color(if self.nav_history.can_go_back() {
+                                            t.fg
+                                        } else {
+                                            t.fg_subtle
+                                        })
+                                        .opacity(if self.nav_history.can_go_back() {
+                                            1.0
+                                        } else {
+                                            0.45
+                                        })
+                                        .hover(|s| s.bg(t.surface_hover))
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.navigate_back(cx);
+                                        }))
+                                        .child("‹"),
+                                )
+                                .child(
+                                    div()
+                                        .id("reader-focus-hist-fwd")
+                                        .cursor_pointer()
+                                        .px_1p5()
+                                        .py_1()
+                                        .rounded(t.small_radius())
+                                        .bg(t.bg_elevated)
+                                        .text_xs()
+                                        .text_color(if self.nav_history.can_go_forward() {
+                                            t.fg
+                                        } else {
+                                            t.fg_subtle
+                                        })
+                                        .opacity(if self.nav_history.can_go_forward() {
+                                            1.0
+                                        } else {
+                                            0.45
+                                        })
+                                        .hover(|s| s.bg(t.surface_hover))
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.navigate_forward(cx);
+                                        }))
+                                        .child("›"),
+                                )
+                                .child(
                                     div()
                                         .id("reader-focus-prev")
                                         .cursor_pointer()
@@ -864,15 +926,35 @@ impl OmafeedsApp {
                                     .text_color(t.fg_muted)
                                     .child(
                                         div()
+                                            .id("reader-meta-feed-link")
+                                            .cursor_pointer()
                                             .px_2()
                                             .py_0p5()
                                             .rounded(t.small_radius())
                                             .bg(t.accent_soft)
                                             .font_weight(gpui::FontWeight::SEMIBOLD)
                                             .text_color(t.accent)
+                                            .hover(|s| s.opacity(0.85))
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.select_nav(NavTarget::Feed(feed_id), cx);
+                                            }))
                                             .child(article.feed_title.clone()),
                                     )
-                                    .child(article.feed_category.clone())
+                                    .child(
+                                        div()
+                                            .id("reader-meta-cat-link")
+                                            .cursor_pointer()
+                                            .hover(|s| s.text_color(t.fg_bright).underline())
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                if !feed_category.is_empty() {
+                                                    this.select_nav(
+                                                        NavTarget::Category(feed_category.clone()),
+                                                        cx,
+                                                    );
+                                                }
+                                            }))
+                                            .child(article.feed_category.clone()),
+                                    )
                                     .when_some(article.author.clone(), |d, a| {
                                         d.child(format!("· By {a}"))
                                     })
@@ -894,10 +976,18 @@ impl OmafeedsApp {
                             // Article Title
                             .child(
                                 div()
+                                    .id("reader-article-title")
                                     .text_2xl()
                                     .line_height(px(34.0))
                                     .font_weight(gpui::FontWeight::BOLD)
                                     .text_color(t.fg_bright)
+                                    .on_mouse_down(
+                                        MouseButton::Middle,
+                                        cx.listener(move |this, _, _, cx| {
+                                            cx.stop_propagation();
+                                            this.open_article_in_browser(&url_for_title_mid, cx);
+                                        }),
+                                    )
                                     .child(article.title.clone()),
                             )
                             // Lead hero image
@@ -1283,6 +1373,8 @@ impl OmafeedsApp {
                     })
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.selected_digest_id = Some(d_id);
+                        this.digest_scroll.set_offset(point(px(0.0), px(0.0)));
+                        this.record_nav_history();
                         cx.notify();
                     }))
                     .child(
@@ -1697,6 +1789,8 @@ impl OmafeedsApp {
                 let art_id = article.id;
                 let unread = !article.is_read;
                 let t_a = t.clone();
+                let article_for_ctx = article.clone();
+                let mid_url = article.url.clone();
                 let watch_hits = matched_watchlist_topics(
                     article,
                     &self.settings.watchlist_topics,
@@ -1723,6 +1817,25 @@ impl OmafeedsApp {
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.open_article_in_reader(art_id, cx);
                         }))
+                        .on_mouse_down(
+                            MouseButton::Right,
+                            cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
+                                cx.stop_propagation();
+                                this.open_article_context_menu(
+                                    ev.position,
+                                    &article_for_ctx,
+                                    false,
+                                    cx,
+                                );
+                            }),
+                        )
+                        .on_mouse_down(
+                            MouseButton::Middle,
+                            cx.listener(move |this, _, _, cx| {
+                                cx.stop_propagation();
+                                this.middle_click_open_article(art_id, &mid_url, cx);
+                            }),
+                        )
                         .child(
                             div()
                                 .flex()
@@ -2181,6 +2294,8 @@ impl OmafeedsApp {
         let t = self.theme.clone();
         let art_id = story.article_id;
         let url_open = story.url.clone();
+        let url_mid = story.url.clone();
+        let story_for_ctx = story.clone();
         let hero_path = if self.settings.show_thumbnails {
             story
                 .image_url
@@ -2206,6 +2321,20 @@ impl OmafeedsApp {
             .on_click(cx.listener(move |this, _, _, cx| {
                 this.open_article_in_reader(art_id, cx);
             }))
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
+                    cx.stop_propagation();
+                    this.open_brief_story_context_menu(ev.position, story_for_ctx.clone(), cx);
+                }),
+            )
+            .on_mouse_down(
+                MouseButton::Middle,
+                cx.listener(move |this, _, _, cx| {
+                    cx.stop_propagation();
+                    this.middle_click_open_article(art_id, &url_mid, cx);
+                }),
+            )
             .child(div().w_full().h(px(3.0)).bg(t.accent))
             .child(
                 div()
@@ -2353,6 +2482,8 @@ impl OmafeedsApp {
         let t = self.theme.clone();
         let art_id = story.article_id;
         let url_open = story.url.clone();
+        let url_mid = story.url.clone();
+        let story_for_ctx = story.clone();
         let thumb_path = if show_thumb && self.settings.show_thumbnails {
             story
                 .image_url
@@ -2381,6 +2512,20 @@ impl OmafeedsApp {
             .on_click(cx.listener(move |this, _, _, cx| {
                 this.open_article_in_reader(art_id, cx);
             }))
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
+                    cx.stop_propagation();
+                    this.open_brief_story_context_menu(ev.position, story_for_ctx.clone(), cx);
+                }),
+            )
+            .on_mouse_down(
+                MouseButton::Middle,
+                cx.listener(move |this, _, _, cx| {
+                    cx.stop_propagation();
+                    this.middle_click_open_article(art_id, &url_mid, cx);
+                }),
+            )
             .child(
                 div()
                     .flex()
@@ -2528,6 +2673,7 @@ impl OmafeedsApp {
         );
         for cov in &story.also_covered_by {
             let cov_id = cov.article_id;
+            let cov_url = cov.url.clone();
             let t_c = t.clone();
             row = row.child(
                 div()
@@ -2552,6 +2698,13 @@ impl OmafeedsApp {
                         cx.stop_propagation();
                         this.open_article_in_reader(cov_id, cx);
                     }))
+                    .on_mouse_down(
+                        MouseButton::Middle,
+                        cx.listener(move |this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.middle_click_open_article(cov_id, &cov_url, cx);
+                        }),
+                    )
                     .child(cov.source_name.clone()),
             );
         }

@@ -2990,3 +2990,229 @@ fn mpv_pip_args_and_player_fallback_and_cleanup() {
     assert_eq!(player.active_url(), None);
     assert!(!player.stop());
 }
+
+#[test]
+fn nav_history_tracks_back_forward_dedup_branch_truncation_cap_and_feed_pruning() {
+    use omafeeds::ui::nav_history::{NavEntry, NavHistory};
+
+    let mut brief = NavEntry::new(NavTarget::AiBriefing);
+    brief.selected_digest_id = Some(10);
+    brief.brief_window = BriefWindow::Today;
+
+    let mut history = NavHistory::with_capacity(brief.clone(), 4);
+    assert!(!history.can_go_back());
+    assert!(!history.can_go_forward());
+    assert_eq!(history.current(), &brief);
+
+    // Duplicate push is a no-op.
+    assert!(!history.push(brief.clone()));
+    assert_eq!(history.len(), 1);
+
+    // Navigate from Daily Brief -> Article 42 -> Feed 7 -> Discover("Rust").
+    let mut art_42 = NavEntry::new(NavTarget::AllArticles);
+    art_42.selected_article_id = Some(42);
+    assert!(history.push(art_42.clone()));
+
+    let mut feed_7 = NavEntry::new(NavTarget::Feed(7));
+    feed_7.selected_article_id = Some(99);
+    assert!(history.push(feed_7.clone()));
+
+    let mut discover_rust = NavEntry::new(NavTarget::Discover);
+    discover_rust.selected_catalog_category = "Rust".into();
+    assert!(history.push(discover_rust.clone()));
+
+    assert_eq!(history.len(), 4);
+    assert!(history.can_go_back());
+    assert!(!history.can_go_forward());
+
+    // Back twice -> lands on Article 42, then Brief.
+    assert_eq!(history.go_back(), Some(feed_7.clone()));
+    assert_eq!(history.go_back(), Some(art_42.clone()));
+    assert!(history.can_go_back());
+    assert!(history.can_go_forward());
+
+    // Forward once -> Feed 7.
+    assert_eq!(history.go_forward(), Some(feed_7.clone()));
+
+    // Pushing a new target truncates forward branch (Discover("Rust") is dropped).
+    let starred = NavEntry::new(NavTarget::Starred);
+    assert!(history.push(starred.clone()));
+    assert!(!history.can_go_forward());
+    assert_eq!(history.len(), 4);
+
+    // Pushing beyond capacity (4) evicts oldest entry (brief).
+    let unread = NavEntry::new(NavTarget::Unread);
+    assert!(history.push(unread.clone()));
+    assert_eq!(history.len(), 4);
+    assert_eq!(history.current(), &unread);
+
+    // Pruning feed 7 removes Feed(7) and keeps cursor valid.
+    history.prune_feed(7);
+    assert_eq!(history.current(), &unread);
+    assert_eq!(history.go_back(), Some(starred));
+    assert_eq!(history.go_back(), Some(art_42));
+    assert_eq!(history.go_back(), None);
+}
+
+#[test]
+fn context_menu_builders_and_viewport_clamping() {
+    use omafeeds::models::CatalogEntry;
+    use omafeeds::ui::context_menu::{
+        ContextMenuAction, ContextMenuEntry, ContextMenuTarget, build_context_menu_entries,
+        clamp_menu_position, estimate_menu_height,
+    };
+
+    // Sidebar feed menu has open, mark read, refresh, browser, copy, and destructive unsubscribe.
+    let feed_entries = build_context_menu_entries(&ContextMenuTarget::SidebarFeed {
+        feed_id: 12,
+        title: "Rust Blog".into(),
+        url: "https://blog.rust-lang.org/feed.xml".into(),
+        site_url: "https://blog.rust-lang.org".into(),
+    });
+    assert!(feed_entries.iter().any(|e| matches!(
+        e,
+        ContextMenuEntry::Item {
+            action: ContextMenuAction::MarkNavRead(NavTarget::Feed(12)),
+            ..
+        }
+    )));
+    assert!(feed_entries.iter().any(|e| matches!(
+        e,
+        ContextMenuEntry::Item {
+            danger: true,
+            action: ContextMenuAction::UnsubscribeFeed(12),
+            ..
+        }
+    )));
+
+    // Sidebar category menu includes Brief Category and Mark All Read.
+    let cat_entries = build_context_menu_entries(&ContextMenuTarget::SidebarCategory {
+        category: "Tech".into(),
+        collapsed: false,
+    });
+    assert!(cat_entries.iter().any(|e| matches!(
+        e,
+        ContextMenuEntry::Item {
+            action: ContextMenuAction::BriefCategory(c),
+            ..
+        } if c == "Tech"
+    )));
+    assert!(cat_entries.iter().any(|e| matches!(
+        e,
+        ContextMenuEntry::Item {
+            action: ContextMenuAction::MarkNavRead(NavTarget::Category(c)),
+            ..
+        } if c == "Tech"
+    )));
+
+    // Article menu omits "Open in Reader" when already in_reader, includes it otherwise.
+    let list_art = build_context_menu_entries(&ContextMenuTarget::Article {
+        article_id: 5,
+        feed_id: 2,
+        url: "https://example.org/post".into(),
+        is_read: false,
+        is_starred: false,
+        is_read_later: false,
+        has_full_content: false,
+        viewing_full: false,
+        in_reader: false,
+    });
+    assert!(list_art.iter().any(|e| matches!(
+        e,
+        ContextMenuEntry::Item {
+            action: ContextMenuAction::OpenArticleInReader(5),
+            ..
+        }
+    )));
+    assert!(list_art.iter().any(|e| matches!(
+        e,
+        ContextMenuEntry::Item {
+            action: ContextMenuAction::CopyLink(u),
+            ..
+        } if u == "https://example.org/post"
+    )));
+
+    let reader_art = build_context_menu_entries(&ContextMenuTarget::Article {
+        article_id: 5,
+        feed_id: 2,
+        url: "https://example.org/post".into(),
+        is_read: true,
+        is_starred: true,
+        is_read_later: true,
+        has_full_content: true,
+        viewing_full: true,
+        in_reader: true,
+    });
+    assert!(!reader_art.iter().any(|e| matches!(
+        e,
+        ContextMenuEntry::Item {
+            action: ContextMenuAction::OpenArticleInReader(_),
+            ..
+        }
+    )));
+
+    // Daily Brief story with multiple sources includes Compare Coverage.
+    let brief_story = BriefStory {
+        article_id: 88,
+        headline: "Major Release".into(),
+        source_name: "LWN".into(),
+        category: "Linux".into(),
+        summary: "Summary".into(),
+        why_it_matters: "Important".into(),
+        url: "https://lwn.net/1".into(),
+        image_url: None,
+        published_label: "1h ago".into(),
+        also_covered_by: vec![BriefCoverage {
+            article_id: 89,
+            source_name: "Phoronix".into(),
+            title: "Major Release".into(),
+            url: "https://phoronix.com/1".into(),
+        }],
+    };
+    let brief_entries = build_context_menu_entries(&ContextMenuTarget::BriefStory {
+        story: brief_story,
+        is_read: false,
+        is_starred: false,
+        is_read_later: false,
+        has_full_content: false,
+    });
+    assert!(brief_entries.iter().any(|e| matches!(
+        e,
+        ContextMenuEntry::Item {
+            action: ContextMenuAction::CompareStoryCoverage(_),
+            ..
+        }
+    )));
+
+    // Catalog feed menu omits Follow when already subscribed.
+    let cat_feed = CatalogEntry {
+        id: 1,
+        title: "Lobsters".into(),
+        url: "https://lobste.rs/rss".into(),
+        site_url: "https://lobste.rs".into(),
+        category: "Tech".into(),
+        description: "Computing links".into(),
+        tags: vec!["rust".into()],
+        source: "builtin".into(),
+        verified: true,
+    };
+    let subbed_entries = build_context_menu_entries(&ContextMenuTarget::CatalogFeed {
+        entry: cat_feed,
+        is_subscribed: true,
+    });
+    assert!(!subbed_entries.iter().any(|e| matches!(
+        e,
+        ContextMenuEntry::Item {
+            action: ContextMenuAction::SubscribeCatalog(_),
+            ..
+        }
+    )));
+
+    // Viewport clamping keeps menu within [8, viewport - size - 8].
+    let est_h = estimate_menu_height(&list_art);
+    assert!(est_h > 100.0);
+    let (cx, cy) = clamp_menu_position((1180.0, 760.0), (236.0, est_h), (1200.0, 800.0));
+    assert!(cx + 236.0 <= 1200.0 - 8.0 + 0.01);
+    assert!(cy + est_h <= 800.0 - 8.0 + 0.01);
+    assert_eq!(clamp_menu_position((-10.0, -5.0), (200.0, 150.0), (1200.0, 800.0)), (8.0, 8.0));
+}

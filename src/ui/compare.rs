@@ -1,4 +1,4 @@
-use gpui::{Context, Window, div, prelude::*, px};
+use gpui::{Context, MouseButton, Window, div, prelude::*, px};
 
 use crate::models::{BriefCoverage, CoverageComparison};
 use crate::ui::app::OmafeedsApp;
@@ -51,6 +51,7 @@ impl OmafeedsApp {
         for (idx, src) in sources.iter().enumerate() {
             let art_id = src.article_id;
             let url = src.url.clone();
+            let mid_url = src.url.clone();
             let is_lead = idx == 0;
             let t_s = t.clone();
             sources_row = sources_row.child(
@@ -79,6 +80,13 @@ impl OmafeedsApp {
                         this.active_modal = None;
                         this.open_article_in_reader(art_id, cx);
                     }))
+                    .on_mouse_down(
+                        MouseButton::Middle,
+                        cx.listener(move |this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.open_article_in_browser(&mid_url, cx);
+                        }),
+                    )
                     .child(
                         div()
                             .text_xs()

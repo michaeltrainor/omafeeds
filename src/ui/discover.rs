@@ -1,10 +1,11 @@
 use std::collections::{BTreeMap, HashSet};
 
-use gpui::{Context, FontWeight, Window, div, prelude::*, px};
+use gpui::{Context, FontWeight, MouseButton, MouseDownEvent, Window, div, point, prelude::*, px};
 
 use crate::catalog::CATALOG_GROUPS;
 use crate::models::CatalogEntry;
 use crate::ui::app::OmafeedsApp;
+use crate::ui::context_menu::ContextMenuTarget;
 
 impl OmafeedsApp {
     pub fn render_discover_view(
@@ -65,7 +66,9 @@ impl OmafeedsApp {
                 .font_weight(FontWeight::SEMIBOLD)
                 .on_click(cx.listener(|this, _, _, cx| {
                     this.selected_catalog_category = "All".into();
+                    this.discover_scroll.set_offset(point(px(0.0), px(0.0)));
                     this.reload_catalog(cx);
+                    this.record_nav_history();
                 }))
                 .child("All Topics")
                 .child(format!("{total_count}")),
@@ -114,7 +117,9 @@ impl OmafeedsApp {
                         })
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.selected_catalog_category = cat_owned.clone();
+                            this.discover_scroll.set_offset(point(px(0.0), px(0.0)));
                             this.reload_catalog(cx);
+                            this.record_nav_history();
                         }))
                         .child(
                             div()
@@ -178,7 +183,9 @@ impl OmafeedsApp {
                         .hover(|s| s.bg(t_c.surface_hover))
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.selected_catalog_category = cat_owned.clone();
+                            this.discover_scroll.set_offset(point(px(0.0), px(0.0)));
                             this.reload_catalog(cx);
+                            this.record_nav_history();
                         }))
                         .child(
                             div()
@@ -635,6 +642,12 @@ impl OmafeedsApp {
         let is_subbed = self.subscribed_urls.contains(&norm_url);
         let is_agent = entry.source.starts_with("agent:");
         let entry_clone = entry.clone();
+        let entry_for_ctx = entry.clone();
+        let mid_url = if !entry.site_url.trim().is_empty() {
+            entry.site_url.clone()
+        } else {
+            entry.url.clone()
+        };
         let initial = entry
             .title
             .chars()
@@ -672,6 +685,7 @@ impl OmafeedsApp {
         }
 
         div()
+            .id(gpui::SharedString::from(format!("cat-card-{}", entry.url)))
             .flex()
             .flex_col()
             .justify_between()
@@ -687,6 +701,27 @@ impl OmafeedsApp {
                 t.border_subtle
             })
             .hover(|s| s.border_color(t.accent).bg(t.bg_elevated))
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
+                    cx.stop_propagation();
+                    this.open_context_menu(
+                        ev.position,
+                        ContextMenuTarget::CatalogFeed {
+                            entry: entry_for_ctx.clone(),
+                            is_subscribed: is_subbed,
+                        },
+                        cx,
+                    );
+                }),
+            )
+            .on_mouse_down(
+                MouseButton::Middle,
+                cx.listener(move |this, _, _, cx| {
+                    cx.stop_propagation();
+                    this.open_article_in_browser(&mid_url, cx);
+                }),
+            )
             .child(
                 div()
                     .flex()

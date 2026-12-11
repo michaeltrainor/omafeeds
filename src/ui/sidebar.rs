@@ -1,10 +1,11 @@
 use std::collections::BTreeMap;
 
-use gpui::{Context, Focusable, Window, div, prelude::*, px};
+use gpui::{Context, Focusable, MouseButton, MouseDownEvent, Window, div, prelude::*, px};
 
 use crate::agent::discover_agents;
 use crate::models::{Feed, NavTarget};
 use crate::ui::app::{ActiveModal, OmafeedsApp};
+use crate::ui::context_menu::ContextMenuTarget;
 
 impl OmafeedsApp {
     pub fn render_sidebar(&self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
@@ -29,6 +30,7 @@ impl OmafeedsApp {
                              cx: &mut Context<Self>| {
             let active = self.nav == target;
             let t = self.theme.clone();
+            let target_for_ctx = target.clone();
             div()
                 .id(id)
                 .cursor_pointer()
@@ -48,6 +50,20 @@ impl OmafeedsApp {
                 .on_click(cx.listener(move |this, _, _, cx| {
                     this.select_nav(target.clone(), cx);
                 }))
+                .on_mouse_down(
+                    MouseButton::Right,
+                    cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
+                        cx.stop_propagation();
+                        this.open_context_menu(
+                            ev.position,
+                            ContextMenuTarget::SidebarSmartView {
+                                target: target_for_ctx.clone(),
+                                label: label.to_string(),
+                            },
+                            cx,
+                        );
+                    }),
+                )
                 .child(
                     div()
                         .flex()
@@ -103,9 +119,11 @@ impl OmafeedsApp {
             let cat_for_toggle = category.clone();
             let cat_for_select = category.clone();
             let cat_for_brief = category.clone();
+            let cat_for_ctx = category.clone();
             let t_cat = t.clone();
 
             let header = div()
+                .id(gpui::SharedString::from(format!("cat-header-{category}")))
                 .flex()
                 .items_center()
                 .justify_between()
@@ -124,6 +142,20 @@ impl OmafeedsApp {
                         t_cat.surface_hover
                     })
                 })
+                .on_mouse_down(
+                    MouseButton::Right,
+                    cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
+                        cx.stop_propagation();
+                        this.open_context_menu(
+                            ev.position,
+                            ContextMenuTarget::SidebarCategory {
+                                category: cat_for_ctx.clone(),
+                                collapsed,
+                            },
+                            cx,
+                        );
+                    }),
+                )
                 .child(
                     div()
                         .flex()
@@ -208,6 +240,14 @@ impl OmafeedsApp {
                     let feed_active = self.nav == NavTarget::Feed(feed_id);
                     let has_err = feed.last_error.is_some();
                     let t_f = t.clone();
+                    let feed_title_ctx = feed.title.clone();
+                    let feed_url_ctx = feed.url.clone();
+                    let feed_site_ctx = feed.site_url.clone();
+                    let feed_mid_url = if !feed.site_url.trim().is_empty() {
+                        feed.site_url.clone()
+                    } else {
+                        feed.url.clone()
+                    };
                     let initial = feed
                         .title
                         .chars()
@@ -243,6 +283,29 @@ impl OmafeedsApp {
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.select_nav(NavTarget::Feed(feed_id), cx);
                             }))
+                            .on_mouse_down(
+                                MouseButton::Right,
+                                cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
+                                    cx.stop_propagation();
+                                    this.open_context_menu(
+                                        ev.position,
+                                        ContextMenuTarget::SidebarFeed {
+                                            feed_id,
+                                            title: feed_title_ctx.clone(),
+                                            url: feed_url_ctx.clone(),
+                                            site_url: feed_site_ctx.clone(),
+                                        },
+                                        cx,
+                                    );
+                                }),
+                            )
+                            .on_mouse_down(
+                                MouseButton::Middle,
+                                cx.listener(move |this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.open_article_in_browser(&feed_mid_url, cx);
+                                }),
+                            )
                             .child(
                                 div()
                                     .flex()
@@ -391,6 +454,56 @@ impl OmafeedsApp {
                             .flex()
                             .items_center()
                             .gap_1()
+                            .child(
+                                div()
+                                    .id("sidebar-nav-back-btn")
+                                    .cursor_pointer()
+                                    .px_1p5()
+                                    .py_1()
+                                    .rounded(t.small_radius())
+                                    .bg(t.bg_elevated)
+                                    .text_xs()
+                                    .text_color(if self.nav_history.can_go_back() {
+                                        t.fg
+                                    } else {
+                                        t.fg_subtle
+                                    })
+                                    .opacity(if self.nav_history.can_go_back() {
+                                        1.0
+                                    } else {
+                                        0.45
+                                    })
+                                    .hover(|s| s.bg(t.surface_hover))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.navigate_back(cx);
+                                    }))
+                                    .child("‹"),
+                            )
+                            .child(
+                                div()
+                                    .id("sidebar-nav-fwd-btn")
+                                    .cursor_pointer()
+                                    .px_1p5()
+                                    .py_1()
+                                    .rounded(t.small_radius())
+                                    .bg(t.bg_elevated)
+                                    .text_xs()
+                                    .text_color(if self.nav_history.can_go_forward() {
+                                        t.fg
+                                    } else {
+                                        t.fg_subtle
+                                    })
+                                    .opacity(if self.nav_history.can_go_forward() {
+                                        1.0
+                                    } else {
+                                        0.45
+                                    })
+                                    .hover(|s| s.bg(t.surface_hover))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.navigate_forward(cx);
+                                    }))
+                                    .child("›"),
+                            )
                             .child(
                                 div()
                                     .id("sidebar-refresh-btn")
