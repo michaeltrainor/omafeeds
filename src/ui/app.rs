@@ -4,8 +4,8 @@ use std::sync::{Arc, Mutex, mpsc};
 use std::time::Duration;
 
 use gpui::{
-    App, Context, Entity, FocusHandle, Focusable, KeyBinding, ScrollHandle, Window, actions, div,
-    prelude::*, px,
+    App, ClipboardItem, Context, Entity, FocusHandle, Focusable, KeyBinding, MouseButton,
+    NavigationDirection, ScrollHandle, Window, actions, div, point, prelude::*, px,
 };
 
 use crate::agent::{
@@ -33,6 +33,8 @@ use crate::storage::Storage;
 use crate::theme::{OmarchyTheme, spawn_theme_watcher};
 use crate::top_stories::{BarPluginStatus, refresh_bar_status_file, refresh_bar_status_file_with_settings};
 use crate::ui::command_palette::{PaletteItem, PaletteMatch};
+use crate::ui::context_menu::ContextMenuState;
+use crate::ui::nav_history::{NavEntry, NavHistory};
 use crate::ui::text_input::{TextInput, TextInputEvent, bind_text_input_keys};
 use crate::video::{LaunchOutcome, PlaybackPoll, VideoPlayer};
 
@@ -62,6 +64,8 @@ actions!(
         GoStarred,
         GoDiscover,
         GoBriefing,
+        NavigateBack,
+        NavigateForward,
         AiSummarizeCurrent,
         ToggleFocusMode,
         CloseOverlay,
@@ -115,6 +119,8 @@ pub fn bind_app_keys(cx: &mut App) {
         KeyBinding::new("g s", GoStarred, reader),
         KeyBinding::new("g d", GoDiscover, reader),
         KeyBinding::new("g b", GoBriefing, reader),
+        KeyBinding::new("alt-left", NavigateBack, Some("Reader && !TextInput")),
+        KeyBinding::new("alt-right", NavigateForward, Some("Reader && !TextInput")),
         KeyBinding::new("i", AiSummarizeCurrent, reader),
         KeyBinding::new("z", ToggleFocusMode, reader),
     ]);
@@ -206,6 +212,8 @@ pub struct OmafeedsApp {
 
     // Modals & notifications
     pub active_modal: Option<ActiveModal>,
+    pub context_menu: Option<ContextMenuState>,
+    pub nav_history: NavHistory,
     pub settings_tab: SettingsTab,
     pub bar_plugin_status: BarPluginStatus,
     pub bar_plugin_busy: bool,
@@ -429,17 +437,22 @@ impl OmafeedsApp {
         let focus_handle = cx.focus_handle();
         focus_handle.focus(window, cx);
 
+        let initial_nav = opts.initial_nav.unwrap_or(NavTarget::AiBriefing);
+        let initial_unread_only = settings.unread_only_default;
+        let mut initial_entry = NavEntry::new(initial_nav.clone());
+        initial_entry.unread_only = initial_unread_only;
+
         let mut app = Self {
             focus_handle,
             storage,
             theme,
             view_mode: opts.initial_view.unwrap_or(settings.default_view),
             sort_order: settings.sort_order,
-            unread_only: settings.unread_only_default,
+            unread_only: initial_unread_only,
             focus_mode: false,
             settings,
             agents,
-            nav: opts.initial_nav.unwrap_or(NavTarget::AiBriefing),
+            nav: initial_nav,
             search_query: String::new(),
             feeds: Vec::new(),
             collapsed_categories: HashSet::new(),
@@ -480,6 +493,8 @@ impl OmafeedsApp {
             video_player: Arc::new(Mutex::new(VideoPlayer::new())),
             playing_video_url: None,
             active_modal: opts.initial_modal,
+            context_menu: None,
+            nav_history: NavHistory::new(initial_entry),
             settings_tab: SettingsTab::Agents,
             bar_plugin_status: BarPluginStatus::default(),
             bar_plugin_busy: false,
@@ -518,6 +533,8 @@ impl OmafeedsApp {
         };
 
         app.reload_all_from_db(cx);
+        let hydrated = app.current_nav_entry();
+        app.nav_history.replace_current(hydrated);
         app.start_theme_watcher(cx);
         app.start_ipc_listener(window, cx);
         app.start_auto_refresh_loop(cx);
@@ -681,6 +698,7 @@ impl OmafeedsApp {
         cx: &mut Context<Self>,
     ) {
         self.active_modal = None;
+        self.context_menu = None;
         self.nav = NavTarget::AllArticles;
         self.unread_only = false;
         self.search_query.clear();
@@ -881,16 +899,112 @@ impl OmafeedsApp {
         .detach();
     }
 
+    pub fn current_nav_entry(&self) -> NavEntry {
+        NavEntry {
+            nav: self.nav.clone(),
+            selected_article_id: self.selected_article_id,
+            selected_digest_id: self.selected_digest_id,
+            brief_scope: self.brief_scope.clone(),
+            brief_window: self.brief_window,
+            selected_catalog_category: self.selected_catalog_category.clone(),
+            unread_only: self.unread_only,
+        }
+    }
+
+    pub fn record_nav_history(&mut self) {
+        let entry = self.current_nav_entry();
+        self.nav_history.push(entry);
+    }
+
+    pub fn navigate_back(&mut self, cx: &mut Context<Self>) -> bool {
+        let Some(entry) = self.nav_history.go_back() else {
+            return false;
+        };
+        self.apply_nav_entry(entry, cx);
+        true
+    }
+
+    pub fn navigate_forward(&mut self, cx: &mut Context<Self>) -> bool {
+        let Some(entry) = self.nav_history.go_forward() else {
+            return false;
+        };
+        self.apply_nav_entry(entry, cx);
+        true
+    }
+
+    fn apply_nav_entry(&mut self, entry: NavEntry, cx: &mut Context<Self>) {
+        self.context_menu = None;
+        self.error_message = None;
+        self.nav = entry.nav;
+        self.unread_only = entry.unread_only;
+        self.brief_scope = entry.brief_scope;
+        self.brief_window = entry.brief_window;
+        self.selected_digest_id = entry.selected_digest_id;
+        self.selected_catalog_category = entry.selected_catalog_category;
+        if matches!(self.nav, NavTarget::AiBriefing | NavTarget::Discover) {
+            self.focus_mode = false;
+        }
+        self.selected_article_id = entry.selected_article_id;
+        self.reload_articles(cx);
+        if let Some(article_id) = entry.selected_article_id {
+            if !self.articles.iter().any(|a| a.id == article_id)
+                && let Ok(db) = self.storage.lock()
+                && let Ok(Some(article)) = db.get_article_by_id(article_id)
+            {
+                self.articles.insert(0, article);
+            }
+            self.selected_article_id = Some(article_id);
+        }
+        if self.nav == NavTarget::Discover {
+            self.reload_catalog(cx);
+        }
+        self.reader_scroll.set_offset(point(px(0.0), px(0.0)));
+        cx.notify();
+    }
+
+    pub fn handle_mouse_back(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.context_menu.take().is_some() {
+            cx.notify();
+            return;
+        }
+        if self.active_modal.is_some() {
+            self.active_modal = None;
+            self.focus_handle.focus(window, cx);
+            cx.notify();
+            return;
+        }
+        if !self.navigate_back(cx) && self.focus_mode {
+            self.focus_mode = false;
+            cx.notify();
+        }
+    }
+
+    pub fn handle_mouse_forward(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+        if self.context_menu.take().is_some() {
+            cx.notify();
+            return;
+        }
+        if self.active_modal.is_some() {
+            return;
+        }
+        self.navigate_forward(cx);
+    }
+
     pub fn select_nav(&mut self, target: NavTarget, cx: &mut Context<Self>) {
+        self.context_menu = None;
         self.return_to_briefing = false;
         self.nav = target;
         self.focus_mode = false;
         self.error_message = None;
         self.selected_article_id = None;
+        self.list_scroll.set_offset(point(px(0.0), px(0.0)));
+        self.reader_scroll.set_offset(point(px(0.0), px(0.0)));
         self.reload_articles(cx);
         if self.nav == NavTarget::Discover {
+            self.discover_scroll.set_offset(point(px(0.0), px(0.0)));
             self.reload_catalog(cx);
         }
+        self.record_nav_history();
     }
 
     pub fn toggle_focus_mode(&mut self, cx: &mut Context<Self>) {
@@ -924,11 +1038,19 @@ impl OmafeedsApp {
     }
 
     pub fn select_article(&mut self, article_id: i64, cx: &mut Context<Self>) {
+        self.context_menu = None;
+        let changed = self.selected_article_id != Some(article_id);
         self.selected_article_id = Some(article_id);
+        if changed {
+            self.reader_scroll.set_offset(point(px(0.0), px(0.0)));
+        }
         let mut should_auto_fetch = false;
         if let Some(idx) = self.articles.iter().position(|a| a.id == article_id) {
             if self.settings.mark_read_on_open && !self.articles[idx].is_read {
                 self.articles[idx].is_read = true;
+                if let Some(b) = self.breaking_articles.iter_mut().find(|a| a.id == article_id) {
+                    b.is_read = true;
+                }
                 let muted = &self.settings.mute_keywords;
                 if let Ok(db) = self.storage.lock() {
                     let _ = db.set_article_read(article_id, true);
@@ -944,6 +1066,7 @@ impl OmafeedsApp {
                 should_auto_fetch = true;
             }
         }
+        self.record_nav_history();
         if self.settings.show_thumbnails {
             self.prefetch_selected_article_media(cx);
         }
@@ -1099,6 +1222,19 @@ impl OmafeedsApp {
         cx.notify();
     }
 
+    pub fn find_article_anywhere(&self, article_id: i64) -> Option<Article> {
+        if let Some(a) = self.articles.iter().find(|a| a.id == article_id) {
+            return Some(a.clone());
+        }
+        if let Some(a) = self.breaking_articles.iter().find(|a| a.id == article_id) {
+            return Some(a.clone());
+        }
+        self.storage
+            .lock()
+            .ok()
+            .and_then(|db| db.get_article_by_id(article_id).ok().flatten())
+    }
+
     pub fn fetch_full_article_for(
         &mut self,
         article_id: i64,
@@ -1108,7 +1244,7 @@ impl OmafeedsApp {
         if self.full_fetch_busy.contains(&article_id) {
             return;
         }
-        let Some(article) = self.articles.iter().find(|a| a.id == article_id).cloned() else {
+        let Some(article) = self.find_article_anywhere(article_id) else {
             return;
         };
 
@@ -1197,18 +1333,23 @@ impl OmafeedsApp {
     }
 
     pub fn toggle_read_for(&mut self, article_id: i64, cx: &mut Context<Self>) {
-        if let Some(idx) = self.articles.iter().position(|a| a.id == article_id) {
-            let next = !self.articles[idx].is_read;
-            self.articles[idx].is_read = next;
-            let muted = &self.settings.mute_keywords;
-            if let Ok(db) = self.storage.lock() {
-                let _ = db.set_article_read(article_id, next);
-                self.counts = db.smart_counts_filtered(muted).unwrap_or_default();
-                self.feeds = db.list_feeds_filtered(muted).unwrap_or_default();
-                let _ = refresh_bar_status_file(&db);
+        let Some(current) = self.find_article_anywhere(article_id) else {
+            return;
+        };
+        let next = !current.is_read;
+        for list in [&mut self.articles, &mut self.breaking_articles] {
+            if let Some(a) = list.iter_mut().find(|a| a.id == article_id) {
+                a.is_read = next;
             }
-            cx.notify();
         }
+        let muted = &self.settings.mute_keywords;
+        if let Ok(db) = self.storage.lock() {
+            let _ = db.set_article_read(article_id, next);
+            self.counts = db.smart_counts_filtered(muted).unwrap_or_default();
+            self.feeds = db.list_feeds_filtered(muted).unwrap_or_default();
+            let _ = refresh_bar_status_file(&db);
+        }
+        cx.notify();
     }
 
     pub fn toggle_star_for(&mut self, article_id: i64, cx: &mut Context<Self>) {
@@ -1216,8 +1357,10 @@ impl OmafeedsApp {
         if let Ok(db) = self.storage.lock()
             && let Ok(starred) = db.toggle_article_starred(article_id)
         {
-            if let Some(a) = self.articles.iter_mut().find(|a| a.id == article_id) {
-                a.is_starred = starred;
+            for list in [&mut self.articles, &mut self.breaking_articles] {
+                if let Some(a) = list.iter_mut().find(|a| a.id == article_id) {
+                    a.is_starred = starred;
+                }
             }
             self.counts = db.smart_counts_filtered(muted).unwrap_or_default();
             cx.notify();
@@ -1229,8 +1372,10 @@ impl OmafeedsApp {
         if let Ok(db) = self.storage.lock()
             && let Ok(saved) = db.toggle_article_read_later(article_id)
         {
-            if let Some(a) = self.articles.iter_mut().find(|a| a.id == article_id) {
-                a.is_read_later = saved;
+            for list in [&mut self.articles, &mut self.breaking_articles] {
+                if let Some(a) = list.iter_mut().find(|a| a.id == article_id) {
+                    a.is_read_later = saved;
+                }
             }
             self.counts = db.smart_counts_filtered(muted).unwrap_or_default();
             cx.notify();
@@ -1282,6 +1427,7 @@ impl OmafeedsApp {
     }
 
     pub fn open_article_in_reader(&mut self, article_id: i64, cx: &mut Context<Self>) {
+        self.context_menu = None;
         let from_briefing = self.nav == NavTarget::AiBriefing;
         self.return_to_briefing = from_briefing;
         self.nav = NavTarget::AllArticles;
@@ -1305,28 +1451,121 @@ impl OmafeedsApp {
     }
 
     pub fn open_article_in_browser(&mut self, url: &str, cx: &mut Context<Self>) {
+        if url.trim().is_empty() {
+            return;
+        }
         if let Err(err) = open::that(url) {
             self.error_message = Some(format!("Could not open browser: {err}"));
             cx.notify();
         }
     }
 
-    pub fn mark_all_current_read(&mut self, cx: &mut Context<Self>) {
+    pub fn middle_click_open_article(
+        &mut self,
+        article_id: i64,
+        url: &str,
+        cx: &mut Context<Self>,
+    ) {
+        self.context_menu = None;
+        if self.settings.mark_read_on_open {
+            for list in [&mut self.articles, &mut self.breaking_articles] {
+                if let Some(a) = list.iter_mut().find(|a| a.id == article_id) {
+                    a.is_read = true;
+                }
+            }
+            let muted = &self.settings.mute_keywords;
+            if let Ok(db) = self.storage.lock() {
+                let _ = db.set_article_read(article_id, true);
+                self.counts = db.smart_counts_filtered(muted).unwrap_or_default();
+                self.feeds = db.list_feeds_filtered(muted).unwrap_or_default();
+                let _ = refresh_bar_status_file(&db);
+            }
+        }
+        self.open_article_in_browser(url, cx);
+        cx.notify();
+    }
+
+    pub fn copy_link(&mut self, url: &str, cx: &mut Context<Self>) {
+        if url.trim().is_empty() {
+            return;
+        }
+        cx.write_to_clipboard(ClipboardItem::new_string(url.to_string()));
+        self.status_message = Some("Copied link to clipboard".into());
+        self.error_message = None;
+        cx.notify();
+    }
+
+    pub fn mark_nav_read(&mut self, target: &NavTarget, cx: &mut Context<Self>) {
         if let Ok(db) = self.storage.lock()
-            && let Ok(changed) = db.mark_all_read(&self.nav)
+            && let Ok(changed) = db.mark_all_read(target)
         {
             self.status_message = Some(format!("Marked {changed} articles as read"));
             let _ = refresh_bar_status_file(&db);
         }
-        self.reload_articles(cx);
+        self.reload_all_from_db(cx);
+    }
+
+    pub fn mark_all_current_read(&mut self, cx: &mut Context<Self>) {
+        let nav = self.nav.clone();
+        self.mark_nav_read(&nav, cx);
+    }
+
+    pub fn refresh_single_feed(&mut self, feed_id: i64, cx: &mut Context<Self>) {
+        let Some(feed) = self.feeds.iter().find(|f| f.id == feed_id).cloned() else {
+            return;
+        };
+        let storage = self.storage.clone();
+        self.status_message = Some(format!("Refreshing \"{}\"…", feed.title));
+        self.error_message = None;
+        cx.notify();
+
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    let fetched = fetch_and_parse_feed(&feed.url)?;
+                    let db = storage
+                        .lock()
+                        .map_err(|_| anyhow::anyhow!("database lock poisoned"))?;
+                    let _ = db.record_feed_fetch_success(
+                        feed.id,
+                        Some(&fetched.title),
+                        Some(&fetched.site_url),
+                        Some(&fetched.description),
+                        fetched.icon_url.as_deref(),
+                    );
+                    let added = db.upsert_articles(feed.id, &fetched.articles)?;
+                    Ok::<(String, usize), anyhow::Error>((feed.title, added))
+                })
+                .await;
+
+            let _ = this.update(cx, |app, cx| {
+                match result {
+                    Ok((title, added)) => {
+                        app.status_message =
+                            Some(format!("Synced \"{title}\" · {added} new articles"));
+                    }
+                    Err(err) => {
+                        if let Ok(db) = app.storage.lock() {
+                            let _ = db.record_feed_fetch_error(feed_id, &err.to_string());
+                        }
+                        app.error_message = Some(format!("Refresh failed: {err}"));
+                    }
+                }
+                app.reload_all_from_db(cx);
+            });
+        })
+        .detach();
     }
 
     pub fn delete_feed(&mut self, feed_id: i64, cx: &mut Context<Self>) {
         if let Ok(db) = self.storage.lock() {
             let _ = db.delete_feed(feed_id);
         }
+        self.nav_history.prune_feed(feed_id);
         if self.nav == NavTarget::Feed(feed_id) {
             self.nav = NavTarget::AllArticles;
+            self.record_nav_history();
         }
         self.status_message = Some("Unsubscribed from feed".into());
         self.reload_all_from_db(cx);
@@ -1589,6 +1828,7 @@ impl OmafeedsApp {
                             Some(format!("Subscribed to {title} ({added} articles)"));
                         app.error_message = None;
                         app.reload_all_from_db(cx);
+                        app.record_nav_history();
                     }
                     Err(err) => {
                         app.error_message = Some(err.to_string());
@@ -1791,17 +2031,23 @@ impl OmafeedsApp {
         if let Some(existing) = fresh_match {
             self.selected_digest_id = Some(existing.id);
             self.error_message = None;
+            self.digest_scroll.set_offset(point(px(0.0), px(0.0)));
+            self.record_nav_history();
             cx.notify();
         } else {
+            self.record_nav_history();
             self.generate_daily_briefing(cx);
         }
     }
 
     pub fn brief_category(&mut self, category: String, cx: &mut Context<Self>) {
+        self.context_menu = None;
         self.brief_scope = BriefScope::Category(category);
         self.nav = NavTarget::AiBriefing;
         self.focus_mode = false;
         self.error_message = None;
+        self.digest_scroll.set_offset(point(px(0.0), px(0.0)));
+        self.record_nav_history();
         self.generate_daily_briefing(cx);
     }
 
@@ -1816,6 +2062,8 @@ impl OmafeedsApp {
         {
             self.selected_digest_id = Some(existing.id);
         }
+        self.digest_scroll.set_offset(point(px(0.0), px(0.0)));
+        self.record_nav_history();
         cx.notify();
     }
 
@@ -2613,7 +2861,9 @@ impl OmafeedsApp {
     }
 
     fn on_close_overlay(&mut self, _: &CloseOverlay, window: &mut Window, cx: &mut Context<Self>) {
-        if self.active_modal.is_some() {
+        if self.context_menu.take().is_some() {
+            cx.notify();
+        } else if self.active_modal.is_some() {
             self.active_modal = None;
             self.focus_handle.focus(window, cx);
             cx.notify();
@@ -2702,10 +2952,28 @@ impl Render for OmafeedsApp {
             .on_action(cx.listener(|this, _: &GoBriefing, _, cx| {
                 this.select_nav(NavTarget::AiBriefing, cx);
             }))
+            .on_action(cx.listener(|this, _: &NavigateBack, window, cx| {
+                this.handle_mouse_back(window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &NavigateForward, window, cx| {
+                this.handle_mouse_forward(window, cx);
+            }))
             .on_action(cx.listener(|this, _: &AiSummarizeCurrent, _, cx| {
                 this.run_ai_on_selected(AiActionKind::Summarize, cx);
             }))
             .on_action(cx.listener(Self::on_toggle_focus_mode))
+            .on_mouse_down(
+                MouseButton::Navigate(NavigationDirection::Back),
+                cx.listener(|this, _, window, cx| {
+                    this.handle_mouse_back(window, cx);
+                }),
+            )
+            .on_mouse_down(
+                MouseButton::Navigate(NavigationDirection::Forward),
+                cx.listener(|this, _, window, cx| {
+                    this.handle_mouse_forward(window, cx);
+                }),
+            )
             .relative()
             .flex()
             .flex_row()
@@ -2733,6 +3001,10 @@ impl Render for OmafeedsApp {
 
         if let Some(modal) = self.active_modal {
             root = root.child(self.render_modal_backdrop(modal, window, cx));
+        }
+
+        if let Some(menu) = self.context_menu.clone() {
+            root = root.child(self.render_context_menu_overlay(&menu, window, cx));
         }
 
         root

@@ -1,4 +1,4 @@
-use gpui::{Context, ObjectFit, Window, div, img, prelude::*, px};
+use gpui::{Context, MouseButton, MouseDownEvent, ObjectFit, Window, div, img, prelude::*, px};
 
 use crate::feeds::parse_content_blocks;
 use crate::models::{AiActionKind, Article, ContentBlock, NavTarget, PresentationMode};
@@ -357,6 +357,8 @@ impl OmafeedsApp {
         let t = self.theme.clone();
         let selected = self.selected_article_id == Some(article.id);
         let id = article.id;
+        let article_for_ctx = article.clone();
+        let mid_url = article.url.clone();
 
         div()
             .id(("title-row", id as usize))
@@ -383,6 +385,20 @@ impl OmafeedsApp {
             .on_click(cx.listener(move |this, _, _, cx| {
                 this.select_article(id, cx);
             }))
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
+                    cx.stop_propagation();
+                    this.open_article_context_menu(ev.position, &article_for_ctx, false, cx);
+                }),
+            )
+            .on_mouse_down(
+                MouseButton::Middle,
+                cx.listener(move |this, _, _, cx| {
+                    cx.stop_propagation();
+                    this.middle_click_open_article(id, &mid_url, cx);
+                }),
+            )
             // Unread indicator dot
             .child(
                 div()
@@ -448,6 +464,8 @@ impl OmafeedsApp {
         let t = self.theme.clone();
         let selected = self.selected_article_id == Some(article.id);
         let id = article.id;
+        let article_for_ctx = article.clone();
+        let mid_url = article.url.clone();
         let watch_tag = matched_watchlist_topics(
             article,
             &self.settings.watchlist_topics,
@@ -492,6 +510,20 @@ impl OmafeedsApp {
             .on_click(cx.listener(move |this, _, _, cx| {
                 this.select_article(id, cx);
             }))
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
+                    cx.stop_propagation();
+                    this.open_article_context_menu(ev.position, &article_for_ctx, false, cx);
+                }),
+            )
+            .on_mouse_down(
+                MouseButton::Middle,
+                cx.listener(move |this, _, _, cx| {
+                    cx.stop_propagation();
+                    this.middle_click_open_article(id, &mid_url, cx);
+                }),
+            )
             .when(selected, |el| {
                 el.child(
                     div()
@@ -650,6 +682,8 @@ impl OmafeedsApp {
             let id = article.id;
             let selected = self.selected_article_id == Some(id);
             let t_c = t.clone();
+            let article_for_ctx = article.clone();
+            let mid_url = article.url.clone();
             let card_accent = accent_palette[idx % accent_palette.len()];
             let thumb_path = if self.settings.show_thumbnails {
                 article
@@ -719,6 +753,20 @@ impl OmafeedsApp {
                 .on_click(cx.listener(move |this, _, _, cx| {
                     this.select_article(id, cx);
                 }))
+                .on_mouse_down(
+                    MouseButton::Right,
+                    cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
+                        cx.stop_propagation();
+                        this.open_article_context_menu(ev.position, &article_for_ctx, false, cx);
+                    }),
+                )
+                .on_mouse_down(
+                    MouseButton::Middle,
+                    cx.listener(move |this, _, _, cx| {
+                        cx.stop_propagation();
+                        this.middle_click_open_article(id, &mid_url, cx);
+                    }),
+                )
                 .child(cover)
                 .child(
                     div()
@@ -851,8 +899,11 @@ impl OmafeedsApp {
 
         for article in self.articles.iter().take(40) {
             let id = article.id;
+            let feed_id = article.feed_id;
             let url = article.url.clone();
+            let mid_url = article.url.clone();
             let article_clone = article.clone();
+            let article_for_ctx = article.clone();
             let t_p = t.clone();
             let blocks = parse_content_blocks(
                 article.effective_content_html(),
@@ -982,6 +1033,20 @@ impl OmafeedsApp {
                 .flex()
                 .flex_col()
                 .gap_3()
+                .on_mouse_down(
+                    MouseButton::Right,
+                    cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
+                        cx.stop_propagation();
+                        this.open_article_context_menu(ev.position, &article_for_ctx, false, cx);
+                    }),
+                )
+                .on_mouse_down(
+                    MouseButton::Middle,
+                    cx.listener(move |this, _, _, cx| {
+                        cx.stop_propagation();
+                        this.middle_click_open_article(id, &mid_url, cx);
+                    }),
+                )
                 // Header meta
                 .child(
                     div()
@@ -997,8 +1062,14 @@ impl OmafeedsApp {
                                 .gap_2()
                                 .child(
                                     div()
+                                        .id(("post-feed-link", id as usize))
+                                        .cursor_pointer()
                                         .font_weight(gpui::FontWeight::SEMIBOLD)
                                         .text_color(t_p.accent)
+                                        .hover(|s| s.underline())
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.select_nav(NavTarget::Feed(feed_id), cx);
+                                        }))
                                         .child(article.feed_title.clone()),
                                 )
                                 .when_some(article.author.clone(), |d, a| {

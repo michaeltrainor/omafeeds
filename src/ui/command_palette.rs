@@ -76,6 +76,8 @@ pub enum PaletteAction {
     SwitchAgent { id: String, name: String },
     SetViewMode(PresentationMode),
     Navigate(NavTarget),
+    NavigateBack,
+    NavigateForward,
     OpenArticle(i64),
     SubscribeCatalog(CatalogEntry),
     AiSummarizeCurrent,
@@ -592,6 +594,27 @@ pub fn build_palette_items(ctx: &PaletteContext<'_>) -> Vec<PaletteItem> {
         });
     }
 
+    items.push(PaletteItem {
+        id: "nav-history-back".into(),
+        kind: PaletteKind::Navigation,
+        title: "Navigate Back".into(),
+        subtitle: "Return to previous view, feed, or article".into(),
+        keywords: "back previous history mouse".into(),
+        shortcut: Some("Alt+←"),
+        badge: None,
+        action: PaletteAction::NavigateBack,
+    });
+    items.push(PaletteItem {
+        id: "nav-history-forward".into(),
+        kind: PaletteKind::Navigation,
+        title: "Navigate Forward".into(),
+        subtitle: "Step forward in navigation history".into(),
+        keywords: "forward next history mouse".into(),
+        shortcut: Some("Alt+→"),
+        badge: None,
+        action: PaletteAction::NavigateForward,
+    });
+
     // 3. Categories (grouped from subscribed feeds)
     let mut cat_stats: BTreeMap<&str, (usize, usize)> = BTreeMap::new();
     for feed in ctx.feeds {
@@ -1001,6 +1024,12 @@ impl OmafeedsApp {
             }
             PaletteAction::Navigate(target) => {
                 self.select_nav(target, cx);
+            }
+            PaletteAction::NavigateBack => {
+                self.navigate_back(cx);
+            }
+            PaletteAction::NavigateForward => {
+                self.navigate_forward(cx);
             }
             PaletteAction::OpenArticle(article_id) => {
                 self.open_article_in_reader(article_id, cx);
