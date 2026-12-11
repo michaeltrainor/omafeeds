@@ -31,7 +31,7 @@ use crate::signals::{
 use crate::readability::{fetch_full_article, is_likely_truncated_teaser};
 use crate::storage::Storage;
 use crate::theme::{OmarchyTheme, spawn_theme_watcher};
-use crate::top_stories::refresh_bar_status_file;
+use crate::top_stories::{BarPluginStatus, refresh_bar_status_file, refresh_bar_status_file_with_settings};
 use crate::ui::command_palette::{PaletteItem, PaletteMatch};
 use crate::ui::context_menu::ContextMenuState;
 use crate::ui::nav_history::{NavEntry, NavHistory};
@@ -142,6 +142,7 @@ pub enum SettingsTab {
     Health,
     Signals,
     Data,
+    Plugin,
     Appearance,
 }
 
@@ -186,6 +187,7 @@ pub struct OmafeedsApp {
     pub digest_busy: bool,
     pub show_digest_history: bool,
     pub show_breaking_wire: bool,
+    pub return_to_briefing: bool,
     pub breaking_articles: Vec<Article>,
 
     // Compare Coverage (local Ground News)
@@ -213,6 +215,8 @@ pub struct OmafeedsApp {
     pub context_menu: Option<ContextMenuState>,
     pub nav_history: NavHistory,
     pub settings_tab: SettingsTab,
+    pub bar_plugin_status: BarPluginStatus,
+    pub bar_plugin_busy: bool,
     pub feed_health: Vec<FeedHealthReport>,
     pub health_filter: Option<FeedHealthStatus>,
     pub repairing_feed_ids: HashSet<i64>,
@@ -473,6 +477,7 @@ impl OmafeedsApp {
             digest_busy: false,
             show_digest_history: false,
             show_breaking_wire: true,
+            return_to_briefing: false,
             breaking_articles: Vec::new(),
             coverage_cache: HashMap::new(),
             cached_coverage_keys: HashSet::new(),
@@ -491,6 +496,8 @@ impl OmafeedsApp {
             context_menu: None,
             nav_history: NavHistory::new(initial_entry),
             settings_tab: SettingsTab::Agents,
+            bar_plugin_status: BarPluginStatus::default(),
+            bar_plugin_busy: false,
             feed_health: Vec::new(),
             health_filter: None,
             repairing_feed_ids: HashSet::new(),
@@ -612,9 +619,9 @@ impl OmafeedsApp {
         .detach();
     }
 
-    fn sync_bar_status(&self) {
+    pub(crate) fn sync_bar_status(&self) {
         if let Ok(db) = self.storage.lock() {
-            let _ = refresh_bar_status_file(&db);
+            let _ = refresh_bar_status_file_with_settings(&db, &self.settings);
         }
     }
 
@@ -985,6 +992,7 @@ impl OmafeedsApp {
 
     pub fn select_nav(&mut self, target: NavTarget, cx: &mut Context<Self>) {
         self.context_menu = None;
+        self.return_to_briefing = false;
         self.nav = target;
         self.focus_mode = false;
         self.error_message = None;
@@ -1420,16 +1428,25 @@ impl OmafeedsApp {
 
     pub fn open_article_in_reader(&mut self, article_id: i64, cx: &mut Context<Self>) {
         self.context_menu = None;
+        let from_briefing = self.nav == NavTarget::AiBriefing;
+        self.return_to_briefing = from_briefing;
         self.nav = NavTarget::AllArticles;
         self.unread_only = false;
         self.search_query.clear();
+        if self.view_mode == PresentationMode::Post {
+            self.view_mode = PresentationMode::Magazine;
+        }
         self.reload_articles(cx);
+
+        // Ensure the clicked article is in `self.articles` even when sort_order is OldestFirst
+        // or the article falls outside the top-250 slice.
         if !self.articles.iter().any(|a| a.id == article_id)
             && let Ok(db) = self.storage.lock()
             && let Ok(Some(article)) = db.get_article_by_id(article_id)
         {
             self.articles.insert(0, article);
         }
+
         self.select_article(article_id, cx);
     }
 

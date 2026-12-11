@@ -11,7 +11,7 @@
   },
   "barWidget": {
     "displayName": "Omafeeds",
-    "description": "Top 5 news briefing cards and unread/breaking status",
+    "description": "Top news briefing cards and unread/breaking status",
     "category": "Tools",
     "allowMultiple": false,
     "defaultSection": "right"

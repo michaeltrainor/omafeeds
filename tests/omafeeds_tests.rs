@@ -3215,4 +3215,143 @@ fn context_menu_builders_and_viewport_clamping() {
     assert!(cx + 236.0 <= 1200.0 - 8.0 + 0.01);
     assert!(cy + est_h <= 800.0 - 8.0 + 0.01);
     assert_eq!(clamp_menu_position((-10.0, -5.0), (200.0, 150.0), (1200.0, 800.0)), (8.0, 8.0));
+fn user_settings_bar_plugin_fields_default_and_round_trip() {
+    use omafeeds::config::UserSettings;
+
+    // Legacy settings.toml without any bar_plugin_* fields must deserialize with sensible defaults.
+    let legacy_toml = r#"
+refresh_interval_minutes = 30
+mark_read_on_open = false
+"#;
+    let parsed: UserSettings = toml::from_str(legacy_toml).expect("parse legacy settings");
+    assert_eq!(parsed.refresh_interval_minutes, 30);
+    assert!(!parsed.mark_read_on_open);
+    assert_eq!(parsed.bar_plugin_story_count, 5);
+    assert!(parsed.bar_plugin_show_unread_badge);
+    assert!(parsed.bar_plugin_highlight_breaking);
+    assert!(parsed.bar_plugin_show_summaries);
+
+    // Custom bar plugin settings must persist and reload cleanly.
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("settings.toml");
+    let custom = UserSettings {
+        bar_plugin_story_count: 8,
+        bar_plugin_show_unread_badge: false,
+        bar_plugin_highlight_breaking: false,
+        bar_plugin_show_summaries: false,
+        ..UserSettings::default()
+    };
+    custom.save_to(&path).expect("save custom settings");
+    let reloaded = UserSettings::load_from(&path).expect("reload custom settings");
+    assert_eq!(reloaded.bar_plugin_story_count, 8);
+    assert!(!reloaded.bar_plugin_show_unread_badge);
+    assert!(!reloaded.bar_plugin_highlight_breaking);
+    assert!(!reloaded.bar_plugin_show_summaries);
+}
+
+#[test]
+fn top_stories_snapshot_respects_plugin_settings_and_display_defaults() {
+    use chrono::Utc;
+    use omafeeds::config::UserSettings;
+    use omafeeds::feeds::ParsedArticle;
+    use omafeeds::storage::Storage;
+    use omafeeds::top_stories::{
+        BarPluginDisplayPrefs, TopStoriesSnapshot, build_top_stories_snapshot_with_settings,
+    };
+
+    let db = Storage::open_in_memory().expect("in-memory db");
+    let feed_id = db
+        .add_feed("Test Wire", "https://example.org/feed.xml", "", "Tech", "", None)
+        .expect("insert feed");
+    let now = Utc::now();
+    let articles: Vec<ParsedArticle> = (1..=7)
+        .map(|i| ParsedArticle {
+            guid: format!("story-{i}"),
+            title: format!("Headline {i}"),
+            url: format!("https://example.org/story/{i}"),
+            author: None,
+            summary: format!("Summary text {i}"),
+            content_html: String::new(),
+            content_text: format!("Body {i}"),
+            image_url: None,
+            published_at: now - chrono::Duration::minutes(i * 5),
+        })
+        .collect();
+    db.upsert_articles(feed_id, &articles).expect("insert articles");
+
+    let settings = UserSettings {
+        bar_plugin_story_count: 3,
+        bar_plugin_show_unread_badge: false,
+        bar_plugin_highlight_breaking: true,
+        bar_plugin_show_summaries: false,
+        ..UserSettings::default()
+    };
+    let snapshot =
+        build_top_stories_snapshot_with_settings(&db, &settings).expect("build snapshot");
+    assert_eq!(snapshot.stories.len(), 3);
+    assert_eq!(
+        snapshot.display,
+        BarPluginDisplayPrefs {
+            show_unread_badge: false,
+            highlight_breaking: true,
+            show_summaries: false,
+        }
+    );
+
+    // Backwards-compatibility: snapshot JSON without `display` deserializes with all-true defaults.
+    let legacy_json = serde_json::json!({
+        "schema_version": 1,
+        "updated_at": Utc::now(),
+        "brief_generated_at": null,
+        "unread_count": 2,
+        "breaking_count": 0,
+        "has_breaking": false,
+        "stories": []
+    });
+    let parsed: TopStoriesSnapshot =
+        serde_json::from_value(legacy_json).expect("deserialize legacy snapshot");
+    assert_eq!(parsed.display, BarPluginDisplayPrefs::default());
+}
+
+#[test]
+fn bar_plugin_files_install_update_legacy_cleanup_and_uninstall() {
+    use omafeeds::top_stories::{
+        LEGACY_PLUGIN_ID, PLUGIN_ID, install_bar_plugin_files, query_bar_plugin_status_in,
+        uninstall_bar_plugin_files,
+    };
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let plugins_dir = dir.path();
+
+    // Create a stale legacy copy to verify install cleans it up.
+    let legacy_dir = plugins_dir.join(LEGACY_PLUGIN_ID);
+    std::fs::create_dir_all(&legacy_dir).expect("create legacy dir");
+    std::fs::write(legacy_dir.join("manifest.json"), "{}").expect("write legacy manifest");
+
+    let before = query_bar_plugin_status_in(plugins_dir);
+    assert!(!before.installed);
+    assert!(before.legacy_present);
+
+    let target = install_bar_plugin_files(plugins_dir).expect("install plugin files");
+    assert_eq!(target, plugins_dir.join(PLUGIN_ID));
+    assert!(!legacy_dir.exists(), "legacy plugin dir should be removed");
+
+    let installed = query_bar_plugin_status_in(plugins_dir);
+    assert!(installed.installed);
+    assert!(installed.up_to_date);
+    assert!(!installed.legacy_present);
+    assert!(target.join("i18n/en.json").is_file());
+
+    // Tampering with a file marks the installed copy out of date.
+    std::fs::write(target.join("BarWidget.qml"), "// old").expect("tamper qml");
+    let stale = query_bar_plugin_status_in(plugins_dir);
+    assert!(stale.installed);
+    assert!(!stale.up_to_date);
+
+    // Uninstall removes everything cleanly.
+    assert!(uninstall_bar_plugin_files(plugins_dir).expect("uninstall"));
+    let after = query_bar_plugin_status_in(plugins_dir);
+    assert!(!after.installed);
+    assert!(!after.up_to_date);
+    assert!(!uninstall_bar_plugin_files(plugins_dir).expect("idempotent uninstall"));
 }
