@@ -1388,6 +1388,7 @@ impl OmafeedsApp {
 
         for digest in &self.digests {
             let d_id = digest.id;
+            let digest_window = digest.window;
             let active = selected_digest.is_some_and(|s| s.id == d_id);
             let t_d = t.clone();
             let dup_note = DailyBriefEdition::from_digest_content(&digest.content)
@@ -1414,7 +1415,17 @@ impl OmafeedsApp {
                         })
                     })
                     .on_click(cx.listener(move |this, _, _, cx| {
+                        let previous_window = this.selected_digest_id.and_then(|id| {
+                            this.digests
+                                .iter()
+                                .find(|digest| digest.id == id)
+                                .map(|digest| digest.window)
+                        });
                         this.selected_digest_id = Some(d_id);
+                        if previous_window != Some(digest_window) {
+                            this.sense_error = None;
+                        }
+                        this.load_sense_for_window(digest_window);
                         this.digest_scroll.set_offset(point(px(0.0), px(0.0)));
                         this.record_nav_history();
                         cx.notify();
@@ -2048,6 +2059,8 @@ impl OmafeedsApp {
             .with_timezone(&chrono::Local)
             .format("%A, %B %d, %Y · %H:%M")
             .to_string();
+        let connections_button = self.render_find_connections_button(edition.window, cx);
+        let sense_bands = self.render_cross_feed_bands(edition.window, cx);
 
         let mut page = div()
             .w_full()
@@ -2179,7 +2192,8 @@ impl OmafeedsApp {
                                             .bg(t.magenta.opacity(0.15))
                                             .text_color(t.magenta)
                                             .child(format!("✦ {}", digest.agent_name)),
-                                    ),
+                                    )
+                                    .child(connections_button),
                             ),
                     )
                     .when(!edition.edition_summary.is_empty(), |el| {
@@ -2272,6 +2286,10 @@ impl OmafeedsApp {
                     )
                     .child(sec_grid),
             );
+        }
+
+        if let Some(bands) = sense_bands {
+            page = page.child(bands);
         }
 
         // Worth a Deep Read Strip

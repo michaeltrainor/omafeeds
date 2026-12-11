@@ -1,4 +1,5 @@
 pub mod agent;
+pub mod bridges;
 pub mod catalog;
 pub mod config;
 pub mod feeds;

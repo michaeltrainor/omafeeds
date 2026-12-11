@@ -4034,3 +4034,483 @@ fn constellation_layout_is_deterministic_bounded_separated_and_hit_testable() {
             .all(|e| e.kind == EdgeKind::Triggers)
     );
 }
+
+// --- Cross-Feed Bridges & Tension Radar Tests ---
+
+fn sense_article(id: i64, feed_id: i64, source: &str, category: &str, title: &str) -> Article {
+    Article {
+        id,
+        feed_id,
+        feed_title: source.into(),
+        feed_category: category.into(),
+        guid: format!("sense-{id}"),
+        title: title.into(),
+        url: format!("https://example.test/{id}"),
+        author: None,
+        summary: format!("Summary for {title}"),
+        content_html: String::new(),
+        content_text: format!("Body of {title} from {source}."),
+        image_url: None,
+        published_at: chrono::Utc::now(),
+        is_read: false,
+        is_starred: false,
+        is_read_later: false,
+        ai_summary: None,
+        ai_takeaways: None,
+        full_content_html: None,
+        full_content_text: None,
+        full_image_url: None,
+        full_fetched_at: None,
+    }
+}
+
+#[test]
+fn parses_cross_feed_sense_from_grok_envelope_fences_and_errors() {
+    use omafeeds::bridges::{BridgeRelationship, parse_cross_feed_sense};
+    use omafeeds::models::BriefWindow;
+
+    let articles = vec![
+        sense_article(10, 1, "Nature", "Science", "Lab equipment paper"),
+        sense_article(11, 2, "Politico", "Politics", "Export-control hearing"),
+        sense_article(12, 3, "Quanta", "Science", "Materials replication study"),
+        sense_article(13, 4, "The Economist", "Business", "Market price note"),
+        sense_article(14, 1, "Wired", "Technology", "Radio-band gadget review"),
+    ];
+
+    let envelope = r#"{
+      "is_error": false,
+      "structured_output": {
+        "bridges": [
+          {
+            "article_ids": [10, 11, 13],
+            "relationship": "technical_context",
+            "insight": "Chip export rules are changing the lab equipment scientists can buy."
+          },
+          {
+            "article_ids": [10, 12],
+            "relationship": "technical_context",
+            "insight": "Both cover lab hardware."
+          },
+          {
+            "article_ids": [10, 999, 11],
+            "relationship": "policy_impact",
+            "insight": "A hearing and a paper describe the same supply shock."
+          },
+          {
+            "article_ids": [11],
+            "relationship": "policy_impact",
+            "insight": "Too few articles."
+          },
+          {
+            "article_ids": [10, 11],
+            "relationship": "vibes",
+            "insight": "Not a real relationship."
+          },
+          {
+            "article_ids": [13, 14],
+            "relationship": "second_order_effect",
+            "insight": "   "
+          },
+          {
+            "article_ids": [10, 11, 12, 13, 14],
+            "relationship": "second_order_effect",
+            "insight": "Five articles is too many for one bridge."
+          },
+          {
+            "article_ids": [12, 13],
+            "relationship": "second_order_effect",
+            "insight": "A materials paper moves a market price."
+          },
+          {
+            "article_ids": [14, 11],
+            "relationship": "Policy Impact",
+            "insight": "A gadget review and a bill target the same radio band."
+          },
+          {
+            "article_ids": [12, 11],
+            "relationship": "technical_context",
+            "insight": "Fifth kept bridge ties a paper to a hearing."
+          },
+          {
+            "article_ids": [14, 13],
+            "relationship": "policy_impact",
+            "insight": "Sixth bridge is past the cap."
+          }
+        ],
+        "tensions": [
+          {
+            "topic": "  Export rules  ",
+            "thesis_article_id": 11,
+            "thesis": "  The bill should wait.  ",
+            "counter_article_id": 10,
+            "counter_argument": "The paper is enough to act."
+          },
+          {
+            "topic": "Same outlet",
+            "thesis_article_id": 10,
+            "thesis": "Labs want speed.",
+            "counter_article_id": 14,
+            "counter_argument": "Devices need time."
+          },
+          {
+            "topic": "Same article",
+            "thesis_article_id": 10,
+            "thesis": "One side.",
+            "counter_article_id": 10,
+            "counter_argument": "The other side."
+          },
+          {
+            "topic": "Missing source",
+            "thesis_article_id": 11,
+            "thesis": "Known side.",
+            "counter_article_id": 999,
+            "counter_argument": "Unknown side."
+          },
+          {
+            "topic": "Empty counter",
+            "thesis_article_id": 12,
+            "thesis": "Replication matters.",
+            "counter_article_id": 13,
+            "counter_argument": "   "
+          },
+          {
+            "topic": "Standards",
+            "thesis_article_id": 12,
+            "thesis": "Replication is the bottleneck.",
+            "counter_article_id": 13,
+            "counter_argument": "The price already moved."
+          },
+          {
+            "topic": "Spectrum",
+            "thesis_article_id": 14,
+            "thesis": "The radio band is crowded.",
+            "counter_article_id": 11,
+            "counter_argument": "The bill ignores device makers."
+          },
+          {
+            "topic": "Fourth",
+            "thesis_article_id": 13,
+            "thesis": "Markets will wait.",
+            "counter_article_id": 10,
+            "counter_argument": "Labs cannot wait."
+          }
+        ]
+      }
+    }"#;
+
+    let sense = parse_cross_feed_sense(envelope, BriefWindow::Today, &articles, "grok").unwrap();
+    assert_eq!(sense.agent_name, "grok");
+    assert_eq!(sense.cache_key, "bridges:today:10,11,12,13,14");
+    assert_eq!(sense.bridges.len(), 5);
+    assert_eq!(
+        sense.bridges[0].relationship,
+        BridgeRelationship::TechnicalContext
+    );
+    assert_eq!(
+        sense.bridges[0].insight,
+        "Chip export rules are changing the lab equipment scientists can buy."
+    );
+    assert_eq!(
+        sense.bridges[0]
+            .articles
+            .iter()
+            .map(|article| article.article_id)
+            .collect::<Vec<_>>(),
+        vec![10, 11, 13]
+    );
+    assert_eq!(sense.bridges[0].articles[1].source_name, "Politico");
+    assert_eq!(sense.bridges[0].articles[1].category, "Politics");
+    assert_eq!(
+        sense.bridges[1]
+            .articles
+            .iter()
+            .map(|article| article.article_id)
+            .collect::<Vec<_>>(),
+        vec![10, 11]
+    );
+    assert_eq!(
+        sense.bridges[1].relationship,
+        BridgeRelationship::PolicyImpact
+    );
+    assert_eq!(
+        sense.bridges[4].insight,
+        "Fifth kept bridge ties a paper to a hearing."
+    );
+    assert!(
+        sense
+            .bridges
+            .iter()
+            .all(|bridge| bridge.insight != "Sixth bridge is past the cap.")
+    );
+
+    assert_eq!(sense.tensions.len(), 3);
+    assert_eq!(sense.tensions[0].topic, "Export rules");
+    assert_eq!(sense.tensions[0].thesis, "The bill should wait.");
+    assert_eq!(sense.tensions[0].thesis_source, "Politico");
+    assert_eq!(sense.tensions[0].counter_source, "Nature");
+    assert_eq!(sense.tensions[2].topic, "Spectrum");
+    assert!(
+        sense
+            .tensions
+            .iter()
+            .all(|tension| tension.topic != "Fourth")
+    );
+
+    let fenced = r#"Here is the pass:
+```json
+{"bridges":[],"tensions":[{"topic":"Tone","thesis_article_id":10,"thesis":"Optimistic.","counter_article_id":11,"counter_argument":"Cautious."}]}
+```"#;
+    let fenced_sense =
+        parse_cross_feed_sense(fenced, BriefWindow::CatchUp48h, &articles, "claude").unwrap();
+    assert_eq!(fenced_sense.bridges.len(), 0);
+    assert_eq!(fenced_sense.tensions.len(), 1);
+    assert_eq!(fenced_sense.tensions[0].topic, "Tone");
+    assert!(fenced_sense.cache_key.starts_with("bridges:48h:"));
+
+    let err = parse_cross_feed_sense(
+        r#"{"is_error": true, "result": "Rate limit exceeded"}"#,
+        BriefWindow::Today,
+        &articles,
+        "grok",
+    )
+    .unwrap_err();
+    assert!(err.to_string().contains("Rate limit exceeded"));
+
+    let empty = parse_cross_feed_sense(
+        r#"{"bridges":[],"tensions":[]}"#,
+        BriefWindow::Today,
+        &articles,
+        "grok",
+    )
+    .unwrap_err();
+    assert!(empty.to_string().contains("any bridges or tensions"));
+}
+
+#[test]
+fn selects_diverse_bridge_candidates_across_categories() {
+    use omafeeds::bridges::{bridges_cache_key, select_bridge_candidates};
+    use omafeeds::models::BriefWindow;
+
+    let articles = vec![
+        sense_article(1, 1, "Nature", "Science", "Newest science"),
+        sense_article(2, 2, "Politico", "Politics", "Newest policy"),
+        sense_article(3, 3, "Quanta", "Science", "Second science"),
+        sense_article(4, 4, "The Economist", "Politics", "Second policy"),
+        sense_article(5, 5, "Ars Technica", "Technology", "Newest tech"),
+        sense_article(6, 6, "ScienceDaily", "Science", "Third science"),
+        sense_article(7, 7, "Literary Hub", "Culture", "skip-this culture note"),
+        sense_article(8, 8, "Wired", "Technology", "Second tech"),
+    ];
+
+    let picked = select_bridge_candidates(&articles, &["skip-this".into()]).unwrap();
+    assert_eq!(
+        picked.iter().map(|article| article.id).collect::<Vec<_>>(),
+        vec![1, 2, 5, 3, 4, 8]
+    );
+
+    let mut reversed = picked.clone();
+    reversed.reverse();
+    assert_eq!(
+        bridges_cache_key(BriefWindow::Today, &picked),
+        bridges_cache_key(BriefWindow::Today, &reversed)
+    );
+    assert_eq!(
+        bridges_cache_key(BriefWindow::Today, &picked),
+        "bridges:today:1,2,3,4,5,8"
+    );
+    assert_ne!(
+        bridges_cache_key(BriefWindow::Today, &picked),
+        bridges_cache_key(BriefWindow::ThisWeek, &picked)
+    );
+
+    let one_category = vec![
+        sense_article(1, 1, "Nature", "Science", "One"),
+        sense_article(2, 2, "Quanta", "Science", "Two"),
+        sense_article(3, 3, "ScienceDaily", "Science", "Three"),
+        sense_article(4, 4, "Ars Technica", "Science", "Four"),
+    ];
+    let err = select_bridge_candidates(&one_category, &[]).unwrap_err();
+    assert!(err.to_string().contains("at least two categories"));
+
+    let too_few = vec![
+        sense_article(1, 1, "Nature", "Science", "Only science"),
+        sense_article(2, 2, "Politico", "Politics", "Only policy"),
+    ];
+    let err = select_bridge_candidates(&too_few, &[]).unwrap_err();
+    assert!(err.to_string().contains("at least 4"));
+}
+
+#[test]
+fn storage_caches_story_bridges_and_tensions() {
+    use omafeeds::bridges::{
+        BridgeArticleRef, BridgeRelationship, CrossFeedSense, StoryBridge, StoryTension,
+    };
+
+    let db = Storage::open_in_memory().unwrap();
+    let generated_at = chrono::DateTime::parse_from_rfc3339("2026-04-01T12:00:00Z")
+        .unwrap()
+        .with_timezone(&chrono::Utc);
+    let sense = CrossFeedSense {
+        cache_key: "bridges:today:10,11,13".into(),
+        bridges: vec![
+            StoryBridge {
+                articles: vec![
+                    BridgeArticleRef {
+                        article_id: 10,
+                        headline: "Lab equipment, supply | paper".into(),
+                        source_name: "Nature".into(),
+                        category: "Science".into(),
+                        url: "https://example.test/10".into(),
+                    },
+                    BridgeArticleRef {
+                        article_id: 11,
+                        headline: "Export hearing".into(),
+                        source_name: "Politico".into(),
+                        category: "Politics".into(),
+                        url: "https://example.test/11".into(),
+                    },
+                ],
+                relationship: BridgeRelationship::PolicyImpact,
+                insight: "A paper and a hearing describe one supply chain.".into(),
+            },
+            StoryBridge {
+                articles: vec![
+                    BridgeArticleRef {
+                        article_id: 13,
+                        headline: "Price note".into(),
+                        source_name: "The Economist".into(),
+                        category: "Business".into(),
+                        url: "https://example.test/13".into(),
+                    },
+                    BridgeArticleRef {
+                        article_id: 10,
+                        headline: "Lab equipment, supply | paper".into(),
+                        source_name: "Nature".into(),
+                        category: "Science".into(),
+                        url: "https://example.test/10".into(),
+                    },
+                ],
+                relationship: BridgeRelationship::SecondOrderEffect,
+                insight: "The price move follows the lab result.".into(),
+            },
+        ],
+        tensions: vec![StoryTension {
+            topic: "Pace".into(),
+            thesis_article_id: 11,
+            thesis_headline: "Export hearing".into(),
+            thesis_source: "Politico".into(),
+            thesis: "The bill should wait.".into(),
+            counter_article_id: 10,
+            counter_headline: "Lab equipment, supply | paper".into(),
+            counter_source: "Nature".into(),
+            counter_argument: "The paper is enough to act.".into(),
+        }],
+        agent_name: "grok".into(),
+        generated_at,
+    };
+
+    assert!(
+        db.load_cross_feed_sense(&sense.cache_key)
+            .unwrap()
+            .is_none()
+    );
+    db.save_cross_feed_sense(&sense).unwrap();
+    let loaded = db.load_cross_feed_sense(&sense.cache_key).unwrap().unwrap();
+    assert_eq!(loaded, sense);
+
+    let mut replaced = sense.clone();
+    replaced.bridges.pop();
+    replaced.tensions.clear();
+    replaced.bridges[0].insight = "Updated link.".into();
+    replaced.agent_name = "claude".into();
+    db.save_cross_feed_sense(&replaced).unwrap();
+    let loaded = db.load_cross_feed_sense(&sense.cache_key).unwrap().unwrap();
+    assert_eq!(loaded.bridges.len(), 1);
+    assert!(loaded.tensions.is_empty());
+    assert_eq!(loaded.bridges[0].insight, "Updated link.");
+    assert_eq!(loaded.agent_name, "claude");
+
+    let mut other = sense.clone();
+    other.cache_key = "bridges:7d:10,11,13".into();
+    other.agent_name = "grok".into();
+    db.save_cross_feed_sense(&other).unwrap();
+    let today = db.load_cross_feed_sense(&sense.cache_key).unwrap().unwrap();
+    assert_eq!(today.agent_name, "claude");
+    assert_eq!(today.bridges.len(), 1);
+    let week = db.load_cross_feed_sense(&other.cache_key).unwrap().unwrap();
+    assert_eq!(week.bridges.len(), 2);
+    assert_eq!(week.tensions.len(), 1);
+    assert_eq!(
+        week.bridges[0].articles[0].headline,
+        "Lab equipment, supply | paper"
+    );
+}
+
+#[test]
+fn runs_cross_feed_synthesis_end_to_end_with_mock_agent() {
+    use omafeeds::bridges::{BridgeRelationship, run_cross_feed_synthesis};
+    use omafeeds::models::BriefWindow;
+
+    let dir = TempDir::new().unwrap();
+    let script = dir.path().join("mock-bridges-agent.sh");
+    fs::write(
+        &script,
+        r#"#!/bin/sh
+cat <<'EOF'
+{"bridges":[{"article_ids":[1,2,4],"relationship":"policy_impact","insight":"A lab result, a bill, and a market note describe one supply chain."}],"tensions":[{"topic":"Pace","thesis_article_id":2,"thesis":"The bill should wait for replication.","counter_article_id":1,"counter_argument":"The lab result is already solid enough to act."}]}
+EOF
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let mut settings = UserSettings::default();
+    settings.preferred_agent = "custom".into();
+    settings.custom_agent_command = format!("{} {{prompt}}", script.display());
+
+    let articles = vec![
+        sense_article(1, 1, "Nature", "Science", "Lab result"),
+        sense_article(2, 2, "Politico", "Politics", "Export bill"),
+        sense_article(3, 3, "Quanta", "Science", "Replication note"),
+        sense_article(4, 4, "The Economist", "Business", "Market note"),
+    ];
+
+    let (agent_id, sense) =
+        run_cross_feed_synthesis(&settings, BriefWindow::Today, &articles).unwrap();
+    assert_eq!(agent_id, "custom");
+    assert_eq!(sense.bridges.len(), 1);
+    assert_eq!(
+        sense.bridges[0].relationship,
+        BridgeRelationship::PolicyImpact
+    );
+    assert_eq!(
+        sense.bridges[0]
+            .articles
+            .iter()
+            .map(|article| article.article_id)
+            .collect::<Vec<_>>(),
+        vec![1, 2, 4]
+    );
+    assert_eq!(sense.bridges[0].articles[0].source_name, "Nature");
+    assert_eq!(sense.tensions.len(), 1);
+    assert_eq!(sense.tensions[0].topic, "Pace");
+    assert_eq!(sense.tensions[0].thesis_source, "Politico");
+    assert_eq!(sense.tensions[0].counter_headline, "Lab result");
+    assert_eq!(sense.cache_key, "bridges:today:1,2,3,4");
+
+    let same_category = vec![
+        sense_article(1, 1, "Nature", "Science", "One"),
+        sense_article(2, 2, "Quanta", "Science", "Two"),
+        sense_article(3, 3, "ScienceDaily", "Science", "Three"),
+        sense_article(4, 4, "Ars Technica", "Science", "Four"),
+    ];
+    let err = run_cross_feed_synthesis(&settings, BriefWindow::Today, &same_category).unwrap_err();
+    assert!(err.to_string().contains("at least two categories"));
+
+    let too_few = vec![
+        sense_article(1, 1, "Nature", "Science", "Only science"),
+        sense_article(2, 2, "Politico", "Politics", "Only policy"),
+    ];
+    let err = run_cross_feed_synthesis(&settings, BriefWindow::Today, &too_few).unwrap_err();
+    assert!(err.to_string().contains("at least 4"));
+}
