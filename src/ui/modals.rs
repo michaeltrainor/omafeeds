@@ -1306,6 +1306,7 @@ impl OmafeedsApp {
             ("A", "Subscribe to new feed"),
             ("G then A / U / S", "Go to All / Unread / Starred"),
             ("G then D / B / C", "Go to Discover / AI Briefing / Constellations"),
+            ("G then L / O", "Go to Storylines / Dossiers"),
             ("Alt + ← / →", "Navigate Back / Forward"),
             ("Mouse Back / Fwd", "Navigate history / close overlay"),
             ("Right-Click", "Context menu (feeds, stories, reader)"),

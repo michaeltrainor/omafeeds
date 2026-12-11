@@ -6,6 +6,7 @@ pub mod compare;
 pub mod constellations;
 pub mod context_menu;
 pub mod discover;
+pub mod dossiers;
 pub mod feed_health;
 pub mod modals;
 pub mod nav_history;

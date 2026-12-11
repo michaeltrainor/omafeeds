@@ -648,6 +648,15 @@ impl OmafeedsApp {
                                 false,
                                 NavTarget::Discover,
                                 cx,
+                            ))
+                            .child(smart_nav_row(
+                                "nav-dossiers",
+                                "▤",
+                                "Dossiers",
+                                Some(self.dossiers.len()),
+                                false,
+                                NavTarget::Dossiers,
+                                cx,
                             )),
                     )
                     // Pinned Storylines quick-access list

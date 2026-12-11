@@ -25,6 +25,12 @@ pub struct Storage {
 }
 
 impl Storage {
+    pub(crate) fn conn(&self) -> &Connection {
+        &self.conn
+    }
+}
+
+impl Storage {
     pub fn default_db_path() -> PathBuf {
         dirs::data_local_dir()
             .unwrap_or_else(|| PathBuf::from("."))
@@ -142,6 +148,27 @@ impl Storage {
                 agent_name TEXT NOT NULL,
                 created_at TEXT NOT NULL
             );
+
+            CREATE TABLE IF NOT EXISTS dossiers (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                name TEXT NOT NULL,
+                notes TEXT NOT NULL DEFAULT '',
+                synthesis_json TEXT,
+                synthesis_agent TEXT,
+                synthesis_at TEXT,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS dossier_items (
+                dossier_id INTEGER NOT NULL REFERENCES dossiers(id) ON DELETE CASCADE,
+                article_id INTEGER NOT NULL REFERENCES articles(id) ON DELETE CASCADE,
+                annotation TEXT NOT NULL DEFAULT '',
+                pinned_at TEXT NOT NULL,
+                PRIMARY KEY (dossier_id, article_id)
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_dossier_items_article ON dossier_items(article_id);
 
             CREATE TABLE IF NOT EXISTS story_bridges (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -683,7 +710,8 @@ impl Storage {
             | NavTarget::AiBriefing
             | NavTarget::Constellations
             | NavTarget::Storylines
-            | NavTarget::Discover => {}
+            | NavTarget::Discover
+            | NavTarget::Dossiers => {}
             NavTarget::Unread => {
                 sql.push_str(" AND a.is_read = 0");
             }
@@ -1153,6 +1181,7 @@ impl Storage {
                 "UPDATE articles SET is_read = 1 WHERE is_read = 0 AND is_read_later = 1",
                 [],
             )?,
+            NavTarget::Dossiers => 0,
             _ => self
                 .conn
                 .execute("UPDATE articles SET is_read = 1 WHERE is_read = 0", [])?,

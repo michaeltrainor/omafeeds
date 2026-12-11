@@ -19,6 +19,7 @@ use crate::bridges::{
 };
 use crate::catalog::{all_catalog_categories, fetch_community_directories};
 use crate::config::UserSettings;
+use crate::dossiers::{Dossier, DossierPin};
 use crate::feeds::{
     discover_and_fetch_feed, fetch_and_parse_feed, parse_content_blocks, repair_feed_from_site,
 };
@@ -72,6 +73,7 @@ actions!(
         GoBriefing,
         GoConstellations,
         GoStorylines,
+        GoDossiers,
         NavigateBack,
         NavigateForward,
         AiSummarizeCurrent,
@@ -129,6 +131,7 @@ pub fn bind_app_keys(cx: &mut App) {
         KeyBinding::new("g b", GoBriefing, reader),
         KeyBinding::new("g c", GoConstellations, reader),
         KeyBinding::new("g l", GoStorylines, reader),
+        KeyBinding::new("g o", GoDossiers, reader),
         KeyBinding::new("alt-left", NavigateBack, Some("Reader && !TextInput")),
         KeyBinding::new("alt-right", NavigateForward, Some("Reader && !TextInput")),
         KeyBinding::new("i", AiSummarizeCurrent, reader),
@@ -283,6 +286,20 @@ pub struct OmafeedsApp {
     pub settings_scroll: ScrollHandle,
     pub coverage_scroll: ScrollHandle,
 
+    // Research dossiers
+    pub dossiers: Vec<Dossier>,
+    pub selected_dossier_id: Option<i64>,
+    pub dossier_pins: Vec<DossierPin>,
+    pub pinned_article_ids: HashSet<i64>,
+    pub dossier_busy: Option<String>,
+    pub pin_picker_article_id: Option<i64>,
+    pub editing_pin_id: Option<i64>,
+    pub dossier_name_input: Entity<TextInput>,
+    pub dossier_notes_input: Entity<TextInput>,
+    pub dossier_annotation_input: Entity<TextInput>,
+    pub dossier_list_scroll: ScrollHandle,
+    pub dossier_detail_scroll: ScrollHandle,
+
     // Single-instance IPC server guard (cleans up Unix socket on exit)
     _ipc_guard: Option<IpcServerGuard>,
 }
@@ -330,6 +347,9 @@ impl OmafeedsApp {
         );
         let mute_keyword_input = make_input("Add keyword or phrase to mute (Enter)…", cx);
         let watchlist_topic_input = make_input("Add topic to watch & highlight (Enter)…", cx);
+        let dossier_name_input = make_input("Dossier name…", cx);
+        let dossier_notes_input = make_input("Research notes…", cx);
+        let dossier_annotation_input = make_input("Note on this pin…", cx);
 
         if !settings.custom_agent_command.is_empty() {
             let cmd = settings.custom_agent_command.clone();
@@ -462,6 +482,43 @@ impl OmafeedsApp {
         })
         .detach();
 
+        cx.subscribe_in(&dossier_notes_input, window, |this, _, event, window, cx| {
+            match event {
+                TextInputEvent::Changed(notes) | TextInputEvent::Submit(notes) => {
+                    this.save_dossier_notes(notes, cx);
+                }
+                TextInputEvent::Escape => {
+                    this.focus_handle.focus(window, cx);
+                }
+            }
+        })
+        .detach();
+
+        cx.subscribe_in(&dossier_name_input, window, |this, _, event, window, cx| {
+            match event {
+                TextInputEvent::Submit(name) => {
+                    this.rename_selected_dossier(name, cx);
+                }
+                TextInputEvent::Escape => {
+                    this.focus_handle.focus(window, cx);
+                }
+                TextInputEvent::Changed(_) => {}
+            }
+        })
+        .detach();
+
+        cx.subscribe_in(&dossier_annotation_input, window, |this, _, event, window, cx| {
+            match event {
+                TextInputEvent::Changed(note) | TextInputEvent::Submit(note) => {
+                    this.save_pin_annotation(note, cx);
+                }
+                TextInputEvent::Escape => {
+                    this.focus_handle.focus(window, cx);
+                }
+            }
+        })
+        .detach();
+
         let focus_handle = cx.focus_handle();
         focus_handle.focus(window, cx);
 
@@ -569,6 +626,18 @@ impl OmafeedsApp {
             health_scroll: ScrollHandle::new(),
             settings_scroll: ScrollHandle::new(),
             coverage_scroll: ScrollHandle::new(),
+            dossiers: Vec::new(),
+            selected_dossier_id: None,
+            dossier_pins: Vec::new(),
+            pinned_article_ids: HashSet::new(),
+            dossier_busy: None,
+            pin_picker_article_id: None,
+            editing_pin_id: None,
+            dossier_name_input,
+            dossier_notes_input,
+            dossier_annotation_input,
+            dossier_list_scroll: ScrollHandle::new(),
+            dossier_detail_scroll: ScrollHandle::new(),
             _ipc_guard: None,
         };
 
@@ -618,6 +687,9 @@ impl OmafeedsApp {
             &self.palette_input,
             &self.mute_keyword_input,
             &self.watchlist_topic_input,
+            &self.dossier_name_input,
+            &self.dossier_notes_input,
+            &self.dossier_annotation_input,
         ] {
             inp.update(cx, |input, cx| {
                 input.apply_theme(&t);
@@ -837,6 +909,7 @@ impl OmafeedsApp {
         self.load_sense_for_window(sense_window);
         self.reload_articles(cx);
         self.reload_catalog(cx);
+        self.reload_dossiers(cx);
         self.sync_bar_status();
     }
 
@@ -1001,6 +1074,7 @@ impl OmafeedsApp {
             NavTarget::AiBriefing
                 | NavTarget::Constellations
                 | NavTarget::Storylines
+                | NavTarget::Dossiers
                 | NavTarget::Discover
         ) {
             self.focus_mode = false;
@@ -1070,6 +1144,10 @@ impl OmafeedsApp {
         } else if self.nav == NavTarget::Constellations {
             self.rebuild_constellations(cx);
         }
+        self.pin_picker_article_id = None;
+        if self.nav == NavTarget::Dossiers {
+            self.reload_dossiers(cx);
+        }
         self.record_nav_history();
     }
 
@@ -1084,6 +1162,7 @@ impl OmafeedsApp {
             NavTarget::AiBriefing
                 | NavTarget::Constellations
                 | NavTarget::Storylines
+                | NavTarget::Dossiers
                 | NavTarget::Discover
         ) && self.selected_article_id.is_none()
         {
@@ -3055,7 +3134,9 @@ impl OmafeedsApp {
     }
 
     fn on_close_overlay(&mut self, _: &CloseOverlay, window: &mut Window, cx: &mut Context<Self>) {
-        if self.context_menu.take().is_some() {
+        if self.pin_picker_article_id.take().is_some() {
+            cx.notify();
+        } else if self.context_menu.take().is_some() {
             cx.notify();
         } else if self.active_modal.is_some() {
             self.active_modal = None;
@@ -3101,6 +3182,7 @@ impl Render for OmafeedsApp {
                 .render_constellations_view(window, cx)
                 .into_any_element(),
             NavTarget::Storylines => self.render_storylines_view(window, cx).into_any_element(),
+            NavTarget::Dossiers => self.render_dossiers_view(window, cx).into_any_element(),
             _ => self.render_reader_workspace(window, cx).into_any_element(),
         };
 
@@ -3158,6 +3240,9 @@ impl Render for OmafeedsApp {
             .on_action(cx.listener(|this, _: &GoStorylines, _, cx| {
                 this.select_nav(NavTarget::Storylines, cx);
             }))
+            .on_action(cx.listener(|this, _: &GoDossiers, _, cx| {
+                this.select_nav(NavTarget::Dossiers, cx);
+            }))
             .on_action(cx.listener(|this, _: &NavigateBack, window, cx| {
                 this.handle_mouse_back(window, cx);
             }))
@@ -3211,6 +3296,10 @@ impl Render for OmafeedsApp {
 
         if let Some(menu) = self.context_menu.clone() {
             root = root.child(self.render_context_menu_overlay(&menu, window, cx));
+        }
+
+        if self.pin_picker_article_id.is_some() {
+            root = root.child(self.render_pin_picker(window, cx));
         }
 
         root

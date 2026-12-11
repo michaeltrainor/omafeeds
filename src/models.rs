@@ -70,6 +70,7 @@ pub enum NavTarget {
     Constellations,
     Storylines,
     Discover,
+    Dossiers,
     Category(String),
     Feed(i64),
 }
@@ -85,6 +86,7 @@ impl NavTarget {
             Self::Constellations => "Story Constellations".into(),
             Self::Storylines => "Living Storylines".into(),
             Self::Discover => "Discover & Catalog".into(),
+            Self::Dossiers => "Dossiers".into(),
             Self::Category(cat) => cat.clone(),
             Self::Feed(id) => feeds
                 .iter()
