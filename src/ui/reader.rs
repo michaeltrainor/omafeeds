@@ -3,7 +3,7 @@ use gpui::{Context, MouseButton, MouseDownEvent, ObjectFit, Window, div, img, po
 use crate::feeds::parse_content_blocks;
 use crate::models::{
     AiActionKind, BriefScope, BriefStory, BriefWindow, ContentBlock, DailyBriefEdition, NavTarget,
-    PresentationMode, VideoProvider,
+    PresentationMode, VideoProvider, truncate_clean,
 };
 use crate::readability::is_likely_truncated_teaser;
 use crate::signals::{filter_daily_brief_edition, matched_watchlist_topics};
@@ -1085,6 +1085,9 @@ impl OmafeedsApp {
                             .child(div().w_full().h(px(1.0)).bg(t.border_subtle))
                             // Article body blocks
                             .child(content_col)
+                            .when_some(self.render_related_archive_strip(id, cx), |el, strip| {
+                                el.child(strip)
+                            })
                             .when(show_teaser_hint, |el| {
                                 el.child(
                                     div()
@@ -1127,6 +1130,113 @@ impl OmafeedsApp {
                     ),
             )
             .into_any_element()
+    }
+
+    fn render_related_archive_strip(
+        &self,
+        article_id: i64,
+        cx: &mut Context<Self>,
+    ) -> Option<gpui::AnyElement> {
+        let hits = match self.storage.lock() {
+            Ok(db) => db.find_related_articles(article_id, 5).unwrap_or_default(),
+            Err(_) => return None,
+        };
+        if hits.is_empty() {
+            return None;
+        }
+        let t = self.theme.clone();
+        let mut rows = div().flex().flex_col().gap_1p5();
+        for hit in hits {
+            let related_id = hit.article_id;
+            let related_id_mid = related_id;
+            let concepts = hit
+                .shared_concepts
+                .iter()
+                .take(3)
+                .cloned()
+                .collect::<Vec<_>>()
+                .join(" · ");
+            let meta = if hit.feed_category.is_empty() {
+                hit.feed_title.clone()
+            } else {
+                format!("{} · {}", hit.feed_title, hit.feed_category)
+            };
+            rows = rows.child(
+                div()
+                    .id(("related-archive-row", related_id as usize))
+                    .cursor_pointer()
+                    .px_3()
+                    .py_2()
+                    .rounded(t.small_radius())
+                    .bg(t.bg_dark)
+                    .border_1()
+                    .border_color(t.border_subtle)
+                    .hover(|style| style.bg(t.accent_soft))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.open_article_in_reader(related_id, cx);
+                    }))
+                    .on_mouse_down(
+                        MouseButton::Middle,
+                        cx.listener(move |this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.open_article_in_reader(related_id_mid, cx);
+                        }),
+                    )
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .child(
+                        div()
+                            .text_sm()
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .text_color(t.fg_bright)
+                            .child(truncate_clean(&hit.title, 90)),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .items_center()
+                            .gap_2()
+                            .text_xs()
+                            .text_color(t.fg_muted)
+                            .child(meta)
+                            .when(!concepts.is_empty(), |row| {
+                                row.child(
+                                    div()
+                                        .px_1p5()
+                                        .py_0p5()
+                                        .rounded(t.small_radius())
+                                        .bg(t.accent_soft)
+                                        .text_color(t.accent)
+                                        .child(concepts),
+                                )
+                            }),
+                    ),
+            );
+        }
+
+        Some(
+            div()
+                .mt_4()
+                .p_4()
+                .rounded(t.radius())
+                .bg(t.bg)
+                .border_1()
+                .border_color(t.border_subtle)
+                .flex()
+                .flex_col()
+                .gap_2p5()
+                .child(
+                    div()
+                        .text_xs()
+                        .font_weight(gpui::FontWeight::BOLD)
+                        .text_color(t.fg_muted)
+                        .child("RELATED IN ARCHIVE"),
+                )
+                .child(rows)
+                .into_any_element(),
+        )
     }
 
     pub fn render_video_card(

@@ -4702,3 +4702,417 @@ fn parse_dossier_memo_accepts_envelope_and_drops_unknown_ids() {
     assert!(short_prompt.contains("private note"));
     assert!(short_prompt.contains("short"));
 }
+
+fn graph_has_concept(concepts: &[omafeeds::graph::ExtractedConcept], needle: &str) -> bool {
+    let needle = needle.to_lowercase();
+    concepts
+        .iter()
+        .any(|concept| concept.norm == needle || concept.display.to_lowercase() == needle)
+}
+
+fn graph_parsed(
+    guid: &str,
+    title: &str,
+    body: &str,
+    published_at: chrono::DateTime<chrono::Utc>,
+) -> ParsedArticle {
+    ParsedArticle {
+        guid: guid.into(),
+        title: title.into(),
+        url: format!("https://example.org/{guid}"),
+        author: None,
+        summary: String::new(),
+        content_html: String::new(),
+        content_text: body.into(),
+        image_url: None,
+        published_at,
+    }
+}
+
+#[test]
+fn extracts_local_concepts_and_filters_stopwords() {
+    let headline =
+        omafeeds::graph::extract_concepts("Linus Torvalds Merges Linux 7.0 on Wayland", "");
+    assert!(graph_has_concept(&headline, "linus torvalds"));
+    assert!(graph_has_concept(&headline, "linux"));
+    assert!(graph_has_concept(&headline, "wayland"));
+    assert!(!graph_has_concept(&headline, "merges"));
+    assert!(!graph_has_concept(&headline, "on"));
+
+    let tech = omafeeds::graph::extract_concepts("Rust 1.80 and SQLite FTS5 land in Hyprland", "");
+    assert!(graph_has_concept(&tech, "rust"));
+    assert!(graph_has_concept(&tech, "sqlite"));
+    assert!(graph_has_concept(&tech, "fts5"));
+    assert!(graph_has_concept(&tech, "hyprland"));
+    assert!(!graph_has_concept(&tech, "land"));
+    assert!(!graph_has_concept(&tech, "and"));
+
+    let body = omafeeds::graph::extract_concepts("Notes", "the wayland protocol in this release");
+    assert!(graph_has_concept(&body, "wayland"));
+}
+
+#[test]
+fn indexes_articles_into_fts_and_concept_rows() {
+    let db = Storage::open_in_memory().unwrap();
+    let feed = db
+        .add_feed(
+            "Omarchy Dispatch",
+            "https://omarchy.example/rss",
+            "",
+            "Linux",
+            "",
+            None,
+        )
+        .unwrap();
+    let now = chrono::Utc::now();
+    db.upsert_articles(
+        feed,
+        &[graph_parsed(
+            "hypr-1",
+            "Hyprland 0.40 ships a new Wayland protocol",
+            "The compositor gains a Wayland extension.",
+            now,
+        )],
+    )
+    .unwrap();
+    let id = db
+        .query_articles(
+            &NavTarget::AllArticles,
+            false,
+            "",
+            SortOrder::NewestFirst,
+            5,
+        )
+        .unwrap()[0]
+        .id;
+    let concepts = db.list_article_concepts(id).unwrap();
+    assert!(
+        concepts.iter().any(|(display, _, weight)| {
+            display.eq_ignore_ascii_case("hyprland") && *weight > 0.0
+        })
+    );
+    assert!(concepts.iter().any(|(display, kind, _)| {
+        display.eq_ignore_ascii_case("wayland") && kind == "technology"
+    }));
+    assert!(db.search_fts("Hyprland").unwrap().contains(&id));
+    assert!(db.search_fts("zzzznotaterm").unwrap().is_empty());
+}
+
+#[test]
+fn find_related_prefers_other_feeds_and_returns_shared_concepts() {
+    let db = Storage::open_in_memory().unwrap();
+    let tech = db
+        .add_feed(
+            "Ars Technica",
+            "https://ars.example/rss",
+            "",
+            "Tech",
+            "",
+            None,
+        )
+        .unwrap();
+    let linux = db
+        .add_feed(
+            "Phoronix",
+            "https://phoronix.example/rss",
+            "",
+            "Linux",
+            "",
+            None,
+        )
+        .unwrap();
+    let food = db
+        .add_feed(
+            "Serious Eats",
+            "https://eats.example/rss",
+            "",
+            "Food",
+            "",
+            None,
+        )
+        .unwrap();
+    let now = chrono::Utc::now();
+    db.upsert_articles(
+        tech,
+        &[
+            graph_parsed(
+                "ars-hypr",
+                "Hyprland 0.40 ships a new Wayland protocol",
+                "",
+                now - chrono::Duration::hours(3),
+            ),
+            graph_parsed(
+                "ars-pack",
+                "Hyprland Wayland packaging notes for Arch",
+                "",
+                now,
+            ),
+        ],
+    )
+    .unwrap();
+    db.upsert_articles(
+        linux,
+        &[graph_parsed(
+            "phx-hypr",
+            "Hyprland 0.40 Wayland compositor benchmarks",
+            "",
+            now - chrono::Duration::hours(1),
+        )],
+    )
+    .unwrap();
+    db.upsert_articles(
+        food,
+        &[graph_parsed(
+            "pasta",
+            "Pasta recipe with tomatoes and basil",
+            "Boil the tomatoes, then fold in the basil.",
+            now,
+        )],
+    )
+    .unwrap();
+
+    let articles = db
+        .query_articles(
+            &NavTarget::AllArticles,
+            false,
+            "",
+            SortOrder::NewestFirst,
+            10,
+        )
+        .unwrap();
+    let source = articles
+        .iter()
+        .find(|article| article.guid == "ars-hypr")
+        .unwrap();
+    let pasta = articles
+        .iter()
+        .find(|article| article.guid == "pasta")
+        .unwrap();
+    let related = db.find_related_articles(source.id, 5).unwrap();
+    assert!(related.iter().all(|hit| hit.article_id != pasta.id));
+    assert_eq!(related.len(), 2);
+    assert_eq!(related[0].feed_title, "Phoronix");
+    assert!(related[0].cross_feed);
+    assert!(related[0].cross_category);
+    assert!(related[0].score > related[1].score);
+    assert!(!related[1].cross_feed);
+    assert!(
+        related[0]
+            .shared_concepts
+            .iter()
+            .any(|label| label.eq_ignore_ascii_case("hyprland"))
+    );
+    assert!(
+        related[0]
+            .shared_concepts
+            .iter()
+            .any(|label| label.eq_ignore_ascii_case("wayland"))
+    );
+
+    let again = db.find_related_articles(source.id, 5).unwrap();
+    assert_eq!(again, related);
+}
+
+#[test]
+fn find_related_median_stays_under_five_milliseconds() {
+    let db = Storage::open_in_memory().unwrap();
+    let feed = db
+        .add_feed(
+            "Linux Desk",
+            "https://desk.example/rss",
+            "",
+            "Linux",
+            "",
+            None,
+        )
+        .unwrap();
+    let now = chrono::Utc::now();
+    let articles: Vec<ParsedArticle> = (0..80)
+        .map(|i| {
+            graph_parsed(
+                &format!("desk-{i}"),
+                &format!("Hyprland {i} Wayland compositor"),
+                "A Wayland compositor note from the archive.",
+                now - chrono::Duration::minutes(i),
+            )
+        })
+        .collect();
+    db.upsert_articles(feed, &articles).unwrap();
+    let source = db
+        .query_articles(
+            &NavTarget::AllArticles,
+            false,
+            "",
+            SortOrder::NewestFirst,
+            1,
+        )
+        .unwrap()[0]
+        .id;
+
+    let _ = db.uncached_find_related_articles(source, 5).unwrap();
+    let mut samples = Vec::with_capacity(40);
+    for _ in 0..40 {
+        let started = std::time::Instant::now();
+        let hits = db.uncached_find_related_articles(source, 5).unwrap();
+        samples.push(started.elapsed());
+        assert_eq!(hits.len(), 5);
+        assert!(hits.iter().all(|hit| hit.article_id != source));
+    }
+    samples.sort();
+    let median = samples[samples.len() / 2];
+    assert!(
+        median.as_secs_f64() * 1000.0 < 5.0,
+        "median related query took {median:?}"
+    );
+}
+
+#[test]
+fn full_content_reindex_adds_concepts() {
+    let db = Storage::open_in_memory().unwrap();
+    let feed = db
+        .add_feed(
+            "Graphics Weekly",
+            "https://gpu.example/rss",
+            "",
+            "Tech",
+            "",
+            None,
+        )
+        .unwrap();
+    db.upsert_articles(
+        feed,
+        &[graph_parsed(
+            "gpu-1",
+            "Graphics backend update",
+            "A short excerpt.",
+            chrono::Utc::now(),
+        )],
+    )
+    .unwrap();
+    let id = db
+        .query_articles(
+            &NavTarget::AllArticles,
+            false,
+            "",
+            SortOrder::NewestFirst,
+            5,
+        )
+        .unwrap()[0]
+        .id;
+    let before = db.list_article_concepts(id).unwrap();
+    assert!(
+        before
+            .iter()
+            .all(|(display, _, _)| !display.eq_ignore_ascii_case("webgpu"))
+    );
+
+    db.save_article_full_content(
+        id,
+        "<p>The new WebGPU backend lands in this engine.</p>",
+        "The new WebGPU backend lands in this engine.",
+        None,
+    )
+    .unwrap();
+    let after = db.list_article_concepts(id).unwrap();
+    assert!(
+        after
+            .iter()
+            .any(|(display, _, _)| display.eq_ignore_ascii_case("webgpu"))
+    );
+    assert!(db.search_fts("WebGPU").unwrap().contains(&id));
+}
+
+#[test]
+fn graph_schema_survives_reopen_and_reindex_is_idempotent() {
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("graph.db");
+    let article = graph_parsed(
+        "reopen-1",
+        "Hyprland 0.40 ships a new Wayland protocol",
+        "Wayland stays in the body.",
+        chrono::Utc::now(),
+    );
+    {
+        let db = Storage::open_at(&path).unwrap();
+        let feed = db
+            .add_feed(
+                "Omarchy Dispatch",
+                "https://omarchy.example/rss",
+                "",
+                "Linux",
+                "",
+                None,
+            )
+            .unwrap();
+        db.upsert_articles(feed, &[article.clone()]).unwrap();
+    }
+    let db = Storage::open_at(&path).unwrap();
+    let id = db
+        .query_articles(
+            &NavTarget::AllArticles,
+            false,
+            "",
+            SortOrder::NewestFirst,
+            5,
+        )
+        .unwrap()[0]
+        .id;
+    let first = db.list_article_concepts(id).unwrap();
+    assert!(!first.is_empty());
+    let feed = db
+        .add_feed(
+            "Omarchy Dispatch",
+            "https://omarchy.example/rss",
+            "",
+            "Linux",
+            "",
+            None,
+        )
+        .unwrap();
+    assert_eq!(db.upsert_articles(feed, &[article]).unwrap(), 0);
+    let second = db.list_article_concepts(id).unwrap();
+    assert_eq!(first.len(), second.len());
+    assert!(db.search_fts("Wayland").unwrap().contains(&id));
+}
+
+#[test]
+fn delete_feed_removes_concept_and_fts_rows() {
+    let db = Storage::open_in_memory().unwrap();
+    let feed = db
+        .add_feed(
+            "Omarchy Dispatch",
+            "https://omarchy.example/rss",
+            "",
+            "Linux",
+            "",
+            None,
+        )
+        .unwrap();
+    db.upsert_articles(
+        feed,
+        &[graph_parsed(
+            "gone-1",
+            "Hyprland 0.40 ships a new Wayland protocol",
+            "",
+            chrono::Utc::now(),
+        )],
+    )
+    .unwrap();
+    let id = db
+        .query_articles(
+            &NavTarget::AllArticles,
+            false,
+            "",
+            SortOrder::NewestFirst,
+            5,
+        )
+        .unwrap()[0]
+        .id;
+    assert!(!db.list_article_concepts(id).unwrap().is_empty());
+    assert!(db.search_fts("Hyprland").unwrap().contains(&id));
+
+    db.delete_feed(feed).unwrap();
+    assert!(db.get_article_by_id(id).unwrap().is_none());
+    assert!(db.list_article_concepts(id).unwrap().is_empty());
+    assert!(!db.search_fts("Hyprland").unwrap().contains(&id));
+}
