@@ -131,7 +131,10 @@ impl Storage {
                 description TEXT NOT NULL DEFAULT '',
                 tags TEXT NOT NULL DEFAULT '',
                 source TEXT NOT NULL DEFAULT 'curated',
-                verified INTEGER NOT NULL DEFAULT 1
+                verified INTEGER NOT NULL DEFAULT 1,
+                source_kind TEXT NOT NULL DEFAULT 'publication',
+                featured INTEGER NOT NULL DEFAULT 0,
+                popularity INTEGER NOT NULL DEFAULT 50
             );
 
             CREATE INDEX IF NOT EXISTS idx_catalog_category ON catalog_feeds(category);
@@ -218,10 +221,33 @@ impl Storage {
         self.ensure_feed_health_columns()?;
         self.migrate_articles_full_content_columns()?;
         self.migrate_digests_columns()?;
+        self.migrate_catalog_columns()?;
         self.init_storylines_schema()?;
         crate::graph::ensure_schema(&self.conn)?;
         if let Err(err) = crate::graph::backfill_unindexed(&self.conn, 500) {
             log::warn!("concept backfill failed: {err:#}");
+        }
+        Ok(())
+    }
+
+    fn migrate_catalog_columns(&self) -> Result<()> {
+        let mut stmt = self.conn.prepare("PRAGMA table_info(catalog_feeds)")?;
+        let existing: Vec<String> = stmt
+            .query_map([], |row| row.get::<_, String>(1))?
+            .filter_map(|r| r.ok())
+            .collect();
+        let additions = [
+            ("source_kind", "TEXT NOT NULL DEFAULT 'publication'"),
+            ("featured", "INTEGER NOT NULL DEFAULT 0"),
+            ("popularity", "INTEGER NOT NULL DEFAULT 50"),
+        ];
+        for (col, ddl) in additions {
+            if !existing.iter().any(|c| c == col) {
+                self.conn.execute(
+                    &format!("ALTER TABLE catalog_feeds ADD COLUMN {col} {ddl}"),
+                    [],
+                )?;
+            }
         }
         Ok(())
     }
@@ -302,11 +328,12 @@ impl Storage {
             )
             .optional()?;
 
-        if catalog_version.as_deref() != Some("v2") {
+        if catalog_version.as_deref() != Some("v3") {
             let catalog = curated_catalog();
             self.upsert_catalog_entries(&catalog)?;
+            let _ = self.sync_subscriptions_into_catalog();
             self.conn.execute(
-                "INSERT OR REPLACE INTO app_meta (key, value) VALUES ('catalog_version', 'v2')",
+                "INSERT OR REPLACE INTO app_meta (key, value) VALUES ('catalog_version', 'v3')",
                 [],
             )?;
         }
@@ -1309,15 +1336,19 @@ impl Storage {
         )?;
         {
             let mut stmt = tx.prepare(
-                "INSERT INTO catalog_feeds (title, url, site_url, category, description, tags, source, verified)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+                "INSERT INTO catalog_feeds (title, url, site_url, category, description, tags, source, verified, source_kind, featured, popularity)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
                  ON CONFLICT(url) DO UPDATE SET
-                    title = CASE WHEN catalog_feeds.source = 'curated' THEN catalog_feeds.title ELSE excluded.title END,
+                    title = CASE WHEN excluded.source = 'curated' OR catalog_feeds.source != 'curated' THEN excluded.title ELSE catalog_feeds.title END,
                     site_url = CASE WHEN excluded.site_url != '' THEN excluded.site_url ELSE catalog_feeds.site_url END,
-                    category = CASE WHEN catalog_feeds.source = 'curated' THEN catalog_feeds.category ELSE excluded.category END,
-                    description = CASE WHEN excluded.description != '' AND catalog_feeds.description = '' THEN excluded.description ELSE catalog_feeds.description END,
-                    tags = CASE WHEN excluded.tags != '' AND catalog_feeds.tags = '' THEN excluded.tags ELSE catalog_feeds.tags END,
-                    verified = MAX(catalog_feeds.verified, excluded.verified)",
+                    category = CASE WHEN excluded.source = 'curated' OR catalog_feeds.source != 'curated' THEN excluded.category ELSE catalog_feeds.category END,
+                    description = CASE WHEN excluded.source = 'curated' AND excluded.description != '' THEN excluded.description WHEN excluded.description != '' AND catalog_feeds.description = '' THEN excluded.description ELSE catalog_feeds.description END,
+                    tags = CASE WHEN excluded.source = 'curated' AND excluded.tags != '' THEN excluded.tags WHEN excluded.tags != '' AND catalog_feeds.tags = '' THEN excluded.tags ELSE catalog_feeds.tags END,
+                    source = CASE WHEN excluded.source = 'curated' THEN 'curated' ELSE catalog_feeds.source END,
+                    verified = MAX(catalog_feeds.verified, excluded.verified),
+                    source_kind = CASE WHEN excluded.source = 'curated' OR catalog_feeds.source != 'curated' THEN excluded.source_kind ELSE catalog_feeds.source_kind END,
+                    featured = MAX(catalog_feeds.featured, excluded.featured),
+                    popularity = MAX(catalog_feeds.popularity, excluded.popularity)",
             )?;
 
             for e in entries {
@@ -1327,6 +1358,7 @@ impl Storage {
                     |r| r.get(0),
                 )?;
                 let tags_str = e.tags.join(",");
+                let pop = if e.popularity == 0 { 50 } else { e.popularity };
                 stmt.execute(params![
                     e.title,
                     e.url,
@@ -1336,6 +1368,9 @@ impl Storage {
                     tags_str,
                     e.source,
                     i64::from(e.verified),
+                    e.source_kind.as_str(),
+                    i64::from(e.featured),
+                    i64::from(pop),
                 ])?;
                 if existed == 0 {
                     inserted += 1;
@@ -1344,6 +1379,41 @@ impl Storage {
         }
         tx.commit()?;
         Ok(inserted)
+    }
+
+    /// Promote the user's current subscribed feeds into the local catalog so
+    /// their personal library enriches Discover & Search without overwriting curated metadata.
+    pub fn sync_subscriptions_into_catalog(&self) -> Result<usize> {
+        let feeds = self.list_feeds()?;
+        let mut entries = Vec::with_capacity(feeds.len());
+        for f in feeds {
+            if f.url.trim().is_empty() || crate::catalog::is_junk_feed_url(&f.url, &f.title) {
+                continue;
+            }
+            let cat = crate::catalog::normalize_subscription_category(&f.category);
+            let tags = vec![cat.to_lowercase()];
+            let source_kind = crate::models::CatalogSourceKind::infer_from_url(&f.url, &tags);
+            let desc = if f.description.trim().is_empty() {
+                format!("Subscribed source in {cat}.")
+            } else {
+                f.description.clone()
+            };
+            entries.push(CatalogEntry {
+                id: 0,
+                title: f.title,
+                url: f.url,
+                site_url: f.site_url,
+                category: cat,
+                description: desc,
+                tags,
+                source: "subscribed".into(),
+                verified: true,
+                source_kind,
+                featured: false,
+                popularity: 78,
+            });
+        }
+        self.upsert_catalog_entries(&entries)
     }
 
     pub fn delete_catalog_urls(&self, urls: &[String]) -> Result<usize> {
@@ -1368,7 +1438,7 @@ impl Storage {
         query: &str,
     ) -> Result<Vec<CatalogEntry>> {
         let mut sql = String::from(
-            "SELECT id, title, url, site_url, category, description, tags, source, verified
+            "SELECT id, title, url, site_url, category, description, tags, source, verified, source_kind, featured, popularity
              FROM catalog_feeds
              WHERE 1=1",
         );
@@ -1390,7 +1460,9 @@ impl Storage {
                 dyn_params.push(rusqlite::types::Value::Text(pat.clone()));
             }
         }
-        sql.push_str(" ORDER BY category COLLATE NOCASE ASC, source != 'curated' DESC, title COLLATE NOCASE ASC");
+        sql.push_str(
+            " ORDER BY featured DESC, popularity DESC, source = 'curated' DESC, title COLLATE NOCASE ASC",
+        );
 
         let mut stmt = self.conn.prepare(&sql)?;
         let rows = stmt.query_map(rusqlite::params_from_iter(dyn_params.iter()), |row| {
@@ -1401,6 +1473,9 @@ impl Storage {
                 .filter(|s| !s.is_empty())
                 .map(str::to_string)
                 .collect();
+            let source_kind_raw: String = row.get(9)?;
+            let featured_raw: i64 = row.get(10)?;
+            let popularity_raw: i64 = row.get(11)?;
             Ok(CatalogEntry {
                 id: row.get(0)?,
                 title: row.get(1)?,
@@ -1411,6 +1486,9 @@ impl Storage {
                 tags,
                 source: row.get(7)?,
                 verified: row.get::<_, i64>(8)? != 0,
+                source_kind: crate::models::CatalogSourceKind::from_str_lossy(&source_kind_raw),
+                featured: featured_raw != 0,
+                popularity: popularity_raw.clamp(0, 100) as u8,
             })
         })?;
 

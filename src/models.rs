@@ -257,6 +257,94 @@ pub enum ContentBlock {
     },
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum CatalogSourceKind {
+    #[default]
+    Publication,
+    YouTube,
+    Newsletter,
+    Community,
+    Podcast,
+}
+
+impl CatalogSourceKind {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Publication => "publication",
+            Self::YouTube => "youtube",
+            Self::Newsletter => "newsletter",
+            Self::Community => "community",
+            Self::Podcast => "podcast",
+        }
+    }
+
+    pub fn from_str_lossy(raw: &str) -> Self {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "youtube" | "video" | "creator" => Self::YouTube,
+            "newsletter" | "blog" | "substack" => Self::Newsletter,
+            "community" | "forum" | "aggregator" => Self::Community,
+            "podcast" | "audio" => Self::Podcast,
+            _ => Self::Publication,
+        }
+    }
+
+    pub fn label(&self) -> &'static str {
+        match self {
+            Self::Publication => "Publication",
+            Self::YouTube => "YouTube",
+            Self::Newsletter => "Newsletter & Blog",
+            Self::Community => "Community",
+            Self::Podcast => "Podcast",
+        }
+    }
+
+    pub fn badge(&self) -> &'static str {
+        match self {
+            Self::Publication => "News & Mag",
+            Self::YouTube => "▶ YouTube",
+            Self::Newsletter => "✉ Newsletter",
+            Self::Community => "⚡ Community",
+            Self::Podcast => "🎙 Podcast",
+        }
+    }
+
+    pub fn infer_from_url(url: &str, tags: &[String]) -> Self {
+        let lower = url.to_ascii_lowercase();
+        if lower.contains("youtube.com/feeds/videos.xml") || lower.contains("youtu.be") {
+            return Self::YouTube;
+        }
+        if lower.contains("substack.com")
+            || lower.contains("beehiiv.com")
+            || lower.contains("buttondown.")
+            || lower.contains("ghost.io")
+            || tags
+                .iter()
+                .any(|t| matches!(t.as_str(), "newsletter" | "weekly" | "essays"))
+        {
+            return Self::Newsletter;
+        }
+        if lower.contains("news.ycombinator.com")
+            || lower.contains("hnrss.org")
+            || lower.contains("lobste.rs")
+            || lower.contains("reddit.com")
+            || lower.contains("elektronauts.com")
+            || lower.contains("slashdot.org")
+            || tags
+                .iter()
+                .any(|t| matches!(t.as_str(), "community" | "forum" | "hn"))
+        {
+            return Self::Community;
+        }
+        if lower.contains("podcast")
+            || tags.iter().any(|t| t == "podcast" || t == "audio")
+        {
+            return Self::Podcast;
+        }
+        Self::Publication
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CatalogEntry {
     pub id: i64,
@@ -268,6 +356,12 @@ pub struct CatalogEntry {
     pub tags: Vec<String>,
     pub source: String,
     pub verified: bool,
+    #[serde(default)]
+    pub source_kind: CatalogSourceKind,
+    #[serde(default)]
+    pub featured: bool,
+    #[serde(default)]
+    pub popularity: u8,
 }
 
 #[derive(Debug, Clone, Default)]

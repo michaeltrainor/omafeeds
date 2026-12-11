@@ -4,16 +4,25 @@ use std::time::Duration;
 use quick_xml::Reader;
 use quick_xml::events::{BytesStart, Event};
 
-use crate::models::CatalogEntry;
+use crate::models::{CatalogEntry, CatalogSourceKind};
 
 pub struct CatalogGroup {
     pub name: &'static str,
     pub categories: &'static [&'static str],
 }
 
+#[derive(Debug, Clone)]
+pub struct StarterPack {
+    pub id: &'static str,
+    pub title: &'static str,
+    pub subtitle: &'static str,
+    pub badge: &'static str,
+    pub feed_urls: &'static [&'static str],
+}
+
 pub const CATALOG_GROUPS: &[CatalogGroup] = &[
     CatalogGroup {
-        name: "Technology & Engineering",
+        name: "Tech, AI & Code",
         categories: &[
             "Tech & Gadgets",
             "AI & Machine Learning",
@@ -25,13 +34,31 @@ pub const CATALOG_GROUPS: &[CatalogGroup] = &[
         ],
     },
     CatalogGroup {
-        name: "Business & Career",
+        name: "Culture, Gaming & Music",
         categories: &[
-            "Business & Leadership",
-            "Startups & Venture",
-            "Finance & Investing",
-            "Marketing & Growth",
-            "Product & Productivity",
+            "Gaming & Interactive",
+            "Music & Audio",
+            "Film, TV & Streaming",
+            "Books, Essays & Ideas",
+        ],
+    },
+    CatalogGroup {
+        name: "3D, VFX & Creative",
+        categories: &[
+            "3D, Blender & Animation",
+            "VFX & Motion Graphics",
+            "Design & Typography",
+            "Photography & Visual Arts",
+            "Architecture & Interiors",
+        ],
+    },
+    CatalogGroup {
+        name: "Science & Space",
+        categories: &[
+            "Science & Research",
+            "Space & Astronomy",
+            "Climate & Energy",
+            "Health & Medicine",
         ],
     },
     CatalogGroup {
@@ -43,28 +70,13 @@ pub const CATALOG_GROUPS: &[CatalogGroup] = &[
         ],
     },
     CatalogGroup {
-        name: "Science & Planet",
+        name: "Business & Lifestyle",
         categories: &[
-            "Science & Research",
-            "Space & Astronomy",
-            "Climate & Energy",
-            "Health & Medicine",
-        ],
-    },
-    CatalogGroup {
-        name: "Creative & Culture",
-        categories: &[
-            "Design & Typography",
-            "Architecture & Interiors",
-            "Photography & Visual Arts",
-            "Books, Essays & Ideas",
-            "Film, TV & Music",
-        ],
-    },
-    CatalogGroup {
-        name: "Lifestyle & Interests",
-        categories: &[
-            "Gaming & Interactive",
+            "Business & Leadership",
+            "Startups & Venture",
+            "Finance & Investing",
+            "Marketing & Growth",
+            "Product & Productivity",
             "Sports",
             "Food & Cooking",
             "Travel & Outdoors",
@@ -77,6 +89,191 @@ pub fn all_catalog_categories() -> Vec<&'static str> {
         .iter()
         .flat_map(|g| g.categories.iter().copied())
         .collect()
+}
+
+/// Convert a YouTube channel RSS URL (`channel_id=UC...`) into the official Shorts-free
+/// uploads playlist RSS URL (`playlist_id=UULF...`).
+pub fn youtube_shorts_free_url(url: &str) -> Option<String> {
+    let (_, rest) = url.split_once("channel_id=")?;
+    let channel_id = rest.split('&').next()?.trim();
+    if let Some(suffix) = channel_id.strip_prefix("UC")
+        && suffix.len() >= 10
+    {
+        return Some(format!(
+            "https://www.youtube.com/feeds/videos.xml?playlist_id=UULF{suffix}"
+        ));
+    }
+    None
+}
+
+/// Map legacy or custom subscription folder names to canonical Newsstand categories.
+pub fn normalize_subscription_category(raw: &str) -> String {
+    let trimmed = raw.trim();
+    match trimmed.to_ascii_lowercase().as_str() {
+        "art and animation" | "blender" | "technical art & animation" | "3d & animation" => {
+            "3D, Blender & Animation".into()
+        }
+        "vfx & motion graphics" | "vfx" => "VFX & Motion Graphics".into(),
+        "development and coding" | "coding" | "programming" => "Programming & Software".into(),
+        "gaming" | "games" => "Gaming & Interactive".into(),
+        "music" | "synths" | "audio" => "Music & Audio".into(),
+        "film, tv & music" | "movies" | "streaming" => "Film, TV & Streaming".into(),
+        "technology and science" | "tech & engineering" | "tech" => "Tech & Gadgets".into(),
+        "" => "General".into(),
+        _ => trimmed.to_string(),
+    }
+}
+
+/// Filter out known SEO content mills, dead legacy redirect hosts, and malformed feed URLs
+/// during community OPML directory ingestion.
+pub fn is_junk_feed_url(url: &str, title: &str) -> bool {
+    let lower = url.trim().to_ascii_lowercase();
+    if !(lower.starts_with("http://") || lower.starts_with("https://")) {
+        return true;
+    }
+    if lower.contains("localhost") || lower.contains("127.0.0.1") || lower.contains("example.com") {
+        return true;
+    }
+    const BLOCKED_DOMAINS: &[&str] = &[
+        "techncruncher.blogspot.com",
+        "feedproxy.google.com/r/",
+        "buzzfeed.com/index.xml",
+        "clickhole.com",
+        "boredpanda.com",
+        "upworthy.com",
+        "ranker.com",
+        "screenrant.com",
+        "cbr.com",
+        "gamerant.com",
+        "collider.com",
+        "thegamer.com",
+        "makeuseof.com",
+        "howtogeek.com/feed/deals",
+        "lifehacker.com/rss/deals",
+    ];
+    if BLOCKED_DOMAINS.iter().any(|d| lower.contains(d)) {
+        return true;
+    }
+    let title_lower = title.trim().to_ascii_lowercase();
+    if title_lower.is_empty() || title_lower == "untitled" || title_lower == "rss feed" {
+        return true;
+    }
+    false
+}
+
+/// Curated one-click Starter Packs for instant onboarding across major domains.
+pub fn starter_packs() -> Vec<StarterPack> {
+    vec![
+        StarterPack {
+            id: "morning-wire",
+            title: "The Morning Wire",
+            subtitle: "High-signal global journalism, public media, and deep reporting.",
+            badge: "NEWS",
+            feed_urls: &[
+                "https://www.theguardian.com/world/rss",
+                "https://feeds.bbci.co.uk/news/world/rss.xml",
+                "https://feeds.npr.org/1001/rss.xml",
+                "https://rss.dw.com/rdf/rss-en-world",
+                "https://www.theatlantic.com/feed/all/",
+                "https://www.newsnationnow.com/feed/",
+            ],
+        },
+        StarterPack {
+            id: "ai-systems-frontier",
+            title: "AI & Systems Frontier",
+            subtitle: "Primary AI labs, Rust/systems craft, and top dev creators.",
+            badge: "AI & CODE",
+            feed_urls: &[
+                "https://simonwillison.net/atom/everything/",
+                "https://openai.com/news/rss.xml",
+                "https://deepmind.google/blog/rss.xml",
+                "https://huggingface.co/blog/feed.xml",
+                "https://www.youtube.com/feeds/videos.xml?channel_id=UCsBjURrPoezykLs9EqgamOA",
+                "https://www.youtube.com/feeds/videos.xml?channel_id=UCbfYPyITQ-7l4upoX8nvctg",
+                "https://feeds.arstechnica.com/arstechnica/index",
+                "https://hnrss.org/frontpage",
+            ],
+        },
+        StarterPack {
+            id: "gaming-hardware-core",
+            title: "Gaming & Hardware Core",
+            subtitle: "Reviews, PC hardware benchmarks, and video deep dives.",
+            badge: "GAMING",
+            feed_urls: &[
+                "https://www.youtube.com/feeds/videos.xml?channel_id=UC9PBzalIcEQCsiIkq36PyUA",
+                "https://www.youtube.com/feeds/videos.xml?channel_id=UChIs72whgZI9w6d6FhwGGHA",
+                "https://www.youtube.com/feeds/videos.xml?channel_id=UCZ7AeeVbyslLM_8-nVy2B8Q",
+                "https://www.eurogamer.net/feed",
+                "https://www.rockpapershotgun.com/feed",
+                "https://www.pcgamer.com/rss/",
+                "https://www.polygon.com/rss/index.xml",
+                "https://feeds.ign.com/ign/all",
+            ],
+        },
+        StarterPack {
+            id: "3d-vfx-studio",
+            title: "3D, VFX & Blender Studio",
+            subtitle: "CG art, Blender dev, Houdini, technical art, and VFX breakdowns.",
+            badge: "3D & VFX",
+            feed_urls: &[
+                "https://80.lv/feed/",
+                "https://www.blendernation.com/feed/",
+                "https://code.blender.org/index.php/feed/",
+                "https://www.youtube.com/feeds/videos.xml?channel_id=UCegWLyW4CYzph4dYW-gYy0g",
+                "https://www.youtube.com/feeds/videos.xml?channel_id=UCOKHwx1VCdgnxwbjyb9Iu1g",
+                "https://www.youtube.com/feeds/videos.xml?channel_id=UCsn6cjffsvyOZCZxvGoJxGg",
+                "https://entagma.com/feed/",
+                "https://www.fxguide.com/feed/",
+            ],
+        },
+        StarterPack {
+            id: "music-synths-culture",
+            title: "Music, Synths & Pop Culture",
+            subtitle: "Album reviews, modular gear, music theory, and creator breakdowns.",
+            badge: "MUSIC",
+            feed_urls: &[
+                "https://pitchfork.com/feed/feed-news/rss",
+                "https://www.stereogum.com/feed/",
+                "https://www.rollingstone.com/feed/",
+                "https://www.youtube.com/feeds/videos.xml?channel_id=UCJquYOG5EL82sKTfH9aMA9Q",
+                "https://www.youtube.com/feeds/videos.xml?channel_id=UCdcemy56JtVTrsFIOoqvV8g",
+                "https://www.youtube.com/feeds/videos.xml?channel_id=UCt7fwAhXDy3oNFTAzF2o8Pw",
+                "https://www.synthtopia.com/feed/",
+                "https://loopopmusic.com/feed",
+            ],
+        },
+        StarterPack {
+            id: "space-science-curiosity",
+            title: "Space & Deep Science",
+            subtitle: "Orbital launches, physics explainers, and peer-reviewed discoveries.",
+            badge: "SCIENCE",
+            feed_urls: &[
+                "https://www.nasa.gov/rss/dyn/breaking_news.rss",
+                "https://www.newscientist.com/subject/space/feed/",
+                "https://www.sciencedaily.com/rss/top/science.xml",
+                "https://www.youtube.com/feeds/videos.xml?channel_id=UCHnyfMqiRRG1u-2MsSQLbXA",
+                "https://www.youtube.com/feeds/videos.xml?channel_id=UCsXVk37bltHxD1rDPwtNM8Q",
+                "https://www.youtube.com/feeds/videos.xml?channel_id=UC6uKrU_WqJ1R2HMTY3LIx5Q",
+                "https://www.youtube.com/feeds/videos.xml?channel_id=UCxzC4EngIsMrPmbm6Nxvb-A",
+                "https://www.youtube.com/feeds/videos.xml?channel_id=UCYO_jab_esuFRV4b17AJtAw",
+            ],
+        },
+        StarterPack {
+            id: "streaming-film-tv",
+            title: "Streaming, Film & TV Desk",
+            subtitle: "Hollywood trades, prestige TV, indie cinema, and pop culture.",
+            badge: "STREAMING",
+            feed_urls: &[
+                "https://variety.com/feed/",
+                "https://www.hollywoodreporter.com/feed/",
+                "https://www.indiewire.com/feed/",
+                "https://deadline.com/feed/",
+                "https://www.slashfilm.com/feed/",
+                "https://www.avclub.com/rss",
+                "https://www.npr.org/rss/rss.php?id=1008",
+            ],
+        },
+    ]
 }
 
 type FeedRow = (&'static str, &'static str, &'static str, &'static str, &'static str, &'static [&'static str]);
@@ -277,13 +474,106 @@ pub fn curated_catalog() -> Vec<CatalogEntry> {
         ("Longreads", "https://longreads.com/feed/", "https://longreads.com", "Books, Essays & Ideas", "Curated investigative and narrative long-form storytelling.", &["longform", "journalism", "reading"]),
         ("Astral Codex Ten", "https://www.astralcodexten.com/feed", "https://www.astralcodexten.com", "Books, Essays & Ideas", "Book reviews, rationality, science, and long-form analysis.", &["essays", "reviews", "analysis"]),
 
-        // --- Film, TV & Music ---
-        ("Pitchfork News", "https://pitchfork.com/feed/feed-news/rss", "https://pitchfork.com", "Film, TV & Music", "Independent music journalism, album reviews, and releases.", &["music", "indie", "reviews"]),
-        ("IndieWire", "https://www.indiewire.com/feed/", "https://www.indiewire.com", "Film, TV & Music", "Independent cinema, festivals, filmmaking, and TV criticism.", &["film", "cinema", "tv"]),
-        ("RogerEbert.com", "https://www.rogerebert.com/feed", "https://www.rogerebert.com", "Film, TV & Music", "Film reviews, essays, and cinema criticism.", &["movies", "reviews", "criticism"]),
-        ("Stereogum", "https://www.stereogum.com/feed/", "https://www.stereogum.com", "Film, TV & Music", "New music premieres, indie rock, and music culture.", &["music", "albums", "culture"]),
-        ("Bandcamp Daily", "https://daily.bandcamp.com/feed", "https://daily.bandcamp.com", "Film, TV & Music", "Deep dives into underground scenes and independent artists.", &["music", "underground", "indie"]),
-        ("The A.V. Club", "https://www.avclub.com/rss", "https://www.avclub.com", "Film, TV & Music", "Pop culture news, TV recaps, film, and comedy.", &["tv", "film", "pop-culture"]),
+        // --- Film, TV & Streaming ---
+        ("Variety", "https://variety.com/feed/", "https://variety.com", "Film, TV & Streaming", "Hollywood trades, streaming business, box office, and prestige TV.", &["streaming", "film", "hollywood"]),
+        ("The Hollywood Reporter", "https://www.hollywoodreporter.com/feed/", "https://www.hollywoodreporter.com", "Film, TV & Streaming", "Entertainment industry scoops, awards season, and creator interviews.", &["hollywood", "tv", "streaming"]),
+        ("IndieWire", "https://www.indiewire.com/feed/", "https://www.indiewire.com", "Film, TV & Streaming", "Independent cinema, festivals, filmmaking, and TV criticism.", &["film", "cinema", "tv"]),
+        ("Deadline", "https://deadline.com/feed/", "https://deadline.com", "Film, TV & Streaming", "Breaking casting announcements, greenlights, and streaming deals.", &["streaming", "tv", "breaking"]),
+        ("/Film", "https://www.slashfilm.com/feed/", "https://www.slashfilm.com", "Film, TV & Streaming", "Movie reviews, trailers, sci-fi & genre deep dives, and pop culture.", &["movies", "trailers", "pop-culture"]),
+        ("RogerEbert.com", "https://www.rogerebert.com/feed", "https://www.rogerebert.com", "Film, TV & Streaming", "Film reviews, essays, and cinema criticism.", &["movies", "reviews", "criticism"]),
+        ("The A.V. Club", "https://www.avclub.com/rss", "https://www.avclub.com", "Film, TV & Streaming", "Pop culture news, TV recaps, film, and comedy.", &["tv", "film", "pop-culture"]),
+        ("NPR Arts & Culture", "https://www.npr.org/rss/rss.php?id=1008", "https://www.npr.org/sections/culture/", "Film, TV & Streaming", "Pop culture, music, books, television, and cultural commentary.", &["culture", "pop-culture", "npr"]),
+        ("The Guardian Culture", "https://www.theguardian.com/culture/rss", "https://www.theguardian.com/culture", "Film, TV & Streaming", "Global arts, television, cinema, and cultural journalism.", &["culture", "film", "tv"]),
+
+        // --- Music & Audio ---
+        ("Pitchfork News", "https://pitchfork.com/feed/feed-news/rss", "https://pitchfork.com", "Music & Audio", "Independent music journalism, album reviews, and releases.", &["music", "indie", "reviews"]),
+        ("Rolling Stone", "https://www.rollingstone.com/feed/", "https://www.rollingstone.com", "Music & Audio", "Music, pop culture, film, and long-form cultural reporting.", &["music", "pop-culture", "reviews"]),
+        ("NME", "https://www.nme.com/feed", "https://www.nme.com", "Music & Audio", "Global music news, festivals, pop culture, and album reviews.", &["music", "festivals", "pop-culture"]),
+        ("Stereogum", "https://www.stereogum.com/feed/", "https://www.stereogum.com", "Music & Audio", "New music premieres, indie rock, and music culture.", &["music", "albums", "culture"]),
+        ("Bandcamp Daily", "https://daily.bandcamp.com/feed", "https://daily.bandcamp.com", "Music & Audio", "Deep dives into underground scenes and independent artists.", &["music", "underground", "indie"]),
+        ("Synthtopia", "https://www.synthtopia.com/feed/", "https://www.synthtopia.com", "Music & Audio", "Synthesizers, modular gear, electronic music, and studio tools.", &["synths", "electronic", "gear"]),
+        ("Ableton Blog", "https://www.ableton.com/en/blog/feeds/latest/", "https://www.ableton.com/en/blog/", "Music & Audio", "Music production techniques, artist workflows, and Ableton Live updates.", &["ableton", "production", "synths"]),
+        ("Bedroom Producers Blog", "https://bedroomproducersblog.com/feed/", "https://bedroomproducersblog.com", "Music & Audio", "Free VST plugins, audio software deals, and studio gear reviews.", &["plugins", "production", "audio"]),
+        ("Loopop Music", "https://loopopmusic.com/feed", "https://loopopmusic.com", "Music & Audio", "In-depth synthesizer tutorials, gear reviews, and electronic music tips.", &["synths", "tutorials", "gear"]),
+        ("Elektronauts", "https://www.elektronauts.com/latest.rss", "https://www.elektronauts.com/latest", "Music & Audio", "Community discussions for Elektron hardware, synths, and grooveboxes.", &["community", "synths", "elektron"]),
+        ("Rick Beato", "https://www.youtube.com/feeds/videos.xml?channel_id=UCJquYOG5EL82sKTfH9aMA9Q", "https://www.youtube.com/channel/UCJquYOG5EL82sKTfH9aMA9Q", "Music & Audio", "Music theory, classic song breakdowns, production, and artist interviews.", &["youtube", "music", "production"]),
+        ("Andrew Huang", "https://www.youtube.com/feeds/videos.xml?channel_id=UCdcemy56JtVTrsFIOoqvV8g", "https://www.youtube.com/channel/UCdcemy56JtVTrsFIOoqvV8g", "Music & Audio", "Creative music production, modular synths, and sound design experiments.", &["youtube", "synths", "production"]),
+        ("theneedledrop", "https://www.youtube.com/feeds/videos.xml?channel_id=UCt7fwAhXDy3oNFTAzF2o8Pw", "https://www.youtube.com/channel/UCt7fwAhXDy3oNFTAzF2o8Pw", "Music & Audio", "Anthony Fantano's album reviews, track roundups, and music commentary.", &["youtube", "reviews", "music"]),
+        ("Arturia", "https://www.youtube.com/feeds/videos.xml?channel_id=UCkOvrKzWT6FW9DTSceCDoCA", "https://www.youtube.com/channel/UCkOvrKzWT6FW9DTSceCDoCA", "Music & Audio", "Official Arturia synth showcases, sound design, and software tutorials.", &["youtube", "synths", "arturia"]),
+        ("Elektron", "https://www.youtube.com/feeds/videos.xml?channel_id=UCL0xWyrKvKkZkvXesqHLcow", "https://www.youtube.com/channel/UCL0xWyrKvKkZkvXesqHLcow", "Music & Audio", "Official Elektron hardware performances, firmware demos, and jams.", &["youtube", "synths", "elektron"]),
+        ("sonicstate", "https://www.youtube.com/feeds/videos.xml?channel_id=UCW64y2tidRL5njv0JrQdvbA", "https://www.youtube.com/channel/UCW64y2tidRL5njv0JrQdvbA", "Music & Audio", "Synthesizer reviews, NAMM/Superbooth coverage, and Sonic TALK.", &["youtube", "synths", "reviews"]),
+
+        // --- 3D, Blender & Animation ---
+        ("80 Level", "https://80.lv/feed/", "https://80.lv", "3D, Blender & Animation", "Game art breakdowns, 3D pipelines, shaders, and real-time rendering.", &["3d", "gamedev", "art"]),
+        ("BlenderNation", "https://www.blendernation.com/feed/", "https://www.blendernation.com", "3D, Blender & Animation", "Daily Blender news, community artwork, addons, and tutorials.", &["blender", "3d", "community"]),
+        ("Blender Developers Blog", "https://code.blender.org/index.php/feed/", "https://code.blender.org", "3D, Blender & Animation", "Official Blender core engineering, Cycles, Eevee, and roadmap updates.", &["blender", "engineering", "3d"]),
+        ("CG Channel", "https://www.cgchannel.com/feed/", "https://www.cgchannel.com", "3D, Blender & Animation", "News and tool releases for 3D artists, VFX, and animation studios.", &["cg", "3d", "tools"]),
+        ("Lesterbanks", "https://feeds.feedburner.com/Lesterbanks", "https://lesterbanks.com", "3D, Blender & Animation", "Daily tutorials and workflow tips for Houdini, Maya, C4D, and Blender.", &["tutorials", "3d", "vfx"]),
+        ("Aras' Website", "https://feeds.feedburner.com/LostInTheTriangles", "https://aras-p.info", "3D, Blender & Animation", "Graphics programming, rendering optimization, and Blender internals.", &["graphics", "rendering", "programming"]),
+        ("Game Anim", "https://www.gameanim.com/feed/", "https://www.gameanim.com", "3D, Blender & Animation", "Game animation craft, reels, interviews, and technical breakdowns.", &["animation", "gamedev", "3d"]),
+        ("Rigging Dojo", "https://www.riggingdojo.com/feed/", "https://www.riggingdojo.com", "3D, Blender & Animation", "Character rigging, technical art, and animation pipeline training.", &["rigging", "tech-art", "animation"]),
+        ("GIMP News", "https://www.gimp.org/news.rdf", "https://www.gimp.org", "3D, Blender & Animation", "Official releases and development updates from the GIMP project.", &["gimp", "open-source", "art"]),
+        ("BlenderDiplom", "https://www.blenderdiplom.com/index.php?format=feed&type=rss", "https://www.blenderdiplom.com/en/", "3D, Blender & Animation", "Blender tutorials, simulation guides, and artist interviews.", &["blender", "tutorials", "3d"]),
+        ("Small Blender Things", "https://blenderthings.blogspot.com/feeds/posts/default", "https://blog.michelanders.nl", "3D, Blender & Animation", "Procedural nodes, Python scripting, and creative Blender experiments.", &["blender", "python", "procedural"]),
+        ("Just to do Something Bad", "https://www.justtodosomethingbad.com/blog?format=RSS", "https://www.justtodosomethingbad.com", "3D, Blender & Animation", "Illustration, animation craft, and independent art essays.", &["art", "animation", "blog"]),
+        ("Blender Guru", "https://www.youtube.com/feeds/videos.xml?channel_id=UCOKHwx1VCdgnxwbjyb9Iu1g", "https://www.youtube.com/channel/UCOKHwx1VCdgnxwbjyb9Iu1g", "3D, Blender & Animation", "Andrew Price's iconic Blender tutorials, lighting, and 3D industry talks.", &["youtube", "blender", "3d"]),
+        ("Houdini (SideFX)", "https://www.youtube.com/feeds/videos.xml?channel_id=UCegWLyW4CYzph4dYW-gYy0g", "https://www.youtube.com/channel/UCegWLyW4CYzph4dYW-gYy0g", "3D, Blender & Animation", "Official SideFX Houdini procedural VFX talks, demos, and masterclasses.", &["youtube", "houdini", "procedural"]),
+        ("CG Cookie – Learn Blender", "https://www.youtube.com/feeds/videos.xml?channel_id=UC9VayT7q3pQ7tdF-TG4Q0yQ", "https://www.youtube.com/channel/UC9VayT7q3pQ7tdF-TG4Q0yQ", "3D, Blender & Animation", "Structured Blender workflows, modeling, sculpting, and shading lessons.", &["youtube", "blender", "tutorials"]),
+        ("Maya Learning Channel", "https://www.youtube.com/feeds/videos.xml?channel_id=UCHmAXsicpLK2EHMZo5_BtDA", "https://www.youtube.com/channel/UCHmAXsicpLK2EHMZo5_BtDA", "3D, Blender & Animation", "Official Autodesk Maya tutorials covering rigging, Bifrost, and animation.", &["youtube", "maya", "animation"]),
+
+        // --- VFX & Motion Graphics ---
+        ("fxguide", "https://www.fxguide.com/feed/", "https://www.fxguide.com", "VFX & Motion Graphics", "Authoritative visual effects breakdowns, virtual production, and film tech.", &["vfx", "film", "cg"]),
+        ("Entagma", "https://entagma.com/feed/", "https://entagma.com", "VFX & Motion Graphics", "Advanced Houdini, procedural design, and mathematical motion graphics.", &["houdini", "procedural", "vfx"]),
+        ("The Art of VFX", "https://www.artofvfx.com/?feed=rss2", "https://www.artofvfx.com", "VFX & Motion Graphics", "Interviews with VFX supervisors and studio shot breakdowns.", &["vfx", "film", "interviews"]),
+        ("VFXWorld", "https://www.vfxworld.com/?atype=articles&format=rss", "https://www.awn.com", "VFX & Motion Graphics", "Visual effects production features and animation industry coverage.", &["vfx", "animation", "industry"]),
+        ("VFXNewswire", "https://www.vfxworld.com/?atype=news&format=rss", "https://www.awn.com", "VFX & Motion Graphics", "Breaking visual effects studio and pipeline announcements.", &["vfx", "news", "studios"]),
+        ("Allan McKay Podcast", "https://www.allanmckay.com/feed/", "https://www.allanmckay.com", "VFX & Motion Graphics", "VFX supervisor career insights, studio interviews, and FX workflows.", &["podcast", "vfx", "career"]),
+        ("Corridor Crew", "https://www.youtube.com/feeds/videos.xml?channel_id=UCsn6cjffsvyOZCZxvGoJxGg", "https://www.youtube.com/channel/UCsn6cjffsvyOZCZxvGoJxGg", "VFX & Motion Graphics", "VFX Artists React, behind-the-scenes CG experiments, and film craft.", &["youtube", "vfx", "film"]),
+
+        // --- Gaming & Interactive (Creators & Additional Flagships) ---
+        ("Kotaku", "https://kotaku.com/rss", "https://kotaku.com", "Gaming & Interactive", "Video game news, culture, leaks, and industry reporting.", &["gaming", "culture", "news"]),
+        ("PlayStation.Blog", "https://feeds.feedburner.com/PSBlog", "https://blog.playstation.com", "Gaming & Interactive", "Official PlayStation game announcements, trailers, and developer posts.", &["playstation", "gaming", "official"]),
+        ("Steam News", "https://store.steampowered.com/feeds/news.xml", "https://store.steampowered.com/news/", "Gaming & Interactive", "Official Steam platform updates, sales, and major PC game releases.", &["steam", "pc", "gaming"]),
+        ("Digital Foundry", "https://www.youtube.com/feeds/videos.xml?channel_id=UC9PBzalIcEQCsiIkq36PyUA", "https://www.youtube.com/channel/UC9PBzalIcEQCsiIkq36PyUA", "Gaming & Interactive", "Deep-dive graphics analysis, frame-rate benchmarks, and console/PC tech.", &["youtube", "gaming", "graphics"]),
+        ("Gamers Nexus", "https://www.youtube.com/feeds/videos.xml?channel_id=UChIs72whgZI9w6d6FhwGGHA", "https://www.youtube.com/channel/UChIs72whgZI9w6d6FhwGGHA", "Gaming & Interactive", "Rigorous PC hardware reviews, GPU/CPU benchmarks, and investigative reporting.", &["youtube", "hardware", "pc"]),
+        ("Skill Up", "https://www.youtube.com/feeds/videos.xml?channel_id=UCZ7AeeVbyslLM_8-nVy2B8Q", "https://www.youtube.com/channel/UCZ7AeeVbyslLM_8-nVy2B8Q", "Gaming & Interactive", "In-depth video game reviews and weekly gaming news roundups.", &["youtube", "gaming", "reviews"]),
+        ("videogamedunkey", "https://www.youtube.com/feeds/videos.xml?channel_id=UCsvn_Po0SmunchJYOWpOxMg", "https://www.youtube.com/channel/UCsvn_Po0SmunchJYOWpOxMg", "Gaming & Interactive", "Comedic game reviews, critiques, and gaming culture commentary.", &["youtube", "gaming", "comedy"]),
+
+        // --- Tech, AI, Software, Science & Space Creators & Subscribed Flagships ---
+        ("Marques Brownlee (MKBHD)", "https://www.youtube.com/feeds/videos.xml?channel_id=UCBJycsmduvYEL83R_U4JriQ", "https://www.youtube.com/channel/UCBJycsmduvYEL83R_U4JriQ", "Tech & Gadgets", "High-production consumer tech reviews, smartphones, EVs, and gadgets.", &["youtube", "gadgets", "reviews"]),
+        ("Linus Tech Tips", "https://www.youtube.com/feeds/videos.xml?channel_id=UCXuqSBlHAE6Xw-yeJA0Tunw", "https://www.youtube.com/channel/UCXuqSBlHAE6Xw-yeJA0Tunw", "Tech & Gadgets", "PC builds, consumer electronics, server builds, and tech experiments.", &["youtube", "hardware", "gadgets"]),
+        ("9to5Mac", "https://9to5mac.com/feed/", "https://9to5mac.com", "Tech & Gadgets", "Breaking Apple news, macOS/iOS coverage, and hardware rumors.", &["apple", "gadgets", "news"]),
+        ("MacRumors", "https://www.macrumors.com/macrumors.xml", "https://www.macrumors.com", "Tech & Gadgets", "Apple product rumors, buyer's guides, and macOS software updates.", &["apple", "mac", "gadgets"]),
+        ("AppleInsider", "https://appleinsider.com/rss/news", "https://appleinsider.com", "Tech & Gadgets", "Apple hardware reviews, industry analysis, and developer news.", &["apple", "reviews", "gadgets"]),
+        ("TechRadar", "https://www.techradar.com/rss", "https://www.techradar.com", "Tech & Gadgets", "Consumer electronics news, buying guides, and hands-on gadget reviews.", &["gadgets", "reviews", "tech"]),
+        ("New Atlas", "https://feeds.feedburner.com/GizmagEmergingTechnologyMagazine", "https://newatlas.com", "Tech & Gadgets", "Emerging technology, science breakthroughs, EVs, and industrial design.", &["innovation", "science", "gadgets"]),
+        ("Boing Boing", "https://boingboing.net/feed", "https://boingboing.net", "Tech & Gadgets", "Eclectic internet culture, gadgets, sci-fi, and digital rights.", &["culture", "tech", "curiosities"]),
+        ("Slashdot", "https://rss.slashdot.org/Slashdot/slashdot", "https://slashdot.org", "Tech & Gadgets", "Classic community-curated news for nerds, Linux, and computing.", &["community", "tech", "linux"]),
+        ("Fireship", "https://www.youtube.com/feeds/videos.xml?channel_id=UCsBjURrPoezykLs9EqgamOA", "https://www.youtube.com/channel/UCsBjURrPoezykLs9EqgamOA", "Programming & Software", "High-intensity code reports, 100-second explainers, and dev news.", &["youtube", "programming", "ai"]),
+        ("The Register", "https://www.theregister.com/headlines.atom", "https://www.theregister.com", "Programming & Software", "Biting enterprise IT, cloud, security, and systems journalism.", &["enterprise", "systems", "news"]),
+        ("Golang Weekly", "https://golangweekly.com/rss", "https://golangweekly.com", "Programming & Software", "Weekly curated Go libraries, articles, and ecosystem news.", &["golang", "weekly", "newsletter"]),
+        ("Applied Go", "https://appliedgo.net/index.xml", "https://appliedgo.net", "Programming & Software", "Practical Go programming tutorials, concurrency, and architecture.", &["golang", "tutorials", "programming"]),
+        ("Standard C++", "https://isocpp.org/blog/rss", "https://isocpp.org/blog", "Programming & Software", "Official ISO C++ committee news, articles, and conference talks.", &["cpp", "systems", "programming"]),
+        ("Planet Python", "https://planetpython.org/rss20.xml", "https://planetpython.org", "Programming & Software", "Aggregated technical posts from across the Python developer community.", &["python", "community", "programming"]),
+        ("Visual Studio Blog", "https://devblogs.microsoft.com/visualstudio/feed/", "https://devblogs.microsoft.com/visualstudio/", "Programming & Software", "Official Microsoft Visual Studio, C++, .NET, and developer tooling updates.", &["microsoft", "devtools", "programming"]),
+        ("Two Minute Papers", "https://www.youtube.com/feeds/videos.xml?channel_id=UCbfYPyITQ-7l4upoX8nvctg", "https://www.youtube.com/channel/UCbfYPyITQ-7l4upoX8nvctg", "AI & Machine Learning", "Accessible visual breakdowns of the latest AI, graphics, and physics papers.", &["youtube", "ai", "papers"]),
+        ("Lex Fridman", "https://www.youtube.com/feeds/videos.xml?channel_id=UCSHZKyawb77ixDdsGog4iWA", "https://www.youtube.com/channel/UCSHZKyawb77ixDdsGog4iWA", "AI & Machine Learning", "Long-form interviews on AI, robotics, science, and engineering.", &["youtube", "podcast", "ai"]),
+        ("Microsoft Research Blog", "https://www.microsoft.com/en-us/research/feed/", "https://www.microsoft.com/en-us/research/blog/", "AI & Machine Learning", "Foundational AI, systems, and computing research from Microsoft Research.", &["research", "ai", "systems"]),
+        ("Veritasium", "https://www.youtube.com/feeds/videos.xml?channel_id=UCHnyfMqiRRG1u-2MsSQLbXA", "https://www.youtube.com/channel/UCHnyfMqiRRG1u-2MsSQLbXA", "Science & Research", "Physics, engineering, and counterintuitive science documentaries.", &["youtube", "science", "physics"]),
+        ("Mark Rober", "https://www.youtube.com/feeds/videos.xml?channel_id=UCY1kMZp36IQSyNx_9h4mpCg", "https://www.youtube.com/channel/UCY1kMZp36IQSyNx_9h4mpCg", "Science & Research", "Former NASA engineer building wild mechanical inventions and experiments.", &["youtube", "engineering", "science"]),
+        ("3Blue1Brown", "https://www.youtube.com/feeds/videos.xml?channel_id=UCYO_jab_esuFRV4b17AJtAw", "https://www.youtube.com/channel/UCYO_jab_esuFRV4b17AJtAw", "Science & Research", "Visual mathematics, neural networks, and deep intuitive explainers.", &["youtube", "math", "science"]),
+        ("ScienceDaily Top Science", "https://www.sciencedaily.com/rss/top/science.xml", "https://www.sciencedaily.com", "Science & Research", "Daily summaries of peer-reviewed breakthroughs across all sciences.", &["science", "research", "daily"]),
+        ("Phys.org", "https://phys.org/rss-feed/", "https://phys.org", "Science & Research", "Physics, nanotechnology, earth science, and technology research wire.", &["physics", "science", "research"]),
+        ("Scientific American", "https://rss.sciam.com/ScientificAmerican-Global", "https://www.scientificamerican.com", "Science & Research", "Authoritative science reporting, essays, and space/medicine coverage.", &["science", "journalism", "research"]),
+        ("Kurzgesagt – In a Nutshell", "https://www.youtube.com/feeds/videos.xml?channel_id=UCsXVk37bltHxD1rDPwtNM8Q", "https://www.youtube.com/channel/UCsXVk37bltHxD1rDPwtNM8Q", "Space & Astronomy", "Animated deep dives on astrophysics, space, biology, and the future.", &["youtube", "space", "science"]),
+        ("Everyday Astronaut", "https://www.youtube.com/feeds/videos.xml?channel_id=UC6uKrU_WqJ1R2HMTY3LIx5Q", "https://www.youtube.com/channel/UC6uKrU_WqJ1R2HMTY3LIx5Q", "Space & Astronomy", "Rocket engineering, Starship launches, and spaceflight explainers.", &["youtube", "rockets", "space"]),
+        ("Scott Manley", "https://www.youtube.com/feeds/videos.xml?channel_id=UCxzC4EngIsMrPmbm6Nxvb-A", "https://www.youtube.com/channel/UCxzC4EngIsMrPmbm6Nxvb-A", "Space & Astronomy", "Orbital mechanics, launch analyses, and aerospace history.", &["youtube", "space", "aerospace"]),
+        ("New Scientist Space", "https://www.newscientist.com/subject/space/feed/", "https://www.newscientist.com/subject/space/", "Space & Astronomy", "Astronomy discoveries, planetary missions, and cosmology news.", &["space", "astronomy", "science"]),
+        ("The Atlantic", "https://www.theatlantic.com/feed/all/", "https://www.theatlantic.com", "World & Breaking News", "Long-form journalism on politics, tech, society, and global affairs.", &["journalism", "longform", "world"]),
+        ("CNN World", "https://rss.cnn.com/rss/edition_world.rss", "https://www.cnn.com/world", "World & Breaking News", "Global breaking news and international dispatches from CNN.", &["world", "breaking", "news"]),
+        ("Fox News Latest", "https://moxie.foxnews.com/google-publisher/latest.xml", "https://www.foxnews.com", "World & Breaking News", "Breaking U.S. and world headlines from Fox News.", &["us", "breaking", "news"]),
+        ("NewsNation", "https://www.newsnationnow.com/feed/", "https://www.newsnationnow.com", "World & Breaking News", "National and breaking news coverage from NewsNation.", &["us", "breaking", "news"]),
+        ("Deutsche Welle World", "https://rss.dw.com/rdf/rss-en-world", "https://www.dw.com/english/", "World & Breaking News", "European and global news reporting from Germany's international broadcaster.", &["world", "europe", "news"]),
 
         // --- Gaming & Interactive ---
         ("Rock Paper Shotgun", "https://www.rockpapershotgun.com/feed", "https://www.rockpapershotgun.com", "Gaming & Interactive", "PC gaming news, reviews, and indie spotlights.", &["pc", "gaming", "indie"]),
@@ -319,20 +609,88 @@ pub fn curated_catalog() -> Vec<CatalogEntry> {
         ("SectionHiker", "https://sectionhiker.com/feed/", "https://sectionhiker.com", "Travel & Outdoors", "Backpacking gear reviews, trail skills, and hiking guides.", &["hiking", "backpacking", "gear"]),
     ];
 
-    rows.iter()
-        .enumerate()
-        .map(|(idx, (title, url, site, cat, desc, tags))| CatalogEntry {
+    const FEATURED_TITLES: &[&str] = &[
+        "Ars Technica",
+        "The Verge",
+        "Wired",
+        "404 Media",
+        "Simon Willison's Weblog",
+        "OpenAI News",
+        "Google DeepMind Blog",
+        "Hugging Face Blog",
+        "Lobsters",
+        "Zed Blog",
+        "Fireship",
+        "Marques Brownlee (MKBHD)",
+        "Linus Tech Tips",
+        "Digital Foundry",
+        "Gamers Nexus",
+        "Skill Up",
+        "Eurogamer",
+        "Rock Paper Shotgun",
+        "PC Gamer",
+        "80 Level",
+        "BlenderNation",
+        "Blender Guru",
+        "Houdini (SideFX)",
+        "Corridor Crew",
+        "fxguide",
+        "Entagma",
+        "Pitchfork News",
+        "Rolling Stone",
+        "Rick Beato",
+        "Andrew Huang",
+        "theneedledrop",
+        "Synthtopia",
+        "Variety",
+        "The Hollywood Reporter",
+        "IndieWire",
+        "Veritasium",
+        "Kurzgesagt – In a Nutshell",
+        "Everyday Astronaut",
+        "Scott Manley",
+        "3Blue1Brown",
+        "NASA Breaking News",
+        "The Guardian World",
+        "BBC World News",
+        "The Atlantic",
+        "The Hacker News",
+        "Hackaday",
+    ];
+
+    let mut seen_urls = HashSet::new();
+    let mut out = Vec::with_capacity(rows.len());
+    for (idx, (title, url, site, cat, desc, tags)) in rows.iter().enumerate() {
+        let norm = url.trim_end_matches('/').to_ascii_lowercase();
+        if !seen_urls.insert(norm) {
+            continue;
+        }
+        let tags_vec: Vec<String> = tags.iter().map(|t| (*t).to_string()).collect();
+        let source_kind = CatalogSourceKind::infer_from_url(url, &tags_vec);
+        let featured = FEATURED_TITLES.iter().any(|t| t.eq_ignore_ascii_case(title));
+        let popularity: u8 = if featured {
+            94
+        } else if source_kind == CatalogSourceKind::YouTube {
+            88
+        } else {
+            80
+        };
+        out.push(CatalogEntry {
             id: (idx + 1) as i64,
             title: (*title).into(),
             url: (*url).into(),
             site_url: (*site).into(),
             category: (*cat).into(),
             description: (*desc).into(),
-            tags: tags.iter().map(|t| (*t).to_string()).collect(),
+            tags: tags_vec,
             source: "curated".into(),
             verified: true,
-        })
-        .collect()
+            source_kind,
+            featured,
+            popularity,
+        });
+    }
+    out
 }
 
 struct CommunityOpmlSource {
@@ -429,13 +787,13 @@ const COMMUNITY_OPML_SOURCES: &[CommunityOpmlSource] = &[
     },
     CommunityOpmlSource {
         id: "awesome-rss",
-        default_category: "Film, TV & Music",
+        default_category: "Film, TV & Streaming",
         default_tags: &["movies", "film"],
         url: "https://raw.githubusercontent.com/plenaryapp/awesome-rss-feeds/master/recommended/with_category/Movies.opml",
     },
     CommunityOpmlSource {
         id: "awesome-rss",
-        default_category: "Film, TV & Music",
+        default_category: "Music & Audio",
         default_tags: &["music"],
         url: "https://raw.githubusercontent.com/plenaryapp/awesome-rss-feeds/master/recommended/with_category/Music.opml",
     },
@@ -571,6 +929,12 @@ pub fn parse_opml_catalog_entries(
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| url.clone());
 
+        if is_junk_feed_url(&url, &name) {
+            return;
+        }
+
+        let tags_vec: Vec<String> = default_tags.iter().map(|t| (*t).to_string()).collect();
+        let source_kind = CatalogSourceKind::infer_from_url(&url, &tags_vec);
         out.push(CatalogEntry {
             id: 0,
             title: name,
@@ -578,9 +942,12 @@ pub fn parse_opml_catalog_entries(
             site_url: html_url.unwrap_or_default(),
             category: default_category.to_string(),
             description: description.unwrap_or_default(),
-            tags: default_tags.iter().map(|t| (*t).to_string()).collect(),
+            tags: tags_vec,
             source: source.clone(),
             verified: false,
+            source_kind,
+            featured: false,
+            popularity: 55,
         });
     };
 
