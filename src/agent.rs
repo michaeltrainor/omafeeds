@@ -223,7 +223,7 @@ pub fn run_agent_prompt(settings: &UserSettings, prompt: &str) -> Result<(String
     run_agent_prompt_with_schema(settings, prompt, None)
 }
 
-fn run_agent_prompt_with_schema(
+pub(crate) fn run_agent_prompt_with_schema(
     settings: &UserSettings,
     prompt: &str,
     json_schema: Option<&str>,
@@ -1303,7 +1303,7 @@ fn extract_feeds_from_value(value: &serde_json::Value) -> Result<Option<Vec<RawS
     }
 }
 
-fn extract_json_object(raw: &str) -> Option<&str> {
+pub(crate) fn extract_json_object(raw: &str) -> Option<&str> {
     let trimmed = raw.trim();
     if trimmed.starts_with('{') && trimmed.ends_with('}') {
         return Some(trimmed);
