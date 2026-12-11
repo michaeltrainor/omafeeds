@@ -5,6 +5,7 @@ pub mod compare;
 pub mod discover;
 pub mod feed_health;
 pub mod modals;
+pub mod plugin_settings;
 pub mod reader;
 pub mod sidebar;
 pub mod text_input;

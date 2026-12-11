@@ -14,9 +14,9 @@
     "one": "%1 unread",
     "other": "%1 unread"
   },
-  "header.breaking": {
-    "one": "%1 breaking",
-    "other": "%1 breaking"
+  "header.breakingAndUnread": {
+    "one": "%1 breaking · %2 unread",
+    "other": "%1 breaking · %2 unread"
   },
   "story.merged": {
     "one": "+%1 source",

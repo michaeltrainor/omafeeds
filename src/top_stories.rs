@@ -1,17 +1,71 @@
 use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::process::Command;
 
 use anyhow::{Context, Result};
 use chrono::{DateTime, Duration, Utc};
 use serde::{Deserialize, Serialize};
 
+use crate::config::UserSettings;
 use crate::models::{DailyBriefEdition, NavTarget, SortOrder, truncate_clean};
 use crate::storage::Storage;
 
 pub const DEFAULT_TOP_STORIES_LIMIT: usize = 5;
+pub const PLUGIN_ID: &str = "mtd3v.omafeeds";
+pub const LEGACY_PLUGIN_ID: &str = "mtd3v.omafeed";
+
 const BREAKING_RECENT_MINUTES: i64 = 60;
 const BREAKING_MERGED_HOURS: i64 = 6;
+
+const PLUGIN_MANIFEST: &str = include_str!("../plugins/omarchy-omafeeds/manifest.json");
+const PLUGIN_BAR_WIDGET: &str = include_str!("../plugins/omarchy-omafeeds/BarWidget.qml");
+const PLUGIN_BRIEF_MODEL: &str = include_str!("../plugins/omarchy-omafeeds/BriefModel.js");
+const PLUGIN_PLAIN_TEXT: &str = include_str!("../plugins/omarchy-omafeeds/PlainText.qml");
+const PLUGIN_I18N_EN: &str = include_str!("../plugins/omarchy-omafeeds/i18n/en.json");
+
+const PLUGIN_FILES: &[(&str, &str)] = &[
+    ("manifest.json", PLUGIN_MANIFEST),
+    ("BarWidget.qml", PLUGIN_BAR_WIDGET),
+    ("BriefModel.js", PLUGIN_BRIEF_MODEL),
+    ("PlainText.qml", PLUGIN_PLAIN_TEXT),
+    ("i18n/en.json", PLUGIN_I18N_EN),
+];
+
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct BarPluginDisplayPrefs {
+    #[serde(default = "default_true")]
+    pub show_unread_badge: bool,
+    #[serde(default = "default_true")]
+    pub highlight_breaking: bool,
+    #[serde(default = "default_true")]
+    pub show_summaries: bool,
+}
+
+impl Default for BarPluginDisplayPrefs {
+    fn default() -> Self {
+        Self {
+            show_unread_badge: true,
+            highlight_breaking: true,
+            show_summaries: true,
+        }
+    }
+}
+
+impl From<&UserSettings> for BarPluginDisplayPrefs {
+    fn from(settings: &UserSettings) -> Self {
+        Self {
+            show_unread_badge: settings.bar_plugin_show_unread_badge,
+            highlight_breaking: settings.bar_plugin_highlight_breaking,
+            show_summaries: settings.bar_plugin_show_summaries,
+        }
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TopStoryCard {
@@ -34,7 +88,54 @@ pub struct TopStoriesSnapshot {
     pub unread_count: usize,
     pub breaking_count: usize,
     pub has_breaking: bool,
+    #[serde(default)]
+    pub display: BarPluginDisplayPrefs,
     pub stories: Vec<TopStoryCard>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BarPluginStatus {
+    pub omarchy_available: bool,
+    pub installed: bool,
+    pub up_to_date: bool,
+    pub enabled: bool,
+    pub active_on_bar: bool,
+    pub legacy_present: bool,
+    pub install_dir: PathBuf,
+}
+
+impl Default for BarPluginStatus {
+    fn default() -> Self {
+        Self {
+            omarchy_available: false,
+            installed: false,
+            up_to_date: false,
+            enabled: false,
+            active_on_bar: false,
+            legacy_present: false,
+            install_dir: bar_plugin_install_dir(),
+        }
+    }
+}
+
+/// Returns the Omarchy plugins root directory:
+/// `$XDG_CONFIG_HOME/omarchy/plugins` or `~/.config/omarchy/plugins`.
+pub fn omarchy_plugins_dir() -> PathBuf {
+    if let Ok(config_home) = std::env::var("XDG_CONFIG_HOME") {
+        let trimmed = config_home.trim();
+        if !trimmed.is_empty() {
+            return PathBuf::from(trimmed).join("omarchy").join("plugins");
+        }
+    }
+    dirs::config_dir()
+        .unwrap_or_else(|| PathBuf::from("."))
+        .join("omarchy")
+        .join("plugins")
+}
+
+/// Returns the install directory for the Omafeeds Omarchy top-bar plugin.
+pub fn bar_plugin_install_dir() -> PathBuf {
+    omarchy_plugins_dir().join(PLUGIN_ID)
 }
 
 /// Returns the default path for the Omarchy bar plugin's watched JSON snapshot:
@@ -59,6 +160,23 @@ pub fn default_bar_status_path() -> PathBuf {
 /// Builds a top-stories snapshot (up to `limit` cards, default 5) from the latest
 /// structured Daily Brief edition, falling back to recent unread/latest articles.
 pub fn build_top_stories_snapshot(db: &Storage, limit: usize) -> Result<TopStoriesSnapshot> {
+    build_top_stories_snapshot_with_prefs(db, limit, BarPluginDisplayPrefs::default())
+}
+
+/// Builds a top-stories snapshot using the user's configured story count and display preferences.
+pub fn build_top_stories_snapshot_with_settings(
+    db: &Storage,
+    settings: &UserSettings,
+) -> Result<TopStoriesSnapshot> {
+    let limit = settings.bar_plugin_story_count.clamp(1, 10);
+    build_top_stories_snapshot_with_prefs(db, limit, BarPluginDisplayPrefs::from(settings))
+}
+
+fn build_top_stories_snapshot_with_prefs(
+    db: &Storage,
+    limit: usize,
+    display: BarPluginDisplayPrefs,
+) -> Result<TopStoriesSnapshot> {
     let limit = limit.clamp(1, 10);
     let now = Utc::now();
     let recent_cutoff = now - Duration::minutes(BREAKING_RECENT_MINUTES);
@@ -182,6 +300,7 @@ pub fn build_top_stories_snapshot(db: &Storage, limit: usize) -> Result<TopStori
         unread_count: counts.unread,
         breaking_count,
         has_breaking: breaking_count > 0,
+        display,
         stories,
     })
 }
@@ -202,9 +321,149 @@ pub fn write_snapshot_atomic(snapshot: &TopStoriesSnapshot, path: &Path) -> Resu
     Ok(())
 }
 
-/// Rebuilds the top-5 snapshot from `db` and persists it to the default bar status path.
+/// Rebuilds the snapshot using saved `UserSettings` and persists it to the default bar status path.
 pub fn refresh_bar_status_file(db: &Storage) -> Result<TopStoriesSnapshot> {
-    let snapshot = build_top_stories_snapshot(db, DEFAULT_TOP_STORIES_LIMIT)?;
+    let settings = UserSettings::load();
+    refresh_bar_status_file_with_settings(db, &settings)
+}
+
+/// Rebuilds the snapshot using explicit `settings` and persists it to the default bar status path.
+pub fn refresh_bar_status_file_with_settings(
+    db: &Storage,
+    settings: &UserSettings,
+) -> Result<TopStoriesSnapshot> {
+    let snapshot = build_top_stories_snapshot_with_settings(db, settings)?;
     write_snapshot_atomic(&snapshot, &default_bar_status_path())?;
     Ok(snapshot)
+}
+
+/// Checks whether the installed files in `plugin_dir` match the embedded plugin bundle.
+pub fn is_plugin_up_to_date(plugin_dir: &Path) -> bool {
+    PLUGIN_FILES.iter().all(|(rel, expected)| {
+        fs::read_to_string(plugin_dir.join(rel))
+            .map(|actual| actual == *expected)
+            .unwrap_or(false)
+    })
+}
+
+/// Installs the embedded Omarchy top-bar plugin files into `<plugins_dir>/mtd3v.omafeeds`
+/// and removes any stale legacy `<plugins_dir>/mtd3v.omafeed` directory.
+pub fn install_bar_plugin_files(plugins_dir: &Path) -> Result<PathBuf> {
+    let legacy_dir = plugins_dir.join(LEGACY_PLUGIN_ID);
+    if legacy_dir.exists() {
+        let _ = fs::remove_dir_all(&legacy_dir);
+    }
+
+    let target_dir = plugins_dir.join(PLUGIN_ID);
+    fs::create_dir_all(target_dir.join("i18n"))
+        .with_context(|| format!("creating plugin directory {}", target_dir.display()))?;
+
+    for (rel, content) in PLUGIN_FILES {
+        let dest = target_dir.join(rel);
+        if let Some(parent) = dest.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        fs::write(&dest, content)
+            .with_context(|| format!("writing plugin file {}", dest.display()))?;
+    }
+
+    Ok(target_dir)
+}
+
+/// Removes the Omafeeds plugin directory (and any stale legacy copy) from `plugins_dir`.
+pub fn uninstall_bar_plugin_files(plugins_dir: &Path) -> Result<bool> {
+    let mut removed = false;
+    for id in [PLUGIN_ID, LEGACY_PLUGIN_ID] {
+        let dir = plugins_dir.join(id);
+        if dir.exists() {
+            fs::remove_dir_all(&dir)
+                .with_context(|| format!("removing plugin directory {}", dir.display()))?;
+            removed = true;
+        }
+    }
+    Ok(removed)
+}
+
+/// Queries the local filesystem status of the Omarchy plugin in `plugins_dir`.
+pub fn query_bar_plugin_status_in(plugins_dir: &Path) -> BarPluginStatus {
+    let install_dir = plugins_dir.join(PLUGIN_ID);
+    let installed = install_dir.join("manifest.json").is_file()
+        && install_dir.join("BarWidget.qml").is_file();
+    let up_to_date = installed && is_plugin_up_to_date(&install_dir);
+    let legacy_present = plugins_dir.join(LEGACY_PLUGIN_ID).exists();
+
+    BarPluginStatus {
+        omarchy_available: false,
+        installed,
+        up_to_date,
+        enabled: false,
+        active_on_bar: false,
+        legacy_present,
+        install_dir,
+    }
+}
+
+/// Queries both filesystem state and `omarchy plugin list --json` status.
+pub fn query_bar_plugin_status() -> BarPluginStatus {
+    let mut status = query_bar_plugin_status_in(&omarchy_plugins_dir());
+
+    if let Ok(output) = Command::new("omarchy")
+        .args(["plugin", "list", "--json"])
+        .output()
+    {
+        status.omarchy_available = true;
+        if output.status.success()
+            && let Ok(list) = serde_json::from_slice::<Vec<serde_json::Value>>(&output.stdout)
+            && let Some(entry) = list
+                .iter()
+                .find(|v| v.get("id").and_then(|s| s.as_str()) == Some(PLUGIN_ID))
+        {
+            status.enabled = entry
+                .get("enabled")
+                .and_then(|b| b.as_bool())
+                .unwrap_or(false);
+            status.active_on_bar = entry
+                .get("active")
+                .and_then(|b| b.as_bool())
+                .unwrap_or(false);
+        }
+    }
+
+    status
+}
+
+/// Installs (or updates) the Omarchy top-bar plugin, validates it, and optionally places it on the bar.
+pub fn install_bar_plugin(add_to_bar: bool) -> Result<BarPluginStatus> {
+    let target_dir = install_bar_plugin_files(&omarchy_plugins_dir())?;
+
+    if let Ok(out) = Command::new("omarchy")
+        .arg("plugin")
+        .arg("validate")
+        .arg(&target_dir)
+        .output()
+        && !out.status.success()
+    {
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        anyhow::bail!("omarchy plugin validate failed: {}", stderr.trim());
+    }
+
+    if add_to_bar {
+        let _ = Command::new("omarchy")
+            .args(["plugin", "enable", PLUGIN_ID])
+            .output();
+        let _ = Command::new("omarchy")
+            .args(["bar", "put", PLUGIN_ID, "--section", "right"])
+            .output();
+    }
+
+    Ok(query_bar_plugin_status())
+}
+
+/// Disables and uninstalls the Omarchy top-bar plugin.
+pub fn uninstall_bar_plugin() -> Result<BarPluginStatus> {
+    let _ = Command::new("omarchy")
+        .args(["plugin", "disable", PLUGIN_ID])
+        .output();
+    uninstall_bar_plugin_files(&omarchy_plugins_dir())?;
+    Ok(query_bar_plugin_status())
 }
