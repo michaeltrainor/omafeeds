@@ -13,6 +13,10 @@ use crate::agent::{
     run_coverage_comparison, run_scoped_daily_digest, search_feeds_with_agent,
     verify_catalog_entries_parallel,
 };
+use crate::bridges::{
+    BRIDGE_QUERY_LIMIT, CrossFeedSense, bridges_cache_key, run_cross_feed_synthesis,
+    select_bridge_candidates,
+};
 use crate::catalog::{all_catalog_categories, fetch_community_directories};
 use crate::config::UserSettings;
 use crate::feeds::{
@@ -210,6 +214,11 @@ pub struct OmafeedsApp {
     pub active_coverage_key: Option<String>,
     pub coverage_busy_key: Option<String>,
     pub coverage_error: Option<String>,
+
+    // Cross-feed bridges & tensions (rendered from memory)
+    pub sense_cache: HashMap<String, CrossFeedSense>,
+    pub sense_busy_key: Option<String>,
+    pub sense_error: Option<String>,
 
     // Cached local image paths (None = fetch in flight / unavailable)
     pub image_paths: HashMap<String, Option<PathBuf>>,
@@ -506,6 +515,9 @@ impl OmafeedsApp {
             active_coverage_key: None,
             coverage_busy_key: None,
             coverage_error: None,
+            sense_cache: HashMap::new(),
+            sense_busy_key: None,
+            sense_error: None,
             image_paths: HashMap::new(),
             full_fetch_busy: HashSet::new(),
             full_fetch_errors: HashMap::new(),
@@ -809,6 +821,12 @@ impl OmafeedsApp {
                 self.selected_storyline_id = self.storylines.first().map(|s| s.id);
             }
         }
+        let sense_window = self
+            .selected_digest_id
+            .and_then(|id| self.digests.iter().find(|digest| digest.id == id))
+            .map(|digest| digest.window)
+            .unwrap_or(self.brief_window);
+        self.load_sense_for_window(sense_window);
         self.reload_articles(cx);
         self.reload_catalog(cx);
         self.sync_bar_status();
@@ -2059,6 +2077,7 @@ impl OmafeedsApp {
 
     pub fn set_brief_window(&mut self, window: BriefWindow, cx: &mut Context<Self>) {
         self.brief_window = window;
+        self.sense_error = None;
         let fresh_match = self.digests.iter().find(|d| {
             d.scope == self.brief_scope
                 && d.window == window
@@ -2067,6 +2086,7 @@ impl OmafeedsApp {
         });
         if let Some(existing) = fresh_match {
             self.selected_digest_id = Some(existing.id);
+            self.load_sense_for_window(window);
             self.error_message = None;
             self.digest_scroll.set_offset(point(px(0.0), px(0.0)));
             self.record_nav_history();
@@ -2279,6 +2299,125 @@ impl OmafeedsApp {
                     }
                     Err(err) => {
                         app.coverage_error = Some(err.to_string());
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub fn load_sense_for_window(&mut self, window: BriefWindow) {
+        let muted = self.settings.mute_keywords.clone();
+        let Ok(db) = self.storage.lock() else {
+            return;
+        };
+        let articles = db
+            .query_articles_for_brief(&BriefScope::AllFeeds, window, false, BRIDGE_QUERY_LIMIT)
+            .unwrap_or_default();
+        drop(db);
+
+        let Ok(candidates) = select_bridge_candidates(&articles, &muted) else {
+            return;
+        };
+        let cache_key = bridges_cache_key(window, &candidates);
+        if self.sense_cache.contains_key(&cache_key) {
+            return;
+        }
+        let Ok(db) = self.storage.lock() else {
+            return;
+        };
+        if let Ok(Some(sense)) = db.load_cross_feed_sense(&cache_key) {
+            self.sense_cache.insert(cache_key, sense);
+        }
+    }
+
+    pub fn find_connections(
+        &mut self,
+        window: BriefWindow,
+        force_refresh: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let muted = self.settings.mute_keywords.clone();
+        let Ok(db) = self.storage.lock() else {
+            self.sense_error = Some("Could not read the library to find connections.".into());
+            cx.notify();
+            return;
+        };
+        let articles = db
+            .query_articles_for_brief(&BriefScope::AllFeeds, window, false, BRIDGE_QUERY_LIMIT)
+            .unwrap_or_default();
+        drop(db);
+
+        let candidates = match select_bridge_candidates(&articles, &muted) {
+            Ok(candidates) => candidates,
+            Err(err) => {
+                self.sense_error = Some(err.to_string());
+                cx.notify();
+                return;
+            }
+        };
+        let cache_key = bridges_cache_key(window, &candidates);
+
+        if !force_refresh {
+            if self.sense_cache.contains_key(&cache_key) {
+                self.sense_error = None;
+                cx.notify();
+                return;
+            }
+            if let Ok(db) = self.storage.lock()
+                && let Ok(Some(cached)) = db.load_cross_feed_sense(&cache_key)
+            {
+                self.sense_cache.insert(cache_key, cached);
+                self.sense_error = None;
+                cx.notify();
+                return;
+            }
+        }
+
+        if self.sense_busy_key.as_deref() == Some(cache_key.as_str()) {
+            cx.notify();
+            return;
+        }
+
+        let settings = self.settings.clone();
+        let storage = self.storage.clone();
+        let agent_label = self.active_agent_label();
+        self.sense_busy_key = Some(cache_key.clone());
+        self.sense_error = None;
+        self.status_message = Some(format!(
+            "Finding connections across feeds with {agent_label}…"
+        ));
+        cx.notify();
+
+        let key_for_bg = cache_key.clone();
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    let (agent_id, sense) =
+                        run_cross_feed_synthesis(&settings, window, &candidates)?;
+                    if let Ok(db) = storage.lock() {
+                        let _ = db.save_cross_feed_sense(&sense);
+                    }
+                    Ok::<(String, CrossFeedSense), anyhow::Error>((agent_id, sense))
+                })
+                .await;
+
+            let _ = this.update(cx, |app, cx| {
+                if app.sense_busy_key.as_deref() == Some(key_for_bg.as_str()) {
+                    app.sense_busy_key = None;
+                }
+                match result {
+                    Ok((agent_id, sense)) => {
+                        let key = sense.cache_key.clone();
+                        app.sense_cache.insert(key, sense);
+                        app.sense_error = None;
+                        app.status_message =
+                            Some(format!("Connections found via {agent_id} (cached)"));
+                    }
+                    Err(err) => {
+                        app.sense_error = Some(err.to_string());
                     }
                 }
                 cx.notify();

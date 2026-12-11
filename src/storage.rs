@@ -9,6 +9,9 @@ use quick_xml::events::{BytesEnd, BytesStart, Event};
 use quick_xml::{Reader, Writer};
 use rusqlite::{Connection, OptionalExtension, params};
 
+use crate::bridges::{
+    BridgeArticleRef, BridgeRelationship, CrossFeedSense, StoryBridge, StoryTension,
+};
 use crate::catalog::curated_catalog;
 use crate::feeds::{ParsedArticle, starter_subscriptions};
 use crate::models::{
@@ -139,6 +142,40 @@ impl Storage {
                 agent_name TEXT NOT NULL,
                 created_at TEXT NOT NULL
             );
+
+            CREATE TABLE IF NOT EXISTS story_bridges (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                cache_key TEXT NOT NULL,
+                position INTEGER NOT NULL,
+                article_ids TEXT NOT NULL,
+                categories TEXT NOT NULL,
+                headlines TEXT NOT NULL,
+                sources TEXT NOT NULL,
+                urls TEXT NOT NULL,
+                relationship TEXT NOT NULL,
+                insight TEXT NOT NULL,
+                agent_name TEXT NOT NULL,
+                created_at TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_story_bridges_cache ON story_bridges(cache_key);
+
+            CREATE TABLE IF NOT EXISTS story_tensions (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                cache_key TEXT NOT NULL,
+                position INTEGER NOT NULL,
+                topic TEXT NOT NULL,
+                thesis_article_id INTEGER NOT NULL,
+                thesis_headline TEXT NOT NULL,
+                thesis_source TEXT NOT NULL,
+                thesis TEXT NOT NULL,
+                counter_article_id INTEGER NOT NULL,
+                counter_headline TEXT NOT NULL,
+                counter_source TEXT NOT NULL,
+                counter_argument TEXT NOT NULL,
+                agent_name TEXT NOT NULL,
+                created_at TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_story_tensions_cache ON story_tensions(cache_key);
             ",
         )?;
         self.ensure_feed_health_columns()?;
@@ -1414,6 +1451,252 @@ impl Storage {
         Ok(keys)
     }
 
+    // --- Cross-feed bridges & tensions ---
+
+    pub fn load_cross_feed_sense(&self, cache_key: &str) -> Result<Option<CrossFeedSense>> {
+        let bridge_rows = {
+            let mut stmt = self.conn.prepare(
+                "SELECT article_ids, categories, headlines, sources, urls, relationship, insight, agent_name, created_at
+                 FROM story_bridges WHERE cache_key = ?1 ORDER BY position ASC, id ASC",
+            )?;
+            let rows = stmt.query_map(params![cache_key], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, String>(3)?,
+                    row.get::<_, String>(4)?,
+                    row.get::<_, String>(5)?,
+                    row.get::<_, String>(6)?,
+                    row.get::<_, String>(7)?,
+                    row.get::<_, String>(8)?,
+                ))
+            })?;
+            let mut out = Vec::new();
+            for row in rows {
+                out.push(row?);
+            }
+            out
+        };
+
+        let tension_rows = {
+            let mut stmt = self.conn.prepare(
+                "SELECT topic, thesis_article_id, thesis_headline, thesis_source, thesis,
+                        counter_article_id, counter_headline, counter_source, counter_argument,
+                        agent_name, created_at
+                 FROM story_tensions WHERE cache_key = ?1 ORDER BY position ASC, id ASC",
+            )?;
+            let rows = stmt.query_map(params![cache_key], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, i64>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, String>(3)?,
+                    row.get::<_, String>(4)?,
+                    row.get::<_, i64>(5)?,
+                    row.get::<_, String>(6)?,
+                    row.get::<_, String>(7)?,
+                    row.get::<_, String>(8)?,
+                    row.get::<_, String>(9)?,
+                    row.get::<_, String>(10)?,
+                ))
+            })?;
+            let mut out = Vec::new();
+            for row in rows {
+                out.push(row?);
+            }
+            out
+        };
+
+        let mut bridges = Vec::new();
+        let mut agent_name = String::new();
+        let mut created_at: Option<DateTime<Utc>> = None;
+        for (
+            article_ids,
+            categories,
+            headlines,
+            sources,
+            urls,
+            relationship,
+            insight,
+            agent,
+            created,
+        ) in bridge_rows
+        {
+            let Some(relationship) = BridgeRelationship::parse(&relationship) else {
+                continue;
+            };
+            let insight = insight.trim();
+            if insight.is_empty() {
+                continue;
+            }
+            let articles = zip_bridge_refs(&article_ids, &categories, &headlines, &sources, &urls);
+            if articles.len() < 2 {
+                continue;
+            }
+            if agent_name.is_empty() {
+                agent_name = agent;
+                created_at = Some(parse_stored_time(&created));
+            }
+            bridges.push(StoryBridge {
+                articles,
+                relationship,
+                insight: insight.to_string(),
+            });
+        }
+
+        let mut tensions = Vec::new();
+        for (
+            topic,
+            thesis_article_id,
+            thesis_headline,
+            thesis_source,
+            thesis,
+            counter_article_id,
+            counter_headline,
+            counter_source,
+            counter_argument,
+            agent,
+            created,
+        ) in tension_rows
+        {
+            let thesis = thesis.trim();
+            let counter_argument = counter_argument.trim();
+            if thesis.is_empty()
+                || counter_argument.is_empty()
+                || thesis_article_id == counter_article_id
+            {
+                continue;
+            }
+            if agent_name.is_empty() {
+                agent_name = agent;
+                created_at = Some(parse_stored_time(&created));
+            }
+            let topic = topic.trim();
+            tensions.push(StoryTension {
+                topic: if topic.is_empty() {
+                    "Two angles".to_string()
+                } else {
+                    topic.to_string()
+                },
+                thesis_article_id,
+                thesis_headline,
+                thesis_source,
+                thesis: thesis.to_string(),
+                counter_article_id,
+                counter_headline,
+                counter_source,
+                counter_argument: counter_argument.to_string(),
+            });
+        }
+
+        if bridges.is_empty() && tensions.is_empty() {
+            return Ok(None);
+        }
+
+        Ok(Some(CrossFeedSense {
+            cache_key: cache_key.to_string(),
+            bridges,
+            tensions,
+            agent_name,
+            generated_at: created_at.unwrap_or_else(Utc::now),
+        }))
+    }
+
+    pub fn save_cross_feed_sense(&self, sense: &CrossFeedSense) -> Result<()> {
+        let tx = self.conn.unchecked_transaction()?;
+        tx.execute(
+            "DELETE FROM story_bridges WHERE cache_key = ?1",
+            params![sense.cache_key],
+        )?;
+        tx.execute(
+            "DELETE FROM story_tensions WHERE cache_key = ?1",
+            params![sense.cache_key],
+        )?;
+        let created_at = sense.generated_at.to_rfc3339();
+        for (position, bridge) in sense.bridges.iter().enumerate() {
+            let article_ids = bridge
+                .articles
+                .iter()
+                .map(|article| article.article_id.to_string())
+                .collect::<Vec<_>>()
+                .join(",");
+            let categories = pack_sense_fields(
+                &bridge
+                    .articles
+                    .iter()
+                    .map(|article| article.category.clone())
+                    .collect::<Vec<_>>(),
+            );
+            let headlines = pack_sense_fields(
+                &bridge
+                    .articles
+                    .iter()
+                    .map(|article| article.headline.clone())
+                    .collect::<Vec<_>>(),
+            );
+            let sources = pack_sense_fields(
+                &bridge
+                    .articles
+                    .iter()
+                    .map(|article| article.source_name.clone())
+                    .collect::<Vec<_>>(),
+            );
+            let urls = pack_sense_fields(
+                &bridge
+                    .articles
+                    .iter()
+                    .map(|article| article.url.clone())
+                    .collect::<Vec<_>>(),
+            );
+            let relationship = bridge.relationship.as_db_str();
+            tx.execute(
+                "INSERT INTO story_bridges (
+                    cache_key, position, article_ids, categories, headlines, sources, urls,
+                    relationship, insight, agent_name, created_at
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+                params![
+                    sense.cache_key,
+                    position as i64,
+                    article_ids,
+                    categories,
+                    headlines,
+                    sources,
+                    urls,
+                    relationship,
+                    bridge.insight,
+                    sense.agent_name,
+                    created_at,
+                ],
+            )?;
+        }
+        for (position, tension) in sense.tensions.iter().enumerate() {
+            tx.execute(
+                "INSERT INTO story_tensions (
+                    cache_key, position, topic, thesis_article_id, thesis_headline, thesis_source,
+                    thesis, counter_article_id, counter_headline, counter_source, counter_argument,
+                    agent_name, created_at
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+                params![
+                    sense.cache_key,
+                    position as i64,
+                    tension.topic,
+                    tension.thesis_article_id,
+                    tension.thesis_headline,
+                    tension.thesis_source,
+                    tension.thesis,
+                    tension.counter_article_id,
+                    tension.counter_headline,
+                    tension.counter_source,
+                    tension.counter_argument,
+                    sense.agent_name,
+                    created_at,
+                ],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
     // --- OPML Import / Export ---
 
     pub fn export_opml(&self) -> Result<String> {
@@ -1565,4 +1848,55 @@ fn extract_outline_attrs(
         }
     }
     (xml_url, html_url, title, text)
+}
+
+const SENSE_FIELD_SEP: char = '\u{1f}';
+
+fn pack_sense_fields(parts: &[String]) -> String {
+    parts
+        .iter()
+        .map(|part| part.replace(SENSE_FIELD_SEP, " "))
+        .collect::<Vec<_>>()
+        .join(&SENSE_FIELD_SEP.to_string())
+}
+
+fn unpack_sense_fields(raw: &str) -> Vec<String> {
+    if raw.is_empty() {
+        Vec::new()
+    } else {
+        raw.split(SENSE_FIELD_SEP)
+            .map(|part| part.to_string())
+            .collect()
+    }
+}
+
+fn zip_bridge_refs(
+    article_ids: &str,
+    categories: &str,
+    headlines: &str,
+    sources: &str,
+    urls: &str,
+) -> Vec<BridgeArticleRef> {
+    let categories = unpack_sense_fields(categories);
+    let headlines = unpack_sense_fields(headlines);
+    let sources = unpack_sense_fields(sources);
+    let urls = unpack_sense_fields(urls);
+    article_ids
+        .split(',')
+        .filter_map(|raw| raw.trim().parse::<i64>().ok())
+        .enumerate()
+        .map(|(index, article_id)| BridgeArticleRef {
+            article_id,
+            category: categories.get(index).cloned().unwrap_or_default(),
+            headline: headlines.get(index).cloned().unwrap_or_default(),
+            source_name: sources.get(index).cloned().unwrap_or_default(),
+            url: urls.get(index).cloned().unwrap_or_default(),
+        })
+        .collect()
+}
+
+fn parse_stored_time(raw: &str) -> DateTime<Utc> {
+    DateTime::parse_from_rfc3339(raw)
+        .map(|stamp| stamp.with_timezone(&Utc))
+        .unwrap_or_else(|_| Utc::now())
 }

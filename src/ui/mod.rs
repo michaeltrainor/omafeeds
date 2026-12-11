@@ -1,5 +1,6 @@
 pub mod app;
 pub mod article_list;
+pub mod bridges;
 pub mod command_palette;
 pub mod compare;
 pub mod context_menu;
