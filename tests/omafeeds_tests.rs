@@ -3215,6 +3215,9 @@ fn context_menu_builders_and_viewport_clamping() {
     assert!(cx + 236.0 <= 1200.0 - 8.0 + 0.01);
     assert!(cy + est_h <= 800.0 - 8.0 + 0.01);
     assert_eq!(clamp_menu_position((-10.0, -5.0), (200.0, 150.0), (1200.0, 800.0)), (8.0, 8.0));
+}
+
+#[test]
 fn user_settings_bar_plugin_fields_default_and_round_trip() {
     use omafeeds::config::UserSettings;
 
