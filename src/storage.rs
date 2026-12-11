@@ -641,7 +641,10 @@ impl Storage {
         let mut dyn_params: Vec<rusqlite::types::Value> = Vec::new();
 
         match nav {
-            NavTarget::AllArticles | NavTarget::AiBriefing | NavTarget::Discover => {}
+            NavTarget::AllArticles
+            | NavTarget::AiBriefing
+            | NavTarget::Constellations
+            | NavTarget::Discover => {}
             NavTarget::Unread => {
                 sql.push_str(" AND a.is_read = 0");
             }

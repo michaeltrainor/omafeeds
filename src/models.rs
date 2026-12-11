@@ -67,6 +67,7 @@ pub enum NavTarget {
     Starred,
     ReadLater,
     AiBriefing,
+    Constellations,
     Discover,
     Category(String),
     Feed(i64),
@@ -80,6 +81,7 @@ impl NavTarget {
             Self::Starred => "Starred".into(),
             Self::ReadLater => "Read Later".into(),
             Self::AiBriefing => "AI Daily Briefing".into(),
+            Self::Constellations => "Story Constellations".into(),
             Self::Discover => "Discover & Catalog".into(),
             Self::Category(cat) => cat.clone(),
             Self::Feed(id) => feeds

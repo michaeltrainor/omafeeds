@@ -33,6 +33,7 @@ use crate::storage::Storage;
 use crate::theme::{OmarchyTheme, spawn_theme_watcher};
 use crate::top_stories::{BarPluginStatus, refresh_bar_status_file, refresh_bar_status_file_with_settings};
 use crate::ui::command_palette::{PaletteItem, PaletteMatch};
+use crate::ui::constellations::ConstellationState;
 use crate::ui::context_menu::ContextMenuState;
 use crate::ui::nav_history::{NavEntry, NavHistory};
 use crate::ui::text_input::{TextInput, TextInputEvent, bind_text_input_keys};
@@ -64,6 +65,7 @@ actions!(
         GoStarred,
         GoDiscover,
         GoBriefing,
+        GoConstellations,
         NavigateBack,
         NavigateForward,
         AiSummarizeCurrent,
@@ -119,6 +121,7 @@ pub fn bind_app_keys(cx: &mut App) {
         KeyBinding::new("g s", GoStarred, reader),
         KeyBinding::new("g d", GoDiscover, reader),
         KeyBinding::new("g b", GoBriefing, reader),
+        KeyBinding::new("g c", GoConstellations, reader),
         KeyBinding::new("alt-left", NavigateBack, Some("Reader && !TextInput")),
         KeyBinding::new("alt-right", NavigateForward, Some("Reader && !TextInput")),
         KeyBinding::new("i", AiSummarizeCurrent, reader),
@@ -197,6 +200,9 @@ pub struct OmafeedsApp {
     pub active_coverage_key: Option<String>,
     pub coverage_busy_key: Option<String>,
     pub coverage_error: Option<String>,
+
+    // Story Constellations visual relationship map
+    pub constellations: ConstellationState,
 
     // Cached local image paths (None = fetch in flight / unavailable)
     pub image_paths: HashMap<String, Option<PathBuf>>,
@@ -485,6 +491,7 @@ impl OmafeedsApp {
             active_coverage_key: None,
             coverage_busy_key: None,
             coverage_error: None,
+            constellations: ConstellationState::default(),
             image_paths: HashMap::new(),
             full_fetch_busy: HashSet::new(),
             full_fetch_errors: HashMap::new(),
@@ -676,6 +683,7 @@ impl OmafeedsApp {
                 self.active_modal = None;
                 let target = match nav.as_str() {
                     "briefing" => NavTarget::AiBriefing,
+                    "constellations" => NavTarget::Constellations,
                     "discover" => NavTarget::Discover,
                     "unread" => NavTarget::Unread,
                     "starred" => NavTarget::Starred,
@@ -941,7 +949,10 @@ impl OmafeedsApp {
         self.brief_window = entry.brief_window;
         self.selected_digest_id = entry.selected_digest_id;
         self.selected_catalog_category = entry.selected_catalog_category;
-        if matches!(self.nav, NavTarget::AiBriefing | NavTarget::Discover) {
+        if matches!(
+            self.nav,
+            NavTarget::AiBriefing | NavTarget::Discover | NavTarget::Constellations
+        ) {
             self.focus_mode = false;
         }
         self.selected_article_id = entry.selected_article_id;
@@ -957,6 +968,8 @@ impl OmafeedsApp {
         }
         if self.nav == NavTarget::Discover {
             self.reload_catalog(cx);
+        } else if self.nav == NavTarget::Constellations {
+            self.rebuild_constellations(cx);
         }
         self.reader_scroll.set_offset(point(px(0.0), px(0.0)));
         cx.notify();
@@ -1003,6 +1016,8 @@ impl OmafeedsApp {
         if self.nav == NavTarget::Discover {
             self.discover_scroll.set_offset(point(px(0.0), px(0.0)));
             self.reload_catalog(cx);
+        } else if self.nav == NavTarget::Constellations {
+            self.rebuild_constellations(cx);
         }
         self.record_nav_history();
     }
@@ -1013,8 +1028,10 @@ impl OmafeedsApp {
             cx.notify();
             return;
         }
-        if !matches!(self.nav, NavTarget::AiBriefing | NavTarget::Discover)
-            && self.selected_article_id.is_none()
+        if !matches!(
+            self.nav,
+            NavTarget::AiBriefing | NavTarget::Discover | NavTarget::Constellations
+        ) && self.selected_article_id.is_none()
         {
             self.selected_article_id = self.articles.first().map(|a| a.id);
         }
@@ -2873,6 +2890,8 @@ impl OmafeedsApp {
         } else if self.view_mode == PresentationMode::Cards && self.selected_article_id.is_some() {
             self.selected_article_id = None;
             cx.notify();
+        } else if self.nav == NavTarget::Constellations && self.constellations.clear_selection() {
+            cx.notify();
         } else if !self.search_query.is_empty() {
             self.search_query.clear();
             self.search_input.update(cx, |i, cx| i.clear(window, cx));
@@ -2901,6 +2920,9 @@ impl Render for OmafeedsApp {
         let workspace = match self.nav {
             NavTarget::Discover => self.render_discover_view(window, cx).into_any_element(),
             NavTarget::AiBriefing => self.render_briefing_view(window, cx).into_any_element(),
+            NavTarget::Constellations => self
+                .render_constellations_view(window, cx)
+                .into_any_element(),
             _ => self.render_reader_workspace(window, cx).into_any_element(),
         };
 
@@ -2951,6 +2973,9 @@ impl Render for OmafeedsApp {
             }))
             .on_action(cx.listener(|this, _: &GoBriefing, _, cx| {
                 this.select_nav(NavTarget::AiBriefing, cx);
+            }))
+            .on_action(cx.listener(|this, _: &GoConstellations, _, cx| {
+                this.select_nav(NavTarget::Constellations, cx);
             }))
             .on_action(cx.listener(|this, _: &NavigateBack, window, cx| {
                 this.handle_mouse_back(window, cx);

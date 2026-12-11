@@ -623,6 +623,15 @@ impl OmafeedsApp {
                                 cx,
                             ))
                             .child(smart_nav_row(
+                                "nav-constellations",
+                                "✧",
+                                "Story Constellations",
+                                None,
+                                false,
+                                NavTarget::Constellations,
+                                cx,
+                            ))
+                            .child(smart_nav_row(
                                 "nav-discover",
                                 "◎",
                                 "Discover & Catalog",
