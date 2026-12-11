@@ -1,7 +1,9 @@
 pub mod app;
 pub mod article_list;
+pub mod bridges;
 pub mod command_palette;
 pub mod compare;
+pub mod constellations;
 pub mod context_menu;
 pub mod discover;
 pub mod dossiers;

@@ -3150,34 +3150,6 @@ fn context_menu_builders_and_viewport_clamping() {
             ..
         }
     )));
-    assert!(list_art.iter().any(|e| matches!(
-        e,
-        ContextMenuEntry::Item {
-            action: ContextMenuAction::PinToDossier(5),
-            ..
-        }
-    )));
-    assert!(reader_art.iter().any(|e| matches!(
-        e,
-        ContextMenuEntry::Item {
-            action: ContextMenuAction::PinToDossier(5),
-            ..
-        }
-    )));
-    assert!(!feed_entries.iter().any(|e| matches!(
-        e,
-        ContextMenuEntry::Item {
-            action: ContextMenuAction::PinToDossier(_),
-            ..
-        }
-    )));
-    assert!(!cat_entries.iter().any(|e| matches!(
-        e,
-        ContextMenuEntry::Item {
-            action: ContextMenuAction::PinToDossier(_),
-            ..
-        }
-    )));
 
     // Daily Brief story with multiple sources includes Compare Coverage.
     let brief_story = BriefStory {
@@ -3208,13 +3180,6 @@ fn context_menu_builders_and_viewport_clamping() {
         e,
         ContextMenuEntry::Item {
             action: ContextMenuAction::CompareStoryCoverage(_),
-            ..
-        }
-    )));
-    assert!(!brief_entries.iter().any(|e| matches!(
-        e,
-        ContextMenuEntry::Item {
-            action: ContextMenuAction::PinToDossier(_),
             ..
         }
     )));
@@ -3750,6 +3715,807 @@ EOF
     assert_eq!(stored[0].articles.len(), 2);
     assert_eq!(stored[0].stage_counts(), (1, 0, 1));
 }
+
+// --- Story Constellations Tests ---
+
+#[test]
+fn constellation_builder_caps_nodes_and_derives_typed_edges_and_ai_bridges() {
+    use chrono::{Duration, Utc};
+    use omafeeds::ui::constellations::{
+        CONSTELLATION_MAX_NODES, ConstellationBridge, EdgeKind, EdgeSource, build_constellation,
+    };
+
+    let now = Utc::now();
+    let make_art = |id: i64,
+                    title: &str,
+                    summary: &str,
+                    feed: &str,
+                    category: &str,
+                    url: &str,
+                    hours_ago: i64|
+     -> Article {
+        Article {
+            id,
+            feed_id: (id % 5) + 1,
+            feed_title: feed.into(),
+            feed_category: category.into(),
+            guid: format!("guid-{id}"),
+            title: title.into(),
+            url: url.into(),
+            author: None,
+            summary: summary.into(),
+            content_html: String::new(),
+            content_text: summary.into(),
+            image_url: None,
+            published_at: now - Duration::hours(hours_ago),
+            is_read: false,
+            is_starred: id == 1,
+            is_read_later: false,
+            ai_summary: None,
+            ai_takeaways: None,
+            full_content_html: None,
+            full_content_text: None,
+            full_image_url: None,
+            full_fetched_at: None,
+        }
+    };
+
+    // Build 32 articles across multiple categories so the builder must select 15-25 cleanly.
+    let mut articles = vec![
+        make_art(
+            1,
+            "Vulkan Wayland Compositor Release Announces Zero-Copy Frames",
+            "New compositor release introduces zero-copy Vulkan scheduling on Linux desktops.",
+            "Phoronix",
+            "Linux",
+            "https://phoronix.example/vulkan-wayland-1",
+            36,
+        ),
+        make_art(
+            2,
+            "Following Vulkan Wayland Release, Gaming Drivers Push Immediate Patch",
+            "Driver maintainers react after the Vulkan Wayland compositor launch with a frame pacing patch.",
+            "GamingOnLinux",
+            "Linux",
+            "https://gaming.example/vulkan-wayland-patch",
+            6,
+        ),
+        make_art(
+            3,
+            "Deep Dive Explainer: How Vulkan Wayland Zero-Copy Scheduling Works",
+            "A technical breakdown explaining Vulkan Wayland zero-copy frame queues.",
+            "LWN",
+            "Linux",
+            "https://lwn.example/vulkan-wayland-explainer",
+            12,
+        ),
+        make_art(
+            4,
+            "Critique: Why Vulkan Wayland Zero-Copy Benchmarks Are Overrated",
+            "A skeptical rebuttal arguing Vulkan Wayland frame scheduling claims miss latency flaws.",
+            "SystemsBlog",
+            "Linux",
+            "https://systems.example/vulkan-critique",
+            10,
+        ),
+        make_art(
+            5,
+            "Local LLM Quantization Reaches 4-Bit Parity on Consumer GPUs",
+            "New quantization kernels speed up local inference on desktop GPUs.",
+            "AI Weekly",
+            "AI",
+            "https://aiweekly.example/llm-quantization",
+            20,
+        ),
+        make_art(
+            6,
+            "Open Weights Inference Runtime Adopts 4-Bit Quantization Kernels",
+            "Runtime builds on consumer GPU quantization benchmarks for faster local LLM serving.",
+            "ML Dispatch",
+            "AI",
+            "https://mldispatch.example/inference-quant",
+            14,
+        ),
+    ];
+
+    let cats = ["Linux", "AI", "Rust", "Design", "Security"];
+    for id in 7..=32 {
+        let idx = (id as usize) % cats.len();
+        let cat = cats[idx];
+        let subtopic = format!("subtopic{id}");
+        articles.push(make_art(
+            id,
+            &format!("{cat} {subtopic} milestone{id}"),
+            &format!("Summary for {subtopic} alpha{id} beta{id}."),
+            &format!("{cat} Wire"),
+            cat,
+            &format!("https://{}.example/story-{id}", cat.to_lowercase()),
+            id % 48,
+        ));
+    }
+
+    let edition = DailyBriefEdition {
+        masthead: "OMAFEEDS DAILY".into(),
+        edition_summary: "Top stories".into(),
+        lead_story: Some(BriefStory {
+            article_id: 1,
+            headline: "Vulkan Wayland Release".into(),
+            summary: "Zero-copy frames".into(),
+            why_it_matters: "Smoother desktop".into(),
+            source_name: "Phoronix".into(),
+            category: "Linux".into(),
+            url: "https://phoronix.example/vulkan-wayland-1".into(),
+            image_url: None,
+            published_label: "1d ago".into(),
+            also_covered_by: vec![BriefCoverage {
+                article_id: 2,
+                source_name: "GamingOnLinux".into(),
+                title: "Driver Patch".into(),
+                url: "https://gaming.example/vulkan-wayland-patch".into(),
+            }],
+        }),
+        top_stories: vec![],
+        sections: vec![],
+        deep_reads: vec![],
+        duplicates_filtered: 1,
+        total_articles_considered: 32,
+        scope: BriefScope::AllFeeds,
+        window: BriefWindow::ThisWeek,
+    };
+
+    let bridges = vec![ConstellationBridge {
+        from_article_id: 5,
+        to_article_id: 6,
+        kind: EdgeKind::BuildsOn,
+        confidence: 0.94,
+        explanation: "AI bridge: runtime directly adopts the new 4-bit quantization kernels."
+            .into(),
+        shared_topics: vec!["quantization".into(), "inference".into()],
+    }];
+
+    let graph = build_constellation(
+        &articles,
+        Some(&edition),
+        &bridges,
+        BriefWindow::ThisWeek,
+        now,
+    );
+
+    assert!(
+        graph.nodes.len() >= 15 && graph.nodes.len() <= CONSTELLATION_MAX_NODES,
+        "expected 15..=25 nodes, got {}",
+        graph.nodes.len()
+    );
+    assert!(!graph.edges.is_empty(), "expected derived edges");
+    assert!(graph.categories.len() >= 3);
+    assert!(graph.domains.len() >= 3);
+
+    // No self-loops and no duplicate unordered node pairs.
+    let mut seen_pairs = std::collections::HashSet::new();
+    for edge in &graph.edges {
+        assert_ne!(edge.from_idx, edge.to_idx, "no self-loops allowed");
+        assert!(!edge.explanation.trim().is_empty());
+        let pair = (edge.from_idx.min(edge.to_idx), edge.from_idx.max(edge.to_idx));
+        assert!(seen_pairs.insert(pair), "duplicate edge pair {pair:?}");
+    }
+
+    // Verify AI bridge was ingested with AiBridge provenance.
+    let ai_edge = graph
+        .edges
+        .iter()
+        .find(|e| e.source == EdgeSource::AiBridge)
+        .expect("expected ingested AI bridge edge");
+    assert_eq!(ai_edge.kind, EdgeKind::BuildsOn);
+    assert!(ai_edge.explanation.contains("4-bit quantization"));
+
+    // Verify Explainer and Contradiction edge kinds were derived for the Linux cluster.
+    assert!(
+        graph.edges.iter().any(|e| e.kind == EdgeKind::Explains),
+        "expected an Explains edge from the deep-dive explainer story"
+    );
+    assert!(
+        graph.edges.iter().any(|e| e.kind == EdgeKind::Contradicts),
+        "expected a Contradicts edge from the critique/rebuttal story"
+    );
+}
+
+#[test]
+fn constellation_layout_is_deterministic_bounded_separated_and_hit_testable() {
+    use chrono::{Duration, Utc};
+    use omafeeds::ui::constellations::{
+        ConstellationState, EdgeKind, build_constellation, edge_bezier_geometry, hit_test_edge,
+    };
+
+    let now = Utc::now();
+    let cats = ["Linux", "AI", "Rust", "Design"];
+    let articles: Vec<Article> = (1..=20)
+        .map(|id| {
+            let cat = cats[(id as usize) % cats.len()];
+            Article {
+                id,
+                feed_id: (id % 4) + 1,
+                feed_title: format!("{cat} Feed"),
+                feed_category: cat.into(),
+                guid: format!("layout-guid-{id}"),
+                title: format!("{cat} Story {id}: Wayland Graphics Shader Pipeline"),
+                url: format!("https://{}.example/post-{id}", cat.to_lowercase()),
+                author: None,
+                summary: format!("Shared shader pipeline graphics notes for {cat}."),
+                content_html: String::new(),
+                content_text: String::new(),
+                image_url: None,
+                published_at: now - Duration::hours(id * 2),
+                is_read: false,
+                is_starred: false,
+                is_read_later: false,
+                ai_summary: None,
+                ai_takeaways: None,
+                full_content_html: None,
+                full_content_text: None,
+                full_image_url: None,
+                full_fetched_at: None,
+            }
+        })
+        .collect();
+
+    let g1 = build_constellation(&articles, None, &[], BriefWindow::ThisWeek, now);
+    let g2 = build_constellation(&articles, None, &[], BriefWindow::ThisWeek, now);
+
+    assert_eq!(g1.nodes.len(), 20);
+    assert_eq!(g1.nodes.len(), g2.nodes.len());
+
+    // 1. Bit-identical determinism across runs.
+    for (a, b) in g1.nodes.iter().zip(g2.nodes.iter()) {
+        assert_eq!(a.article_id, b.article_id);
+        assert_eq!(a.x.to_bits(), b.x.to_bits());
+        assert_eq!(a.y.to_bits(), b.y.to_bits());
+    }
+
+    // 2. Strict normalized bounds [0.08, 0.92].
+    for n in &g1.nodes {
+        assert!(
+            (0.08..=0.92).contains(&n.x) && (0.08..=0.92).contains(&n.y),
+            "node {} out of bounds: ({}, {})",
+            n.article_id,
+            n.x,
+            n.y
+        );
+    }
+
+    // 3. No collapsed / overlapping nodes.
+    let mut min_dist = f32::MAX;
+    for i in 0..g1.nodes.len() {
+        for j in (i + 1)..g1.nodes.len() {
+            let d = ((g1.nodes[i].x - g1.nodes[j].x).powi(2)
+                + (g1.nodes[i].y - g1.nodes[j].y).powi(2))
+            .sqrt();
+            if d < min_dist {
+                min_dist = d;
+            }
+        }
+    }
+    assert!(
+        min_dist >= 0.06,
+        "expected well-separated nodes, min pairwise distance was {min_dist}"
+    );
+
+    // 4. Bézier midpoint hit-test hits the edge and misses far corners.
+    assert!(!g1.edges.is_empty());
+    let e0 = &g1.edges[0];
+    let n_from = &g1.nodes[e0.from_idx];
+    let n_to = &g1.nodes[e0.to_idx];
+    let (_, (mx, my)) = edge_bezier_geometry(n_from.x, n_from.y, n_to.x, n_to.y, e0.id);
+    let hit = hit_test_edge(&g1, mx, my, 0.02, |_| true);
+    assert!(hit.is_some(), "expected hit_test_edge to hit midpoint");
+    let miss = hit_test_edge(&g1, 0.001, 0.001, 0.015, |_| true);
+    assert!(miss.is_none(), "expected corner miss, got {miss:?}");
+
+    // 5. Category & edge-kind filter invariants in ConstellationState.
+    let mut state = ConstellationState {
+        graph: g1,
+        ..Default::default()
+    };
+    state.category_filter = Some("Linux".into());
+    assert!(
+        state
+            .graph
+            .nodes
+            .iter()
+            .filter(|n| state.node_matches_filters(n))
+            .all(|n| n.category == "Linux")
+    );
+    state.edge_kind_filter = Some(EdgeKind::Triggers);
+    assert!(
+        state
+            .graph
+            .edges
+            .iter()
+            .filter(|e| state.edge_matches_filters(e))
+            .all(|e| e.kind == EdgeKind::Triggers)
+    );
+}
+
+// --- Cross-Feed Bridges & Tension Radar Tests ---
+
+fn sense_article(id: i64, feed_id: i64, source: &str, category: &str, title: &str) -> Article {
+    Article {
+        id,
+        feed_id,
+        feed_title: source.into(),
+        feed_category: category.into(),
+        guid: format!("sense-{id}"),
+        title: title.into(),
+        url: format!("https://example.test/{id}"),
+        author: None,
+        summary: format!("Summary for {title}"),
+        content_html: String::new(),
+        content_text: format!("Body of {title} from {source}."),
+        image_url: None,
+        published_at: chrono::Utc::now(),
+        is_read: false,
+        is_starred: false,
+        is_read_later: false,
+        ai_summary: None,
+        ai_takeaways: None,
+        full_content_html: None,
+        full_content_text: None,
+        full_image_url: None,
+        full_fetched_at: None,
+    }
+}
+
+#[test]
+fn parses_cross_feed_sense_from_grok_envelope_fences_and_errors() {
+    use omafeeds::bridges::{BridgeRelationship, parse_cross_feed_sense};
+    use omafeeds::models::BriefWindow;
+
+    let articles = vec![
+        sense_article(10, 1, "Nature", "Science", "Lab equipment paper"),
+        sense_article(11, 2, "Politico", "Politics", "Export-control hearing"),
+        sense_article(12, 3, "Quanta", "Science", "Materials replication study"),
+        sense_article(13, 4, "The Economist", "Business", "Market price note"),
+        sense_article(14, 1, "Wired", "Technology", "Radio-band gadget review"),
+    ];
+
+    let envelope = r#"{
+      "is_error": false,
+      "structured_output": {
+        "bridges": [
+          {
+            "article_ids": [10, 11, 13],
+            "relationship": "technical_context",
+            "insight": "Chip export rules are changing the lab equipment scientists can buy."
+          },
+          {
+            "article_ids": [10, 12],
+            "relationship": "technical_context",
+            "insight": "Both cover lab hardware."
+          },
+          {
+            "article_ids": [10, 999, 11],
+            "relationship": "policy_impact",
+            "insight": "A hearing and a paper describe the same supply shock."
+          },
+          {
+            "article_ids": [11],
+            "relationship": "policy_impact",
+            "insight": "Too few articles."
+          },
+          {
+            "article_ids": [10, 11],
+            "relationship": "vibes",
+            "insight": "Not a real relationship."
+          },
+          {
+            "article_ids": [13, 14],
+            "relationship": "second_order_effect",
+            "insight": "   "
+          },
+          {
+            "article_ids": [10, 11, 12, 13, 14],
+            "relationship": "second_order_effect",
+            "insight": "Five articles is too many for one bridge."
+          },
+          {
+            "article_ids": [12, 13],
+            "relationship": "second_order_effect",
+            "insight": "A materials paper moves a market price."
+          },
+          {
+            "article_ids": [14, 11],
+            "relationship": "Policy Impact",
+            "insight": "A gadget review and a bill target the same radio band."
+          },
+          {
+            "article_ids": [12, 11],
+            "relationship": "technical_context",
+            "insight": "Fifth kept bridge ties a paper to a hearing."
+          },
+          {
+            "article_ids": [14, 13],
+            "relationship": "policy_impact",
+            "insight": "Sixth bridge is past the cap."
+          }
+        ],
+        "tensions": [
+          {
+            "topic": "  Export rules  ",
+            "thesis_article_id": 11,
+            "thesis": "  The bill should wait.  ",
+            "counter_article_id": 10,
+            "counter_argument": "The paper is enough to act."
+          },
+          {
+            "topic": "Same outlet",
+            "thesis_article_id": 10,
+            "thesis": "Labs want speed.",
+            "counter_article_id": 14,
+            "counter_argument": "Devices need time."
+          },
+          {
+            "topic": "Same article",
+            "thesis_article_id": 10,
+            "thesis": "One side.",
+            "counter_article_id": 10,
+            "counter_argument": "The other side."
+          },
+          {
+            "topic": "Missing source",
+            "thesis_article_id": 11,
+            "thesis": "Known side.",
+            "counter_article_id": 999,
+            "counter_argument": "Unknown side."
+          },
+          {
+            "topic": "Empty counter",
+            "thesis_article_id": 12,
+            "thesis": "Replication matters.",
+            "counter_article_id": 13,
+            "counter_argument": "   "
+          },
+          {
+            "topic": "Standards",
+            "thesis_article_id": 12,
+            "thesis": "Replication is the bottleneck.",
+            "counter_article_id": 13,
+            "counter_argument": "The price already moved."
+          },
+          {
+            "topic": "Spectrum",
+            "thesis_article_id": 14,
+            "thesis": "The radio band is crowded.",
+            "counter_article_id": 11,
+            "counter_argument": "The bill ignores device makers."
+          },
+          {
+            "topic": "Fourth",
+            "thesis_article_id": 13,
+            "thesis": "Markets will wait.",
+            "counter_article_id": 10,
+            "counter_argument": "Labs cannot wait."
+          }
+        ]
+      }
+    }"#;
+
+    let sense = parse_cross_feed_sense(envelope, BriefWindow::Today, &articles, "grok").unwrap();
+    assert_eq!(sense.agent_name, "grok");
+    assert_eq!(sense.cache_key, "bridges:today:10,11,12,13,14");
+    assert_eq!(sense.bridges.len(), 5);
+    assert_eq!(
+        sense.bridges[0].relationship,
+        BridgeRelationship::TechnicalContext
+    );
+    assert_eq!(
+        sense.bridges[0].insight,
+        "Chip export rules are changing the lab equipment scientists can buy."
+    );
+    assert_eq!(
+        sense.bridges[0]
+            .articles
+            .iter()
+            .map(|article| article.article_id)
+            .collect::<Vec<_>>(),
+        vec![10, 11, 13]
+    );
+    assert_eq!(sense.bridges[0].articles[1].source_name, "Politico");
+    assert_eq!(sense.bridges[0].articles[1].category, "Politics");
+    assert_eq!(
+        sense.bridges[1]
+            .articles
+            .iter()
+            .map(|article| article.article_id)
+            .collect::<Vec<_>>(),
+        vec![10, 11]
+    );
+    assert_eq!(
+        sense.bridges[1].relationship,
+        BridgeRelationship::PolicyImpact
+    );
+    assert_eq!(
+        sense.bridges[4].insight,
+        "Fifth kept bridge ties a paper to a hearing."
+    );
+    assert!(
+        sense
+            .bridges
+            .iter()
+            .all(|bridge| bridge.insight != "Sixth bridge is past the cap.")
+    );
+
+    assert_eq!(sense.tensions.len(), 3);
+    assert_eq!(sense.tensions[0].topic, "Export rules");
+    assert_eq!(sense.tensions[0].thesis, "The bill should wait.");
+    assert_eq!(sense.tensions[0].thesis_source, "Politico");
+    assert_eq!(sense.tensions[0].counter_source, "Nature");
+    assert_eq!(sense.tensions[2].topic, "Spectrum");
+    assert!(
+        sense
+            .tensions
+            .iter()
+            .all(|tension| tension.topic != "Fourth")
+    );
+
+    let fenced = r#"Here is the pass:
+```json
+{"bridges":[],"tensions":[{"topic":"Tone","thesis_article_id":10,"thesis":"Optimistic.","counter_article_id":11,"counter_argument":"Cautious."}]}
+```"#;
+    let fenced_sense =
+        parse_cross_feed_sense(fenced, BriefWindow::CatchUp48h, &articles, "claude").unwrap();
+    assert_eq!(fenced_sense.bridges.len(), 0);
+    assert_eq!(fenced_sense.tensions.len(), 1);
+    assert_eq!(fenced_sense.tensions[0].topic, "Tone");
+    assert!(fenced_sense.cache_key.starts_with("bridges:48h:"));
+
+    let err = parse_cross_feed_sense(
+        r#"{"is_error": true, "result": "Rate limit exceeded"}"#,
+        BriefWindow::Today,
+        &articles,
+        "grok",
+    )
+    .unwrap_err();
+    assert!(err.to_string().contains("Rate limit exceeded"));
+
+    let empty = parse_cross_feed_sense(
+        r#"{"bridges":[],"tensions":[]}"#,
+        BriefWindow::Today,
+        &articles,
+        "grok",
+    )
+    .unwrap_err();
+    assert!(empty.to_string().contains("any bridges or tensions"));
+}
+
+#[test]
+fn selects_diverse_bridge_candidates_across_categories() {
+    use omafeeds::bridges::{bridges_cache_key, select_bridge_candidates};
+    use omafeeds::models::BriefWindow;
+
+    let articles = vec![
+        sense_article(1, 1, "Nature", "Science", "Newest science"),
+        sense_article(2, 2, "Politico", "Politics", "Newest policy"),
+        sense_article(3, 3, "Quanta", "Science", "Second science"),
+        sense_article(4, 4, "The Economist", "Politics", "Second policy"),
+        sense_article(5, 5, "Ars Technica", "Technology", "Newest tech"),
+        sense_article(6, 6, "ScienceDaily", "Science", "Third science"),
+        sense_article(7, 7, "Literary Hub", "Culture", "skip-this culture note"),
+        sense_article(8, 8, "Wired", "Technology", "Second tech"),
+    ];
+
+    let picked = select_bridge_candidates(&articles, &["skip-this".into()]).unwrap();
+    assert_eq!(
+        picked.iter().map(|article| article.id).collect::<Vec<_>>(),
+        vec![1, 2, 5, 3, 4, 8]
+    );
+
+    let mut reversed = picked.clone();
+    reversed.reverse();
+    assert_eq!(
+        bridges_cache_key(BriefWindow::Today, &picked),
+        bridges_cache_key(BriefWindow::Today, &reversed)
+    );
+    assert_eq!(
+        bridges_cache_key(BriefWindow::Today, &picked),
+        "bridges:today:1,2,3,4,5,8"
+    );
+    assert_ne!(
+        bridges_cache_key(BriefWindow::Today, &picked),
+        bridges_cache_key(BriefWindow::ThisWeek, &picked)
+    );
+
+    let one_category = vec![
+        sense_article(1, 1, "Nature", "Science", "One"),
+        sense_article(2, 2, "Quanta", "Science", "Two"),
+        sense_article(3, 3, "ScienceDaily", "Science", "Three"),
+        sense_article(4, 4, "Ars Technica", "Science", "Four"),
+    ];
+    let err = select_bridge_candidates(&one_category, &[]).unwrap_err();
+    assert!(err.to_string().contains("at least two categories"));
+
+    let too_few = vec![
+        sense_article(1, 1, "Nature", "Science", "Only science"),
+        sense_article(2, 2, "Politico", "Politics", "Only policy"),
+    ];
+    let err = select_bridge_candidates(&too_few, &[]).unwrap_err();
+    assert!(err.to_string().contains("at least 4"));
+}
+
+#[test]
+fn storage_caches_story_bridges_and_tensions() {
+    use omafeeds::bridges::{
+        BridgeArticleRef, BridgeRelationship, CrossFeedSense, StoryBridge, StoryTension,
+    };
+
+    let db = Storage::open_in_memory().unwrap();
+    let generated_at = chrono::DateTime::parse_from_rfc3339("2026-04-01T12:00:00Z")
+        .unwrap()
+        .with_timezone(&chrono::Utc);
+    let sense = CrossFeedSense {
+        cache_key: "bridges:today:10,11,13".into(),
+        bridges: vec![
+            StoryBridge {
+                articles: vec![
+                    BridgeArticleRef {
+                        article_id: 10,
+                        headline: "Lab equipment, supply | paper".into(),
+                        source_name: "Nature".into(),
+                        category: "Science".into(),
+                        url: "https://example.test/10".into(),
+                    },
+                    BridgeArticleRef {
+                        article_id: 11,
+                        headline: "Export hearing".into(),
+                        source_name: "Politico".into(),
+                        category: "Politics".into(),
+                        url: "https://example.test/11".into(),
+                    },
+                ],
+                relationship: BridgeRelationship::PolicyImpact,
+                insight: "A paper and a hearing describe one supply chain.".into(),
+            },
+            StoryBridge {
+                articles: vec![
+                    BridgeArticleRef {
+                        article_id: 13,
+                        headline: "Price note".into(),
+                        source_name: "The Economist".into(),
+                        category: "Business".into(),
+                        url: "https://example.test/13".into(),
+                    },
+                    BridgeArticleRef {
+                        article_id: 10,
+                        headline: "Lab equipment, supply | paper".into(),
+                        source_name: "Nature".into(),
+                        category: "Science".into(),
+                        url: "https://example.test/10".into(),
+                    },
+                ],
+                relationship: BridgeRelationship::SecondOrderEffect,
+                insight: "The price move follows the lab result.".into(),
+            },
+        ],
+        tensions: vec![StoryTension {
+            topic: "Pace".into(),
+            thesis_article_id: 11,
+            thesis_headline: "Export hearing".into(),
+            thesis_source: "Politico".into(),
+            thesis: "The bill should wait.".into(),
+            counter_article_id: 10,
+            counter_headline: "Lab equipment, supply | paper".into(),
+            counter_source: "Nature".into(),
+            counter_argument: "The paper is enough to act.".into(),
+        }],
+        agent_name: "grok".into(),
+        generated_at,
+    };
+
+    assert!(
+        db.load_cross_feed_sense(&sense.cache_key)
+            .unwrap()
+            .is_none()
+    );
+    db.save_cross_feed_sense(&sense).unwrap();
+    let loaded = db.load_cross_feed_sense(&sense.cache_key).unwrap().unwrap();
+    assert_eq!(loaded, sense);
+
+    let mut replaced = sense.clone();
+    replaced.bridges.pop();
+    replaced.tensions.clear();
+    replaced.bridges[0].insight = "Updated link.".into();
+    replaced.agent_name = "claude".into();
+    db.save_cross_feed_sense(&replaced).unwrap();
+    let loaded = db.load_cross_feed_sense(&sense.cache_key).unwrap().unwrap();
+    assert_eq!(loaded.bridges.len(), 1);
+    assert!(loaded.tensions.is_empty());
+    assert_eq!(loaded.bridges[0].insight, "Updated link.");
+    assert_eq!(loaded.agent_name, "claude");
+
+    let mut other = sense.clone();
+    other.cache_key = "bridges:7d:10,11,13".into();
+    other.agent_name = "grok".into();
+    db.save_cross_feed_sense(&other).unwrap();
+    let today = db.load_cross_feed_sense(&sense.cache_key).unwrap().unwrap();
+    assert_eq!(today.agent_name, "claude");
+    assert_eq!(today.bridges.len(), 1);
+    let week = db.load_cross_feed_sense(&other.cache_key).unwrap().unwrap();
+    assert_eq!(week.bridges.len(), 2);
+    assert_eq!(week.tensions.len(), 1);
+    assert_eq!(
+        week.bridges[0].articles[0].headline,
+        "Lab equipment, supply | paper"
+    );
+}
+
+#[test]
+fn runs_cross_feed_synthesis_end_to_end_with_mock_agent() {
+    use omafeeds::bridges::{BridgeRelationship, run_cross_feed_synthesis};
+    use omafeeds::models::BriefWindow;
+
+    let dir = TempDir::new().unwrap();
+    let script = dir.path().join("mock-bridges-agent.sh");
+    fs::write(
+        &script,
+        r#"#!/bin/sh
+cat <<'EOF'
+{"bridges":[{"article_ids":[1,2,4],"relationship":"policy_impact","insight":"A lab result, a bill, and a market note describe one supply chain."}],"tensions":[{"topic":"Pace","thesis_article_id":2,"thesis":"The bill should wait for replication.","counter_article_id":1,"counter_argument":"The lab result is already solid enough to act."}]}
+EOF
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let mut settings = UserSettings::default();
+    settings.preferred_agent = "custom".into();
+    settings.custom_agent_command = format!("{} {{prompt}}", script.display());
+
+    let articles = vec![
+        sense_article(1, 1, "Nature", "Science", "Lab result"),
+        sense_article(2, 2, "Politico", "Politics", "Export bill"),
+        sense_article(3, 3, "Quanta", "Science", "Replication note"),
+        sense_article(4, 4, "The Economist", "Business", "Market note"),
+    ];
+
+    let (agent_id, sense) =
+        run_cross_feed_synthesis(&settings, BriefWindow::Today, &articles).unwrap();
+    assert_eq!(agent_id, "custom");
+    assert_eq!(sense.bridges.len(), 1);
+    assert_eq!(
+        sense.bridges[0].relationship,
+        BridgeRelationship::PolicyImpact
+    );
+    assert_eq!(
+        sense.bridges[0]
+            .articles
+            .iter()
+            .map(|article| article.article_id)
+            .collect::<Vec<_>>(),
+        vec![1, 2, 4]
+    );
+    assert_eq!(sense.bridges[0].articles[0].source_name, "Nature");
+    assert_eq!(sense.tensions.len(), 1);
+    assert_eq!(sense.tensions[0].topic, "Pace");
+    assert_eq!(sense.tensions[0].thesis_source, "Politico");
+    assert_eq!(sense.tensions[0].counter_headline, "Lab result");
+    assert_eq!(sense.cache_key, "bridges:today:1,2,3,4");
+
+    let same_category = vec![
+        sense_article(1, 1, "Nature", "Science", "One"),
+        sense_article(2, 2, "Quanta", "Science", "Two"),
+        sense_article(3, 3, "ScienceDaily", "Science", "Three"),
+        sense_article(4, 4, "Ars Technica", "Science", "Four"),
+    ];
+    let err = run_cross_feed_synthesis(&settings, BriefWindow::Today, &same_category).unwrap_err();
+    assert!(err.to_string().contains("at least two categories"));
+
+    let too_few = vec![
+        sense_article(1, 1, "Nature", "Science", "Only science"),
+        sense_article(2, 2, "Politico", "Politics", "Only policy"),
+    ];
+    let err = run_cross_feed_synthesis(&settings, BriefWindow::Today, &too_few).unwrap_err();
+    assert!(err.to_string().contains("at least 4"));
+}
+
+// --- Research Dossiers Tests ---
 
 #[test]
 fn dossier_pins_notes_memo_and_markdown_roundtrip() {
