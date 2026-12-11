@@ -181,7 +181,7 @@ impl OmafeedsApp {
 
     fn render_settings_modal(
         &self,
-        _window: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let t = self.theme.clone();
@@ -228,17 +228,25 @@ impl OmafeedsApp {
             SettingsTab::Appearance => self.render_settings_appearance_tab().into_any_element(),
         };
 
-        let dialog_width = if self.settings_tab == SettingsTab::Health {
-            px(820.0)
+        let vp = window.viewport_size();
+        let max_w = (f32::from(vp.width) - 48.0).max(360.0);
+        let max_h = (f32::from(vp.height) - 48.0).max(360.0);
+        let target_w: f32 = if self.settings_tab == SettingsTab::Health {
+            860.0
         } else {
-            px(720.0)
+            780.0
         };
+        let dialog_width = px(target_w.min(max_w));
+        let dialog_height = px(660.0_f32.min(max_h));
 
         div()
             .id("settings-dialog")
             .on_click(|_, _, cx| cx.stop_propagation())
             .w(dialog_width)
-            .max_h(px(620.0))
+            .h(dialog_height)
+            .max_w_full()
+            .max_h_full()
+            .overflow_hidden()
             .p_6()
             .rounded(t.radius())
             .bg(t.bg)
@@ -251,6 +259,7 @@ impl OmafeedsApp {
             .child(
                 div()
                     .flex()
+                    .flex_shrink_0()
                     .items_center()
                     .justify_between()
                     .child(
@@ -278,6 +287,8 @@ impl OmafeedsApp {
             .child(
                 div()
                     .flex()
+                    .flex_wrap()
+                    .flex_shrink_0()
                     .gap_1p5()
                     .pb_2()
                     .border_b_1()
@@ -295,8 +306,10 @@ impl OmafeedsApp {
                     .id("settings-body-scroll")
                     .flex_1()
                     .min_h(px(0.0))
+                    .min_w(px(0.0))
                     .overflow_y_scroll()
                     .track_scroll(&self.settings_scroll)
+                    .pr_1()
                     .child(body),
             )
     }
