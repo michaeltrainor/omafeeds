@@ -17,7 +17,7 @@
 ---
 
 <p align="center">
-  <img src="docs/screenshot.png" alt="Omafeeds Desktop Screenshot" width="100%" />
+  <img src="docs/omafeeds-screenshot.png" alt="Omafeeds Desktop Screenshot" width="100%" />
 </p>
 
 ## Highlights
