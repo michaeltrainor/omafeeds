@@ -148,6 +148,41 @@ pub enum ActiveModal {
     CompareCoverage,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum DiscoverLens {
+    #[default]
+    Newsstand,
+    Featured,
+    Popular,
+    YouTube,
+    Publications,
+    Newsletters,
+}
+
+impl DiscoverLens {
+    pub fn all() -> [Self; 6] {
+        [
+            Self::Newsstand,
+            Self::Featured,
+            Self::Popular,
+            Self::YouTube,
+            Self::Publications,
+            Self::Newsletters,
+        ]
+    }
+
+    pub fn label(&self) -> &'static str {
+        match self {
+            Self::Newsstand => "✦ Newsstand",
+            Self::Featured => "★ Featured",
+            Self::Popular => "▲ Most Popular",
+            Self::YouTube => "▶ YouTube Creators",
+            Self::Publications => "Publications",
+            Self::Newsletters => "Newsletters & Blogs",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SettingsTab {
     Agents,
@@ -184,6 +219,8 @@ pub struct OmafeedsApp {
     pub catalog_entries: Vec<CatalogEntry>,
     pub catalog_categories: Vec<(String, usize)>,
     pub selected_catalog_category: String,
+    pub discover_lens: DiscoverLens,
+    pub youtube_no_shorts: bool,
     pub agent_search_results: Vec<CatalogEntry>,
     pub discover_busy: Option<String>,
 
@@ -548,6 +585,8 @@ impl OmafeedsApp {
             catalog_entries: Vec::new(),
             catalog_categories: Vec::new(),
             selected_catalog_category: "All".into(),
+            discover_lens: DiscoverLens::Newsstand,
+            youtube_no_shorts: false,
             agent_search_results: Vec::new(),
             discover_busy: None,
             ai_busy: None,
@@ -1992,7 +2031,12 @@ impl OmafeedsApp {
         .detach();
     }
 
-    pub fn subscribe_catalog_entry(&mut self, entry: CatalogEntry, cx: &mut Context<Self>) {
+    pub fn subscribe_catalog_entry(&mut self, mut entry: CatalogEntry, cx: &mut Context<Self>) {
+        if self.youtube_no_shorts
+            && let Some(no_shorts) = crate::catalog::youtube_shorts_free_url(&entry.url)
+        {
+            entry.url = no_shorts;
+        }
         let storage = self.storage.clone();
         self.status_message = Some(format!("Subscribing to {}…", entry.title));
         cx.notify();
@@ -2812,6 +2856,139 @@ impl OmafeedsApp {
                     "Populated {total_cats} catalog categories · {total_added} new feeds added"
                 ));
                 app.reload_catalog(cx);
+            });
+        })
+        .detach();
+    }
+
+    pub fn sync_subscriptions_to_catalog(&mut self, cx: &mut Context<Self>) {
+        let added = self
+            .storage
+            .lock()
+            .ok()
+            .and_then(|db| db.sync_subscriptions_into_catalog().ok())
+            .unwrap_or(0);
+        self.reload_catalog(cx);
+        self.status_message = Some(if added > 0 {
+            format!("Synced your subscriptions into the catalog (+{added} new)")
+        } else {
+            "All of your current subscriptions are already in the catalog".into()
+        });
+        cx.notify();
+    }
+
+    pub fn subscribe_starter_pack(&mut self, pack_id: String, cx: &mut Context<Self>) {
+        let Some(pack) = crate::catalog::starter_packs()
+            .into_iter()
+            .find(|p| p.id == pack_id)
+        else {
+            return;
+        };
+        let pack_title = pack.title.to_string();
+        let no_shorts = self.youtube_no_shorts;
+        let all_curated = crate::catalog::curated_catalog();
+        let mut entries: Vec<CatalogEntry> = Vec::new();
+        for url in pack.feed_urls {
+            let norm = url.trim_end_matches('/').to_lowercase();
+            let alt_norm = crate::catalog::youtube_shorts_free_url(url)
+                .map(|u| u.trim_end_matches('/').to_lowercase());
+            if self.subscribed_urls.contains(&norm)
+                || alt_norm
+                    .as_ref()
+                    .is_some_and(|a| self.subscribed_urls.contains(a))
+            {
+                continue;
+            }
+            if let Some(mut entry) = all_curated
+                .iter()
+                .find(|e| e.url.trim_end_matches('/').eq_ignore_ascii_case(url.trim_end_matches('/')))
+                .cloned()
+            {
+                if no_shorts
+                    && let Some(clean) = crate::catalog::youtube_shorts_free_url(&entry.url)
+                {
+                    entry.url = clean;
+                }
+                entries.push(entry);
+            }
+        }
+
+        if entries.is_empty() {
+            self.status_message = Some(format!("Already following every source in \"{pack_title}\""));
+            cx.notify();
+            return;
+        }
+
+        let total = entries.len();
+        self.status_message = Some(format!("Following \"{pack_title}\" ({total} sources)…"));
+        cx.notify();
+
+        let storage = self.storage.clone();
+        cx.spawn(async move |this, cx| {
+            let summary = cx
+                .background_executor()
+                .spawn(async move {
+                    let mut subscribed = 0usize;
+                    let mut new_articles = 0usize;
+                    for entry in entries {
+                        let fetched = discover_and_fetch_feed(&entry.url);
+                        if let Ok(db) = storage.lock() {
+                            match fetched {
+                                Ok(f) => {
+                                    if let Ok(id) = db.add_feed(
+                                        if entry.title.is_empty() {
+                                            &f.title
+                                        } else {
+                                            &entry.title
+                                        },
+                                        &f.url,
+                                        if f.site_url.is_empty() {
+                                            &entry.site_url
+                                        } else {
+                                            &f.site_url
+                                        },
+                                        &entry.category,
+                                        if f.description.is_empty() {
+                                            &entry.description
+                                        } else {
+                                            &f.description
+                                        },
+                                        f.icon_url.as_deref(),
+                                    ) {
+                                        subscribed += 1;
+                                        if let Ok(n) = db.upsert_articles(id, &f.articles) {
+                                            new_articles += n;
+                                        }
+                                    }
+                                }
+                                Err(_) => {
+                                    if db
+                                        .add_feed(
+                                            &entry.title,
+                                            &entry.url,
+                                            &entry.site_url,
+                                            &entry.category,
+                                            &entry.description,
+                                            None,
+                                        )
+                                        .is_ok()
+                                    {
+                                        subscribed += 1;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    (subscribed, new_articles)
+                })
+                .await;
+
+            let _ = this.update(cx, |app, cx| {
+                app.status_message = Some(format!(
+                    "Followed \"{pack_title}\": {}/{} sources added · {} articles fetched",
+                    summary.0, total, summary.1
+                ));
+                app.reload_all_from_db(cx);
             });
         })
         .detach();

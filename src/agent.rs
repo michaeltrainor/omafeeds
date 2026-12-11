@@ -1215,6 +1215,13 @@ pub fn parse_suggested_feeds_json(
         } else {
             item.category.trim().to_string()
         };
+        let tags: Vec<String> = item
+            .tags
+            .into_iter()
+            .map(|t| t.trim().to_lowercase())
+            .filter(|t| !t.is_empty())
+            .collect();
+        let source_kind = crate::models::CatalogSourceKind::infer_from_url(&url, &tags);
         out.push(CatalogEntry {
             id: 0,
             title,
@@ -1222,14 +1229,12 @@ pub fn parse_suggested_feeds_json(
             site_url: item.site_url.trim().to_string(),
             category,
             description: item.description.trim().to_string(),
-            tags: item
-                .tags
-                .into_iter()
-                .map(|t| t.trim().to_lowercase())
-                .filter(|t| !t.is_empty())
-                .collect(),
+            tags,
             source: format!("agent:{agent_id}"),
             verified: false,
+            source_kind,
+            featured: false,
+            popularity: 62,
         });
     }
     Ok(out)

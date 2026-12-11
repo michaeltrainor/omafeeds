@@ -1079,6 +1079,9 @@ fn command_palette_builder_prefix_filters_and_dedup() {
             tags: vec!["rust".into()],
             source: "curated".into(),
             verified: true,
+            source_kind: omafeeds::models::CatalogSourceKind::Publication,
+            featured: true,
+            popularity: 92,
         },
         CatalogEntry {
             id: 101,
@@ -1090,6 +1093,9 @@ fn command_palette_builder_prefix_filters_and_dedup() {
             tags: vec!["science".into(), "physics".into()],
             source: "curated".into(),
             verified: true,
+            source_kind: omafeeds::models::CatalogSourceKind::Publication,
+            featured: true,
+            popularity: 90,
         },
     ];
 
@@ -3195,6 +3201,9 @@ fn context_menu_builders_and_viewport_clamping() {
         tags: vec!["rust".into()],
         source: "builtin".into(),
         verified: true,
+        source_kind: omafeeds::models::CatalogSourceKind::Community,
+        featured: true,
+        popularity: 94,
     };
     let subbed_entries = build_context_menu_entries(&ContextMenuTarget::CatalogFeed {
         entry: cat_feed,
@@ -5115,4 +5124,98 @@ fn delete_feed_removes_concept_and_fts_rows() {
     assert!(db.get_article_by_id(id).unwrap().is_none());
     assert!(db.list_article_concepts(id).unwrap().is_empty());
     assert!(!db.search_fts("Hyprland").unwrap().contains(&id));
+}
+
+// --- Omafeeds Newsstand Catalog Tests ---
+
+#[test]
+fn newsstand_starter_packs_youtube_creators_and_shorts_free_conversion() {
+    use omafeeds::catalog::{curated_catalog, starter_packs, youtube_shorts_free_url};
+    use omafeeds::models::CatalogSourceKind;
+
+    let catalog = curated_catalog();
+    assert!(catalog.len() >= 200, "catalog should have 200+ curated sources");
+
+    // Verify YouTube creators are present and classified accurately.
+    let yt_count = catalog
+        .iter()
+        .filter(|e| e.source_kind == CatalogSourceKind::YouTube)
+        .count();
+    assert!(yt_count >= 20, "expected >= 20 curated YouTube creators, got {yt_count}");
+
+    // Verify Shorts-free UULF URL conversion.
+    let converted = youtube_shorts_free_url(
+        "https://www.youtube.com/feeds/videos.xml?channel_id=UCHnyfMqiRRG1u-2MsSQLbXA",
+    );
+    assert_eq!(
+        converted.as_deref(),
+        Some("https://www.youtube.com/feeds/videos.xml?playlist_id=UULFHnyfMqiRRG1u-2MsSQLbXA")
+    );
+    assert_eq!(youtube_shorts_free_url("https://example.com/rss"), None);
+
+    // Every Starter Pack feed URL must exist in the curated catalog.
+    let packs = starter_packs();
+    assert!(packs.len() >= 7);
+    for pack in &packs {
+        assert!(!pack.feed_urls.is_empty());
+        for url in pack.feed_urls {
+            assert!(
+                catalog
+                    .iter()
+                    .any(|e| e.url.trim_end_matches('/').eq_ignore_ascii_case(url.trim_end_matches('/'))),
+                "starter pack '{}' references missing catalog URL: {}",
+                pack.id,
+                url
+            );
+        }
+    }
+}
+
+#[test]
+fn catalog_junk_filter_and_subscription_sync_preserve_curated_metadata() {
+    use omafeeds::catalog::{is_junk_feed_url, normalize_subscription_category, parse_opml_catalog_entries};
+
+    assert!(is_junk_feed_url("https://screenrant.com/feed/", "ScreenRant"));
+    assert!(is_junk_feed_url("http://localhost:8080/rss", "Local"));
+    assert!(!is_junk_feed_url("https://80.lv/feed/", "80 Level"));
+
+    let opml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<opml version="2.0"><body>
+  <outline text="ScreenRant" xmlUrl="https://screenrant.com/feed/" />
+  <outline text="80 Level" xmlUrl="https://80.lv/feed/" htmlUrl="https://80.lv" />
+</body></opml>"#;
+    let parsed = parse_opml_catalog_entries(opml, "3D, Blender & Animation", &["3d"], "test");
+    assert_eq!(parsed.len(), 1);
+    assert_eq!(parsed[0].title, "80 Level");
+
+    assert_eq!(
+        normalize_subscription_category("Art and Animation"),
+        "3D, Blender & Animation"
+    );
+    assert_eq!(
+        normalize_subscription_category("Development and Coding"),
+        "Programming & Software"
+    );
+
+    let dir = tempfile::tempdir().unwrap();
+    let db = Storage::open_at(&dir.path().join("newsstand.db")).unwrap();
+    db.seed_defaults_if_first_run().unwrap();
+    db.add_feed(
+        "My Custom Indie Blog",
+        "https://custom-indie.example.org/rss.xml",
+        "https://custom-indie.example.org",
+        "Art and Animation",
+        "Custom 3D shader experiments",
+        None,
+    )
+    .unwrap();
+    let added = db.sync_subscriptions_into_catalog().unwrap();
+    assert_eq!(added, 1);
+
+    let hits = db
+        .list_catalog(Some("3D, Blender & Animation"), "Custom Indie")
+        .unwrap();
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0].source, "subscribed");
+    assert_eq!(hits[0].popularity, 78);
 }
