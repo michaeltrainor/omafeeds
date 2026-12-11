@@ -2,7 +2,7 @@ use gpui::{Context, ObjectFit, Window, div, img, prelude::*, px};
 
 use crate::feeds::parse_content_blocks;
 use crate::models::{
-    AiActionKind, BriefScope, BriefStory, BriefWindow, ContentBlock, DailyBriefEdition,
+    AiActionKind, BriefScope, BriefStory, BriefWindow, ContentBlock, DailyBriefEdition, NavTarget,
     PresentationMode, VideoProvider,
 };
 use crate::readability::is_likely_truncated_teaser;
@@ -269,6 +269,27 @@ impl OmafeedsApp {
                             .flex()
                             .items_center()
                             .gap_1p5()
+                            .when(self.return_to_briefing, |el| {
+                                el.child(
+                                    div()
+                                        .id("reader-back-to-brief")
+                                        .cursor_pointer()
+                                        .px_2p5()
+                                        .py_1()
+                                        .rounded(t.small_radius())
+                                        .bg(t.accent_soft)
+                                        .border_1()
+                                        .border_color(t.accent.opacity(0.4))
+                                        .text_xs()
+                                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                                        .text_color(t.accent)
+                                        .hover(|s| s.opacity(0.88))
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.select_nav(NavTarget::AiBriefing, cx);
+                                        }))
+                                        .child("← Daily Brief"),
+                                )
+                            })
                             .child(
                                 div()
                                     .id("reader-toggle-read")
