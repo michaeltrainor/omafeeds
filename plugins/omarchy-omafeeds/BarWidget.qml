@@ -182,8 +182,8 @@ Panel {
     anchors.fill: parent
     bar: root.bar
     text: root.barBadgeLabel
-    active: root.effectiveBreaking
-    dimmed: root.unreadCount === 0 && !root.effectiveBreaking
+    active: false
+    dimmed: false
     tooltipText: root.safeTooltip
 
     onPressed: function(mouseButton) {
