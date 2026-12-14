@@ -691,8 +691,8 @@ impl OmafeedsApp {
             app.open_article_deep_link(article_id, window, cx);
         }
 
-        // Fetch starter feeds automatically on first launch or if database has no articles yet.
-        if first_run || app.counts.all == 0 {
+        // Fetch feeds automatically on first launch, when empty, or when feeds are stale.
+        if first_run || app.counts.all == 0 || app.feeds_are_stale() {
             app.refresh_all_feeds(cx);
         } else {
             app.maybe_auto_refresh_briefing(cx);
@@ -2190,6 +2190,21 @@ impl OmafeedsApp {
         .detach();
     }
 
+    pub fn feeds_are_stale(&self) -> bool {
+        if self.feeds.is_empty() {
+            return false;
+        }
+        let max_age_mins = i64::from(self.settings.refresh_interval_minutes.max(10));
+        let newest_fetch = self.feeds.iter().filter_map(|f| f.last_fetched_at).max();
+        match newest_fetch {
+            None => true,
+            Some(ts) => {
+                chrono::Utc::now().signed_duration_since(ts)
+                    >= chrono::Duration::minutes(max_age_mins)
+            }
+        }
+    }
+
     pub fn should_auto_refresh_briefing(&self) -> bool {
         if self.digest_busy
             || self.counts.all == 0
@@ -2297,6 +2312,12 @@ impl OmafeedsApp {
         };
 
         if articles.is_empty() {
+            if !self.refreshing && self.feeds_are_stale() {
+                self.status_message =
+                    Some("Syncing stale feeds before generating Daily Brief…".into());
+                self.refresh_all_feeds(cx);
+                return;
+            }
             self.error_message = Some(format!(
                 "No articles in \"{}\" from {}. Try a wider time window (48h / 7d) or refresh feeds.",
                 scope.label(),
