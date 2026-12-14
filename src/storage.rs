@@ -29,12 +29,6 @@ pub struct Storage {
 }
 
 impl Storage {
-    pub(crate) fn conn(&self) -> &Connection {
-        &self.conn
-    }
-}
-
-impl Storage {
     pub fn default_db_path() -> PathBuf {
         dirs::data_local_dir()
             .unwrap_or_else(|| PathBuf::from("."))
@@ -760,10 +754,8 @@ impl Storage {
         match nav {
             NavTarget::AllArticles
             | NavTarget::AiBriefing
-            | NavTarget::Constellations
             | NavTarget::Storylines
-            | NavTarget::Discover
-            | NavTarget::Dossiers => {}
+            | NavTarget::Discover => {}
             NavTarget::Unread => {
                 sql.push_str(" AND a.is_read = 0");
             }
@@ -1233,7 +1225,6 @@ impl Storage {
                 "UPDATE articles SET is_read = 1 WHERE is_read = 0 AND is_read_later = 1",
                 [],
             )?,
-            NavTarget::Dossiers => 0,
             _ => self
                 .conn
                 .execute("UPDATE articles SET is_read = 1 WHERE is_read = 0", [])?,
