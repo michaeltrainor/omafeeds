@@ -403,11 +403,61 @@ pub fn query_bar_plugin_status_in(plugins_dir: &Path) -> BarPluginStatus {
     }
 }
 
-/// Queries both filesystem state and `omarchy plugin list --json` status.
+fn resolve_omarchy_bin() -> PathBuf {
+    let fallback = PathBuf::from("/usr/share/omarchy/bin/omarchy");
+    if let Ok(path_var) = std::env::var("PATH") {
+        for dir in std::env::split_paths(&path_var) {
+            let candidate = dir.join("omarchy");
+            if candidate.is_file() {
+                return candidate;
+            }
+        }
+    }
+    if fallback.is_file() {
+        return fallback;
+    }
+    PathBuf::from("omarchy")
+}
+
+fn omarchy_shell_json_path() -> PathBuf {
+    if let Ok(xdg) = std::env::var("XDG_CONFIG_HOME")
+        && !xdg.trim().is_empty()
+    {
+        return PathBuf::from(xdg).join("omarchy").join("shell.json");
+    }
+    dirs::config_dir()
+        .unwrap_or_else(|| PathBuf::from("."))
+        .join("omarchy")
+        .join("shell.json")
+}
+
+/// Returns `true` if `plugin_id` is placed in any section of `shell.json`'s `bar.layout`.
+pub fn is_plugin_in_shell_layout(shell_json: &str, plugin_id: &str) -> bool {
+    let Ok(val) = serde_json::from_str::<serde_json::Value>(shell_json) else {
+        return false;
+    };
+    let Some(layout) = val
+        .get("bar")
+        .and_then(|b| b.get("layout"))
+        .and_then(|l| l.as_object())
+    else {
+        return false;
+    };
+    layout.values().any(|section| {
+        section.as_array().is_some_and(|items| {
+            items
+                .iter()
+                .any(|item| item.get("id").and_then(|id| id.as_str()) == Some(plugin_id))
+        })
+    })
+}
+
+/// Queries filesystem state, `omarchy plugin list --json`, and `~/.config/omarchy/shell.json`.
 pub fn query_bar_plugin_status() -> BarPluginStatus {
     let mut status = query_bar_plugin_status_in(&omarchy_plugins_dir());
+    let omarchy_bin = resolve_omarchy_bin();
 
-    if let Ok(output) = Command::new("omarchy")
+    if let Ok(output) = Command::new(&omarchy_bin)
         .args(["plugin", "list", "--json"])
         .output()
     {
@@ -429,18 +479,26 @@ pub fn query_bar_plugin_status() -> BarPluginStatus {
         }
     }
 
+    if let Ok(shell_raw) = fs::read_to_string(omarchy_shell_json_path())
+        && is_plugin_in_shell_layout(&shell_raw, PLUGIN_ID)
+    {
+        status.active_on_bar = status.enabled;
+    }
+
     status
 }
 
 /// Installs (or updates) the Omarchy top-bar plugin, validates it, and optionally places it on the bar.
 pub fn install_bar_plugin(add_to_bar: bool) -> Result<BarPluginStatus> {
     let target_dir = install_bar_plugin_files(&omarchy_plugins_dir())?;
+    let omarchy_bin = resolve_omarchy_bin();
 
-    if let Ok(out) = Command::new("omarchy")
+    let validate = Command::new(&omarchy_bin)
         .arg("plugin")
         .arg("validate")
         .arg(&target_dir)
-        .output()
+        .output();
+    if let Ok(out) = validate
         && !out.status.success()
     {
         let stderr = String::from_utf8_lossy(&out.stderr);
@@ -448,12 +506,23 @@ pub fn install_bar_plugin(add_to_bar: bool) -> Result<BarPluginStatus> {
     }
 
     if add_to_bar {
-        let _ = Command::new("omarchy")
+        let enable = Command::new(&omarchy_bin)
             .args(["plugin", "enable", PLUGIN_ID])
-            .output();
-        let _ = Command::new("omarchy")
+            .output()
+            .context("running omarchy plugin enable")?;
+        if !enable.status.success() {
+            let err = String::from_utf8_lossy(&enable.stderr);
+            anyhow::bail!("omarchy plugin enable failed: {}", err.trim());
+        }
+
+        let put = Command::new(&omarchy_bin)
             .args(["bar", "put", PLUGIN_ID, "--section", "right"])
-            .output();
+            .output()
+            .context("running omarchy bar put")?;
+        if !put.status.success() {
+            let err = String::from_utf8_lossy(&put.stderr);
+            anyhow::bail!("omarchy bar put failed: {}", err.trim());
+        }
     }
 
     Ok(query_bar_plugin_status())
@@ -461,7 +530,8 @@ pub fn install_bar_plugin(add_to_bar: bool) -> Result<BarPluginStatus> {
 
 /// Disables and uninstalls the Omarchy top-bar plugin.
 pub fn uninstall_bar_plugin() -> Result<BarPluginStatus> {
-    let _ = Command::new("omarchy")
+    let omarchy_bin = resolve_omarchy_bin();
+    let _ = Command::new(&omarchy_bin)
         .args(["plugin", "disable", PLUGIN_ID])
         .output();
     uninstall_bar_plugin_files(&omarchy_plugins_dir())?;
