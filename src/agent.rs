@@ -242,14 +242,16 @@ fn invoke_agent_binary(
     let mut cmd = match agent_id {
         "agy" => {
             let mut c = Command::new(bin);
+            if let Some(schema) = json_schema {
+                c.args(["--output-format", "json", "--json-schema", schema]);
+            } else {
+                c.args(["--output-format", "text"]);
+            }
             c.args([
-                "--print",
-                "--output-format",
-                "text",
                 "--disable-slash-commands",
                 "--print-timeout",
-                "90s",
-                prompt,
+                "120s",
+                &format!("--print={prompt}"),
             ]);
             c
         }

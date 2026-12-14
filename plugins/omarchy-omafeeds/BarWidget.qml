@@ -25,6 +25,7 @@ Panel {
   property bool highlightBreaking: true
   property bool showSummaries: true
   property bool _statusLoadedOnce: false
+  property bool syncing: false
 
   property int selectedIndex: 0
   property bool cursorActive: false
@@ -68,8 +69,9 @@ Panel {
   }
 
   function triggerSync() {
-    if (!root.bar) return
-    root.bar.run("omafeeds sync")
+    if (syncProc.running) return
+    root.syncing = true
+    syncProc.running = true
   }
 
   function moveCursor(dy) {
@@ -156,6 +158,25 @@ Panel {
   Commons.Translations {
     id: strings
     directory: Qt.resolvedUrl("i18n")
+  }
+
+  Component.onCompleted: statusFile.reload()
+
+  Timer {
+    id: statusPollTimer
+    interval: 15000
+    repeat: true
+    running: true
+    onTriggered: statusFile.reload()
+  }
+
+  Process {
+    id: syncProc
+    command: ["omafeeds", "sync"]
+    onExited: function(exitCode) {
+      root.syncing = false
+      statusFile.reload()
+    }
   }
 
   FileView {
@@ -295,9 +316,9 @@ Panel {
               anchors.verticalCenter: parent.verticalCenter
 
               Button {
-                iconText: "\u{F0450}"
-                tooltipText: strings.t("action.sync")
-                foreground: Commons.Color.popups.text
+                iconText: root.syncing ? "\u{F0453}" : "\u{F0450}"
+                tooltipText: root.syncing ? "Syncing feeds…" : strings.t("action.sync")
+                foreground: root.syncing ? Commons.Color.accent : Commons.Color.popups.text
                 horizontalPadding: Style.space(8)
                 verticalPadding: Style.space(5)
                 onClicked: root.triggerSync()
