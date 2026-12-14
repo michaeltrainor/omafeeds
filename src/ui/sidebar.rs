@@ -623,15 +623,6 @@ impl OmafeedsApp {
                                 cx,
                             ))
                             .child(smart_nav_row(
-                                "nav-constellations",
-                                "✧",
-                                "Story Constellations",
-                                None,
-                                false,
-                                NavTarget::Constellations,
-                                cx,
-                            ))
-                            .child(smart_nav_row(
                                 "nav-storylines",
                                 "◈",
                                 "Living Storylines",
@@ -647,15 +638,6 @@ impl OmafeedsApp {
                                 Some(self.catalog_entries.len()),
                                 false,
                                 NavTarget::Discover,
-                                cx,
-                            ))
-                            .child(smart_nav_row(
-                                "nav-dossiers",
-                                "▤",
-                                "Dossiers",
-                                Some(self.dossiers.len()),
-                                false,
-                                NavTarget::Dossiers,
                                 cx,
                             )),
                     )

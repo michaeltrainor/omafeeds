@@ -536,15 +536,6 @@ pub fn build_palette_items(ctx: &PaletteContext<'_>) -> Vec<PaletteItem> {
             NavTarget::AiBriefing,
         ),
         (
-            "nav-constellations",
-            "Go to Story Constellations",
-            "Interactive visual relationship map across top stories",
-            "constellations graph map relationships visual network",
-            Some("G C"),
-            None,
-            NavTarget::Constellations,
-        ),
-        (
             "nav-all",
             "Go to All Articles",
             "Every article across subscribed feeds",
@@ -588,15 +579,6 @@ pub fn build_palette_items(ctx: &PaletteContext<'_>) -> Vec<PaletteItem> {
             Some("G D"),
             (!ctx.catalog.is_empty()).then(|| format!("{}", ctx.catalog.len())),
             NavTarget::Discover,
-        ),
-        (
-            "nav-dossiers",
-            "Go to Dossiers",
-            "Pin articles, notes, synthesis memos, and Markdown export",
-            "dossier research notes pins synthesize export",
-            Some("G O"),
-            None,
-            NavTarget::Dossiers,
         ),
     ];
     for (id, title, subtitle, keywords, shortcut, badge, target) in smart_views {

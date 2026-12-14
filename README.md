@@ -11,7 +11,7 @@
 
 <p align="center">
   <strong>More than an RSS reader — a native, 120fps GPU-accelerated sense-making newsroom crafted on <a href="https://omarchy.org">Omarchy Linux</a>.</strong><br/>
-  Connect the dots across your feeds with interactive Story Constellations, Cross-Feed Bridges, Living Storylines, Personal Research Dossiers, a sub-5ms Local Knowledge Graph, and a deduplicated AI Daily Front Page.
+  Connect the dots across your feeds with Cross-Feed Bridges, Living Storylines, a sub-5ms Local Knowledge Graph, Omafeeds Newsstand Starter Packs & YouTube Creators, and a deduplicated AI Daily Front Page.
 </p>
 
 ---
@@ -24,11 +24,10 @@
 
 Omafeeds goes beyond chronological post lists by surfacing hidden relationships across news, technical blogs, and essays:
 
-- **Story Constellations (`G` then `C`):** A 120fps GPU-rendered interactive visual map of your current news cycle. Articles are laid out deterministically by category sector and connected by typed Bézier edges (**Triggers**, **Explains**, **Contradicts**, **BuildsOn**). Hover or click any edge to inspect *why* two stories connect, filter by time window, category, domain, or edge type, and double-click any node to jump straight into the Reader.
 - **Cross-Feed Bridges & Two-Angles Tension Radar:** Click **`✦ Find Connections`** on the Omafeeds Daily front page to uncover **Hidden Connections** (non-obvious links bridging separate categories like policy → engineering → markets) and **Two-Angles Tension Radar** cards pairing competing theses and counter-arguments side by side — cached locally in SQLite.
 - **Living Storylines (`G` then `L`):** Automatically threads multi-day and multi-week developments into longitudinal timelines across **News → Tech → Essay** stages. Pin key threads to your sidebar and see a highlighted **"What changed since last week"** delta card every time the storyline updates.
-- **Personal Research Dossiers (`G` then `O`):** Pin articles from the Reader toolbar or right-click menu into named research folders, add per-article annotations and workspace notes, synthesize a cited **AI Research Memo**, and export clean **Markdown** reports.
 - **Local Knowledge Graph & FTS5 (Zero-Token, <5ms):** Every ingested article is indexed locally into SQLite FTS5 (`articles_fts`) and an automatic concept graph (`article_concepts`). Open any story in the Reader to see a zero-token **"Related in Archive"** strip prioritized for cross-feed and cross-category discoveries.
+- **Omafeeds Newsstand & YouTube Creators (`G` then `D`):** Browse curated **Starter Packs** with one-click follow, a **YouTube Creator Spotlight** (with optional Shorts-free `UULF` feeds), segmented lenses (*Newsstand*, *Featured*, *Most Popular*, *YouTube*, *Publications*, *Newsletters*), and visual Topic Hubs across 30+ categories with automatic SEO/content-mill filtering.
 
 ## AI Newsroom & Reading Experience
 
@@ -69,10 +68,9 @@ Omafeeds goes beyond chronological post lists by surfacing hidden relationships 
 | `/` or `Ctrl + F` | Focus search |
 | `A` | Subscribe to new feed (with URL autodiscovery) |
 | `G` then `A` / `U` / `S` | Go to All / Unread / Starred |
-| `G` then `D` / `B` / `C` | Go to Discover / Omafeeds Daily / Story Constellations |
-| `G` then `L` / `O` | Go to Living Storylines / Research Dossiers |
+| `G` then `D` / `B` / `L` | Go to Discover Newsstand / Omafeeds Daily / Living Storylines |
 | `Alt + ←` / `→` or Mouse Back/Fwd | Navigate history back / forward |
-| Right-Click | Context menu (feeds, stories, Pin to Dossier, reader) |
+| Right-Click | Context menu (feeds, stories, reader) |
 | Middle-Click | Open original link in browser |
 | `,` | Open Settings |
 | `?` / `Esc` | Toggle shortcuts overlay / close overlay |
