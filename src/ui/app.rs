@@ -34,6 +34,7 @@ use crate::signals::{
     add_rule, dispatch_watchlist_notifications, matched_watchlist_topics, remove_rule,
 };
 use crate::readability::{fetch_full_article, is_likely_truncated_teaser};
+use crate::research::{ProjectDraft, ProjectEdge, ResearchProject, ResearchRecord, ResearchSubject};
 use crate::storage::Storage;
 use crate::storylines::{DEFAULT_STORYLINES_WINDOW_DAYS, Storyline};
 use crate::theme::{OmarchyTheme, spawn_theme_watcher};
@@ -73,6 +74,7 @@ actions!(
         GoDiscover,
         GoBriefing,
         GoStorylines,
+        GoResearch,
         NavigateBack,
         NavigateForward,
         AiSummarizeCurrent,
@@ -129,6 +131,7 @@ pub fn bind_app_keys(cx: &mut App) {
         KeyBinding::new("g d", GoDiscover, reader),
         KeyBinding::new("g b", GoBriefing, reader),
         KeyBinding::new("g l", GoStorylines, reader),
+        KeyBinding::new("g r", GoResearch, reader),
         KeyBinding::new("alt-left", NavigateBack, Some("Reader && !TextInput")),
         KeyBinding::new("alt-right", NavigateForward, Some("Reader && !TextInput")),
         KeyBinding::new("i", AiSummarizeCurrent, reader),
@@ -249,6 +252,20 @@ pub struct OmafeedsApp {
     pub storylines_list_scroll: ScrollHandle,
     pub storylines_timeline_scroll: ScrollHandle,
 
+    // Research projects
+    pub research_projects: Vec<ResearchProject>,
+    pub selected_research_project_id: Option<i64>,
+    pub research_subjects: Vec<ResearchSubject>,
+    pub research_edges: Vec<ProjectEdge>,
+    pub research_records: Vec<ResearchRecord>,
+    pub research_draft: Option<ProjectDraft>,
+    pub research_selected_subject_id: Option<i64>,
+    pub research_source_article_id: Option<i64>,
+    pub research_relation: String,
+    pub research_arm_link: bool,
+    pub research_busy: bool,
+    pub research_scroll: ScrollHandle,
+
     // Compare Coverage (local Ground News)
     pub coverage_cache: HashMap<String, CoverageComparison>,
     pub cached_coverage_keys: HashSet<String>,
@@ -306,6 +323,8 @@ pub struct OmafeedsApp {
     pub palette_scroll: ScrollHandle,
     pub mute_keyword_input: Entity<TextInput>,
     pub watchlist_topic_input: Entity<TextInput>,
+    pub research_title_input: Entity<TextInput>,
+    pub research_subject_input: Entity<TextInput>,
 
     // Scroll handles
     pub sidebar_scroll: ScrollHandle,
@@ -366,6 +385,8 @@ impl OmafeedsApp {
         );
         let mute_keyword_input = make_input("Add keyword or phrase to mute (Enter)…", cx);
         let watchlist_topic_input = make_input("Add topic to watch & highlight (Enter)…", cx);
+        let research_title_input = make_input("New research project…", cx);
+        let research_subject_input = make_input("Add a subject or topic…", cx);
 
         if !settings.custom_agent_command.is_empty() {
             let cmd = settings.custom_agent_command.clone();
@@ -499,6 +520,20 @@ impl OmafeedsApp {
         })
         .detach();
 
+        cx.subscribe_in(&research_title_input, window, |this, _, event, window, cx| {
+            if let TextInputEvent::Submit(_) = event {
+                this.create_research_project_from_input(window, cx);
+            }
+        })
+        .detach();
+
+        cx.subscribe_in(&research_subject_input, window, |this, _, event, window, cx| {
+            if let TextInputEvent::Submit(_) = event {
+                this.add_research_subject_from_input(window, cx);
+            }
+        })
+        .detach();
+
         let focus_handle = cx.focus_handle();
         focus_handle.focus(window, cx);
 
@@ -556,6 +591,18 @@ impl OmafeedsApp {
             return_to_storylines: false,
             storylines_list_scroll: ScrollHandle::new(),
             storylines_timeline_scroll: ScrollHandle::new(),
+            research_projects: Vec::new(),
+            selected_research_project_id: None,
+            research_subjects: Vec::new(),
+            research_edges: Vec::new(),
+            research_records: Vec::new(),
+            research_draft: None,
+            research_selected_subject_id: None,
+            research_source_article_id: None,
+            research_relation: "context".into(),
+            research_arm_link: false,
+            research_busy: false,
+            research_scroll: ScrollHandle::new(),
             coverage_cache: HashMap::new(),
             cached_coverage_keys: HashSet::new(),
             active_coverage_story: None,
@@ -599,6 +646,8 @@ impl OmafeedsApp {
             palette_scroll: ScrollHandle::new(),
             mute_keyword_input,
             watchlist_topic_input,
+            research_title_input,
+            research_subject_input,
             sidebar_scroll: ScrollHandle::new(),
             list_scroll: ScrollHandle::new(),
             reader_scroll: ScrollHandle::new(),
@@ -657,6 +706,8 @@ impl OmafeedsApp {
             &self.palette_input,
             &self.mute_keyword_input,
             &self.watchlist_topic_input,
+            &self.research_title_input,
+            &self.research_subject_input,
         ] {
             inp.update(cx, |input, cx| {
                 input.apply_theme(&t);
@@ -757,6 +808,7 @@ impl OmafeedsApp {
                     "briefing" => NavTarget::AiBriefing,
                     "storylines" => NavTarget::Storylines,
                     "discover" => NavTarget::Discover,
+                    "research" => NavTarget::Research,
                     "unread" => NavTarget::Unread,
                     "starred" => NavTarget::Starred,
                     "read_later" => NavTarget::ReadLater,
@@ -853,6 +905,7 @@ impl OmafeedsApp {
             self.feed_health = db.list_feed_health().unwrap_or_default();
             self.cached_coverage_keys = db.list_cached_coverage_keys().unwrap_or_default();
             self.storylines = db.list_storylines().unwrap_or_default();
+            self.research_projects = db.list_research_projects().unwrap_or_default();
             if self
                 .selected_storyline_id
                 .is_none_or(|id| !self.storylines.iter().any(|s| s.id == id))
@@ -897,10 +950,18 @@ impl OmafeedsApp {
             .selected_article_id
             .is_some_and(|id| self.articles.iter().any(|a| a.id == id));
         if !still_present {
-            self.selected_article_id = if matches!(
-                self.view_mode,
-                PresentationMode::TitleOnly | PresentationMode::Magazine
-            ) {
+            let library_view = !matches!(
+                self.nav,
+                NavTarget::AiBriefing
+                    | NavTarget::Storylines
+                    | NavTarget::Discover
+                    | NavTarget::Research
+            );
+            self.selected_article_id = if library_view
+                && matches!(
+                    self.view_mode,
+                    PresentationMode::TitleOnly | PresentationMode::Magazine
+                ) {
                 self.articles.first().map(|a| a.id)
             } else {
                 None
@@ -1033,7 +1094,7 @@ impl OmafeedsApp {
         self.selected_catalog_category = entry.selected_catalog_category;
         if matches!(
             self.nav,
-            NavTarget::AiBriefing | NavTarget::Storylines | NavTarget::Discover
+            NavTarget::AiBriefing | NavTarget::Storylines | NavTarget::Discover | NavTarget::Research
         ) {
             self.focus_mode = false;
         }
@@ -1050,6 +1111,9 @@ impl OmafeedsApp {
         }
         if self.nav == NavTarget::Discover {
             self.reload_catalog(cx);
+        }
+        if self.nav == NavTarget::Research {
+            self.reload_research_projects(cx);
         }
         self.reader_scroll.set_offset(point(px(0.0), px(0.0)));
         cx.notify();
@@ -1087,6 +1151,18 @@ impl OmafeedsApp {
         self.context_menu = None;
         self.return_to_briefing = false;
         self.return_to_storylines = false;
+        if target == NavTarget::Research
+            && !matches!(
+                self.nav,
+                NavTarget::AiBriefing
+                    | NavTarget::Storylines
+                    | NavTarget::Discover
+                    | NavTarget::Research
+            )
+            && let Some(article_id) = self.selected_article_id
+        {
+            self.research_source_article_id = Some(article_id);
+        }
         self.nav = target;
         self.focus_mode = false;
         self.error_message = None;
@@ -1099,6 +1175,9 @@ impl OmafeedsApp {
             self.discover_scroll.set_offset(point(px(0.0), px(0.0)));
             self.reload_catalog(cx);
         }
+        if self.nav == NavTarget::Research {
+            self.reload_research_projects(cx);
+        }
         self.record_nav_history();
     }
 
@@ -1110,7 +1189,10 @@ impl OmafeedsApp {
         }
         if !matches!(
             self.nav,
-            NavTarget::AiBriefing | NavTarget::Storylines | NavTarget::Discover
+            NavTarget::AiBriefing
+                | NavTarget::Storylines
+                | NavTarget::Discover
+                | NavTarget::Research
         ) && self.selected_article_id.is_none()
         {
             self.selected_article_id = self.articles.first().map(|a| a.id);
@@ -1618,6 +1700,14 @@ impl OmafeedsApp {
     }
 
     pub fn mark_all_current_read(&mut self, cx: &mut Context<Self>) {
+        if matches!(
+            self.nav,
+            NavTarget::AiBriefing | NavTarget::Storylines | NavTarget::Discover | NavTarget::Research
+        ) {
+            self.status_message = Some("This view has no article list to mark read".into());
+            cx.notify();
+            return;
+        }
         let nav = self.nav.clone();
         self.mark_nav_read(&nav, cx);
     }
@@ -3318,6 +3408,7 @@ impl Render for OmafeedsApp {
             NavTarget::Discover => self.render_discover_view(window, cx).into_any_element(),
             NavTarget::AiBriefing => self.render_briefing_view(window, cx).into_any_element(),
             NavTarget::Storylines => self.render_storylines_view(window, cx).into_any_element(),
+            NavTarget::Research => self.render_research_view(window, cx).into_any_element(),
             _ => self.render_reader_workspace(window, cx).into_any_element(),
         };
 
@@ -3371,6 +3462,9 @@ impl Render for OmafeedsApp {
             }))
             .on_action(cx.listener(|this, _: &GoStorylines, _, cx| {
                 this.select_nav(NavTarget::Storylines, cx);
+            }))
+            .on_action(cx.listener(|this, _: &GoResearch, _, cx| {
+                this.select_nav(NavTarget::Research, cx);
             }))
             .on_action(cx.listener(|this, _: &NavigateBack, window, cx| {
                 this.handle_mouse_back(window, cx);

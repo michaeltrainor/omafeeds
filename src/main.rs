@@ -67,6 +67,7 @@ fn main() -> ExitCode {
                 }
             }
             "--discover" => opts.initial_nav = Some(NavTarget::Discover),
+            "--research" => opts.initial_nav = Some(NavTarget::Research),
             "--briefing" => opts.initial_nav = Some(NavTarget::AiBriefing),
             "--settings" => opts.initial_modal = Some(ActiveModal::Settings),
             "--shortcuts" => opts.initial_modal = Some(ActiveModal::Shortcuts),
@@ -101,6 +102,7 @@ fn main() -> ExitCode {
         let nav_name = match nav {
             NavTarget::AiBriefing => "briefing",
             NavTarget::Discover => "discover",
+            NavTarget::Research => "research",
             NavTarget::Unread => "unread",
             NavTarget::Starred => "starred",
             NavTarget::ReadLater => "read_later",

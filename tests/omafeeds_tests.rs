@@ -4821,3 +4821,166 @@ fn cli_rejects_unknown_commands_and_sync_flags() {
     assert!(err.contains("Unknown option"), "{err}");
     assert!(!err.contains("Synced"), "{err}");
 }
+
+#[test]
+fn research_project_links_sources_and_infographic() {
+    use chrono::{Duration, Utc};
+    use omafeeds::feeds::ParsedArticle;
+    use omafeeds::research::{
+        claim_spans, edge_samples, infographic_svg, layout_nodes, parse_wikipedia_summary,
+        reference_links, research_draft_prompt, research_node_width, subjects_from_article,
+        wikipedia_is_fresh, ResearchSubject, WikiSummary, KIND_HISTORICAL, KIND_MATHEMATICAL,
+        KIND_SCIENTIFIC,
+    };
+
+    let historical = claim_spans("The wall was opened in 1989 after a long winter.");
+    assert_eq!(historical[0].kind, KIND_HISTORICAL);
+    let scientific = claim_spans("The returned sample weighed 2.5 kg in the clean lab.");
+    assert_eq!(scientific[0].kind, KIND_SCIENTIFIC);
+    let math = claim_spans("The field equation relates curvature to energy and momentum.");
+    assert_eq!(math[0].kind, KIND_MATHEMATICAL);
+
+    let seeds = subjects_from_article(
+        "Warren Buffett's Will Leaves Major Gifts to Family",
+        "The estate plan names Debbie Bosanek.",
+    );
+    assert!(seeds.iter().any(|seed| seed.norm == "warren buffett"));
+    assert!(seeds.iter().any(|seed| seed.norm == "debbie bosanek"));
+    assert!(!seeds.iter().any(|seed| seed.norm.contains("major gifts")));
+
+    let links = reference_links(KIND_SCIENTIFIC, "Higgs boson");
+    assert!(links.iter().any(|link| link.source_url.contains("arxiv.org")));
+    assert!(links.iter().any(|link| link.origin == "grokipedia"));
+    assert!(links.iter().any(|link| link.origin == "x"));
+    let history_links = reference_links(KIND_HISTORICAL, "Berlin Wall");
+    assert!(!history_links.iter().any(|link| link.source_url.contains("arxiv.org")));
+
+    let summary = parse_wikipedia_summary(
+        r#"{"title":"Berlin Wall","extract":"A barrier that divided Berlin.","content_urls":{"desktop":{"page":"https://en.wikipedia.org/wiki/Berlin_Wall"}}}"#,
+    )
+    .unwrap();
+    assert_eq!(summary.title, "Berlin Wall");
+    assert!(wikipedia_is_fresh(&Utc::now().to_rfc3339(), Utc::now()));
+    assert!(!wikipedia_is_fresh(
+        &(Utc::now() - Duration::days(40)).to_rfc3339(),
+        Utc::now()
+    ));
+
+    let db = Storage::open_in_memory().unwrap();
+    let feed = db
+        .add_feed("Desk", "https://desk.example/rss", "", "History", "", None)
+        .unwrap();
+    let now = Utc::now();
+    db.upsert_articles(
+        feed,
+        &[ParsedArticle {
+            guid: "wall".into(),
+            title: "The wall was opened in 1989 after a long winter".into(),
+            url: "https://desk.example/wall".into(),
+            author: None,
+            summary: "The returned sample weighed 2.5 kg in the clean lab.".into(),
+            content_html: String::new(),
+            content_text: "Debbie Bosanek kept the records.".into(),
+            image_url: None,
+            published_at: now,
+        }],
+    )
+    .unwrap();
+    let article_id = db
+        .query_articles(&NavTarget::AllArticles, false, "", SortOrder::NewestFirst, 1)
+        .unwrap()[0]
+        .id;
+    let project_id = db.create_research_project("Berlin notes").unwrap();
+    let added = db.import_article_subjects(project_id, article_id).unwrap();
+    assert!(added >= 1);
+    let view = db.load_research_project(project_id).unwrap();
+    assert!(view.subjects.len() >= 2);
+    let from = view.subjects[0].id;
+    let to = view.subjects[1].id;
+    db.add_project_edge(project_id, from, to, "context").unwrap();
+    assert!(db.add_project_edge(project_id, from, from, "context").is_err());
+    assert!(db.add_project_edge(project_id, from, to, "invented").is_err());
+    let saved = db.save_reference_links(project_id).unwrap();
+    assert!(saved > 0);
+    let view = db.load_research_project(project_id).unwrap();
+    assert_eq!(view.edges.len(), 1);
+    assert!(!view.records.is_empty());
+    let subject = &view.subjects[0];
+    let wiki_url = reference_links(&subject.kind, &subject.display)
+        .into_iter()
+        .find(|link| link.source_title == "Wikipedia")
+        .unwrap()
+        .source_url;
+    db.save_wikipedia_record(
+        subject.id,
+        &WikiSummary {
+            title: subject.display.clone(),
+            extract: "Open source notes stay stored.".into(),
+            page_url: wiki_url.clone(),
+        },
+    )
+    .unwrap();
+    db.save_reference_links(project_id).unwrap();
+    let kept = db.load_research_project(project_id).unwrap();
+    let row = kept
+        .records
+        .iter()
+        .find(|record| record.source_url == wiki_url)
+        .unwrap();
+    assert_eq!(row.quote, "Open source notes stay stored.");
+    assert!(db.wikipedia_record(subject.id).unwrap().is_some());
+    assert_eq!(db.mark_all_read(&NavTarget::Research).unwrap(), 0);
+    assert_eq!(db.mark_all_read(&NavTarget::Discover).unwrap(), 0);
+    assert!(!db
+        .query_articles(&NavTarget::AllArticles, false, "", SortOrder::NewestFirst, 1)
+        .unwrap()[0]
+        .is_read);
+
+    db.save_project_draft(project_id, "A note with a gap.", "test-agent")
+        .unwrap();
+    let draft = db.latest_project_draft(project_id).unwrap().unwrap();
+    assert_eq!(draft.agent_name, "test-agent");
+
+    let nodes = layout_nodes(&view.subjects);
+    assert_eq!(nodes.len(), view.subjects.len());
+    assert!(nodes.iter().all(|node| node.x > 0.0 && node.x < 520.0));
+    let samples = edge_samples(nodes[0].x, nodes[0].y, nodes[1].x, nodes[1].y);
+    assert!(!samples.is_empty());
+    assert!(!edge_samples(0.0, 0.0, 20.0, 0.0).is_empty());
+    let crowded: Vec<ResearchSubject> = (0..12)
+        .map(|i| ResearchSubject {
+            id: i,
+            norm: format!("n{i}"),
+            display: format!("Node {i}"),
+            kind: "topic".into(),
+        })
+        .collect();
+    let placed = layout_nodes(&crowded);
+    let width = research_node_width(placed.len());
+    let mut min_gap = f32::MAX;
+    for left in &placed {
+        for right in &placed {
+            if left.subject_id == right.subject_id {
+                continue;
+            }
+            let dx = left.x - right.x;
+            let dy = left.y - right.y;
+            min_gap = min_gap.min((dx * dx + dy * dy).sqrt());
+        }
+    }
+    assert!(
+        min_gap + 0.5 >= width,
+        "node boxes overlap: gap {min_gap} width {width}"
+    );
+    let svg = infographic_svg("Berlin notes", &nodes, &view.edges, &[("Wikipedia".into(), "A barrier".into())]);
+    assert!(svg.contains("Berlin notes"));
+    assert!(svg.contains("&lt;") || !svg.contains("<script"));
+    let prompt = research_draft_prompt(
+        "Berlin notes",
+        &[("Berlin Wall".into(), "historical".into())],
+        &[("Berlin Wall".into(), "context".into(), "Debbie Bosanek".into())],
+        &[("Berlin Wall".into(), "A barrier".into(), "https://en.wikipedia.org/wiki/Berlin_Wall".into())],
+    );
+    assert!(prompt.contains("Berlin Wall"));
+    assert!(prompt.contains("Gaps"));
+}

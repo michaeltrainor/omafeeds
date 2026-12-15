@@ -639,6 +639,15 @@ impl OmafeedsApp {
                                 false,
                                 NavTarget::Discover,
                                 cx,
+                            ))
+                            .child(smart_nav_row(
+                                "nav-research",
+                                "✶",
+                                "Research",
+                                Some(self.research_projects.len()),
+                                false,
+                                NavTarget::Research,
+                                cx,
                             )),
                     )
                     // Pinned Storylines quick-access list

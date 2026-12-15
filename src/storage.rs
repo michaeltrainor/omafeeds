@@ -198,6 +198,7 @@ impl Storage {
         self.migrate_catalog_columns()?;
         self.init_storylines_schema()?;
         crate::graph::ensure_schema(&self.conn)?;
+        crate::research::ensure_schema(&self.conn)?;
         if let Err(err) = crate::graph::backfill_unindexed(&self.conn, 500) {
             log::warn!("concept backfill failed: {err:#}");
         }
@@ -755,7 +756,8 @@ impl Storage {
             NavTarget::AllArticles
             | NavTarget::AiBriefing
             | NavTarget::Storylines
-            | NavTarget::Discover => {}
+            | NavTarget::Discover
+            | NavTarget::Research => {}
             NavTarget::Unread => {
                 sql.push_str(" AND a.is_read = 0");
             }
@@ -1424,6 +1426,10 @@ impl Storage {
                 "UPDATE articles SET is_read = 1 WHERE is_read = 0 AND is_read_later = 1",
                 [],
             )?,
+            NavTarget::AiBriefing
+            | NavTarget::Storylines
+            | NavTarget::Discover
+            | NavTarget::Research => 0,
             _ => self
                 .conn
                 .execute("UPDATE articles SET is_read = 1 WHERE is_read = 0", [])?,

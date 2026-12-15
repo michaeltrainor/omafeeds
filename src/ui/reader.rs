@@ -695,6 +695,24 @@ impl OmafeedsApp {
                             }))
                             .child("Analyze"),
                     )
+                    .child(
+                        div()
+                            .id("reader-research-btn")
+                            .cursor_pointer()
+                            .px_2p5()
+                            .py_1()
+                            .rounded(t.small_radius())
+                            .bg(t.bg_elevated)
+                            .border_1()
+                            .border_color(t.border_subtle)
+                            .text_xs()
+                            .text_color(t.fg)
+                            .hover(|s| s.bg(t.surface_hover).text_color(t.fg_bright))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.send_article_to_research(id, cx);
+                            }))
+                            .child("Research"),
+                    )
                     .child(div().flex_1().min_w(px(180.0)).child(self.ai_ask_input.clone()))
                     .child(
                         div()

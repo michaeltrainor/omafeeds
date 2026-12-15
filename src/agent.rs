@@ -229,11 +229,19 @@ pub(crate) fn run_agent_prompt_with_schema(
     json_schema: Option<&str>,
 ) -> Result<(String, String)> {
     let (agent_id, bin) = resolve_active_agent(settings)?;
-    let output_text = invoke_agent_binary(&agent_id, &bin, prompt, json_schema)?;
+    let output_text = invoke_agent_binary(&agent_id, &bin, prompt, json_schema, false)?;
+    Ok((agent_id, output_text))
+}
+
+/// Research drafts may search. Shell and file tools stay blocked.
+pub fn run_research_prompt(settings: &UserSettings, prompt: &str) -> Result<(String, String)> {
+    let (agent_id, bin) = resolve_active_agent(settings)?;
+    let output_text = invoke_agent_binary(&agent_id, &bin, prompt, None, true)?;
     Ok((agent_id, output_text))
 }
 
 const GROK_BLOCKED_TOOLS: &str = "run_terminal_cmd,web_search,web_fetch,write,search_replace,CallMcpTool,GenerateImage,GenerateVideo,Shell,StrReplace,Delete,Execute,Agent";
+const GROK_RESEARCH_BLOCKED_TOOLS: &str = "run_terminal_cmd,write,search_replace,CallMcpTool,GenerateImage,GenerateVideo,Shell,StrReplace,Delete,Execute,Agent";
 
 fn write_agent_prompt_file(prompt: &str) -> Result<PathBuf> {
     let nanos = std::time::SystemTime::now()
@@ -254,6 +262,7 @@ fn invoke_agent_binary(
     bin: &str,
     prompt: &str,
     json_schema: Option<&str>,
+    allow_web: bool,
 ) -> Result<String> {
     let prompt_file = if agent_id == "grok" {
         Some(write_agent_prompt_file(prompt)?)
@@ -288,13 +297,9 @@ fn invoke_agent_binary(
         }
         "grok" => {
             let mut c = Command::new(bin);
-            c.args([
-                "--no-memory",
-                "--no-subagents",
-                "--no-plan",
-                "--max-turns",
-                "1",
-            ]);
+            c.args(["--no-memory", "--no-subagents", "--no-plan", "--max-turns"]);
+            // A research draft searches, then writes. One turn would stop after the search.
+            c.arg(if allow_web { "6" } else { "1" });
             if let Some(schema) = json_schema {
                 c.args(["--output-format", "json", "--json-schema", schema]);
             } else {
@@ -304,9 +309,15 @@ fn invoke_agent_binary(
                 c.arg("--prompt-file");
                 c.arg(path);
             }
-            c.arg("--disable-web-search");
+            if !allow_web {
+                c.arg("--disable-web-search");
+            }
             c.arg("--disallowed-tools");
-            c.arg(GROK_BLOCKED_TOOLS);
+            c.arg(if allow_web {
+                GROK_RESEARCH_BLOCKED_TOOLS
+            } else {
+                GROK_BLOCKED_TOOLS
+            });
             c.arg("--single");
             c
         }
