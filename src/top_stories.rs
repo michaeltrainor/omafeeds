@@ -9,6 +9,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::config::UserSettings;
 use crate::models::{DailyBriefEdition, NavTarget, SortOrder, truncate_clean};
+use crate::signals::matches_keyword;
 use crate::storage::Storage;
 
 pub const DEFAULT_TOP_STORIES_LIMIT: usize = 5;
@@ -160,7 +161,7 @@ pub fn default_bar_status_path() -> PathBuf {
 /// Builds a top-stories snapshot (up to `limit` cards, default 5) from the latest
 /// structured Daily Brief edition, falling back to recent unread/latest articles.
 pub fn build_top_stories_snapshot(db: &Storage, limit: usize) -> Result<TopStoriesSnapshot> {
-    build_top_stories_snapshot_with_prefs(db, limit, BarPluginDisplayPrefs::default())
+    build_top_stories_snapshot_with_prefs(db, limit, BarPluginDisplayPrefs::default(), &[])
 }
 
 /// Builds a top-stories snapshot using the user's configured story count and display preferences.
@@ -169,21 +170,65 @@ pub fn build_top_stories_snapshot_with_settings(
     settings: &UserSettings,
 ) -> Result<TopStoriesSnapshot> {
     let limit = settings.bar_plugin_story_count.clamp(1, 10);
-    build_top_stories_snapshot_with_prefs(db, limit, BarPluginDisplayPrefs::from(settings))
+    build_top_stories_snapshot_with_prefs(
+        db,
+        limit,
+        BarPluginDisplayPrefs::from(settings),
+        &settings.watchlist_topics,
+    )
+}
+
+/// Same as [`build_top_stories_snapshot_with_settings`], with an explicit card limit.
+pub fn build_top_stories_snapshot_with_settings_and_limit(
+    db: &Storage,
+    settings: &UserSettings,
+    limit: usize,
+) -> Result<TopStoriesSnapshot> {
+    build_top_stories_snapshot_with_prefs(
+        db,
+        limit,
+        BarPluginDisplayPrefs::from(settings),
+        &settings.watchlist_topics,
+    )
+}
+
+fn card_is_breaking(
+    is_unread: bool,
+    published_at: Option<DateTime<Utc>>,
+    merged_count: usize,
+    texts: &[String],
+    watchlist: &[String],
+    now: DateTime<Utc>,
+) -> bool {
+    if !is_unread {
+        return false;
+    }
+    let Some(published_at) = published_at else {
+        return false;
+    };
+    let recent = published_at >= now - Duration::minutes(BREAKING_RECENT_MINUTES);
+    let merged_window = published_at >= now - Duration::hours(BREAKING_MERGED_HOURS);
+    if merged_count >= 2 && merged_window {
+        return true;
+    }
+    recent
+        && watchlist.iter().any(|topic| {
+            texts
+                .iter()
+                .any(|text| matches_keyword(text, topic))
+        })
 }
 
 fn build_top_stories_snapshot_with_prefs(
     db: &Storage,
     limit: usize,
     display: BarPluginDisplayPrefs,
+    watchlist: &[String],
 ) -> Result<TopStoriesSnapshot> {
     let limit = limit.clamp(1, 10);
     let now = Utc::now();
-    let recent_cutoff = now - Duration::minutes(BREAKING_RECENT_MINUTES);
-    let merged_cutoff = now - Duration::hours(BREAKING_MERGED_HOURS);
 
-    let counts = db.smart_counts()?;
-    let recent_unread = db.count_recent_unread(recent_cutoff).unwrap_or(0);
+    let attention_unread = db.attention_unread_count().unwrap_or(0);
 
     let latest_digest = db.list_digests(1).unwrap_or_default().into_iter().next();
     let mut brief_generated_at: Option<DateTime<Utc>> = None;
@@ -212,10 +257,24 @@ fn build_top_stories_snapshot_with_prefs(
             let extra_sources = story.also_covered_by.len();
             let merged_count = 1 + extra_sources;
             let published_at = db_article.as_ref().map(|a| a.published_at);
-            let is_breaking = is_unread
-                && published_at.is_some_and(|dt| {
-                    dt >= recent_cutoff || (merged_count >= 2 && dt >= merged_cutoff)
-                });
+            let mut texts = vec![
+                story.headline.clone(),
+                story.summary.clone(),
+                story.category.clone(),
+            ];
+            if let Some(article) = &db_article {
+                texts.push(article.title.clone());
+                texts.push(article.summary.clone());
+                texts.push(article.feed_category.clone());
+            }
+            let is_breaking = card_is_breaking(
+                is_unread,
+                published_at,
+                merged_count,
+                &texts,
+                watchlist,
+                now,
+            );
 
             let source_name = if !story.source_name.trim().is_empty() {
                 story.source_name.trim().to_string()
@@ -226,14 +285,11 @@ fn build_top_stories_snapshot_with_prefs(
                     .unwrap_or_else(|| "Omafeeds".into())
             };
 
-            let published_label = if !story.published_label.trim().is_empty() {
-                story.published_label.trim().to_string()
-            } else {
-                db_article
-                    .as_ref()
-                    .map(|a| a.relative_time())
-                    .unwrap_or_default()
-            };
+            let published_label = db_article
+                .as_ref()
+                .map(|article| article.relative_time())
+                .filter(|label| !label.is_empty())
+                .unwrap_or_else(|| story.published_label.trim().to_string());
 
             stories.push(TopStoryCard {
                 article_id: story.article_id,
@@ -275,7 +331,19 @@ fn build_top_stories_snapshot_with_prefs(
                 continue;
             }
             let is_unread = !article.is_read;
-            let is_breaking = is_unread && article.published_at >= recent_cutoff;
+            let texts = vec![
+                article.title.clone(),
+                article.summary.clone(),
+                article.feed_category.clone(),
+            ];
+            let is_breaking = card_is_breaking(
+                is_unread,
+                Some(article.published_at),
+                1,
+                &texts,
+                watchlist,
+                now,
+            );
             stories.push(TopStoryCard {
                 article_id: article.id,
                 source_name: truncate_clean(&article.feed_title, 48),
@@ -290,14 +358,13 @@ fn build_top_stories_snapshot_with_prefs(
         }
     }
 
-    let breaking_stories = stories.iter().filter(|s| s.is_breaking).count();
-    let breaking_count = breaking_stories.max(recent_unread);
+    let breaking_count = stories.iter().filter(|story| story.is_breaking).count();
 
     Ok(TopStoriesSnapshot {
         schema_version: 1,
         updated_at: now,
         brief_generated_at,
-        unread_count: counts.unread,
+        unread_count: attention_unread,
         breaking_count,
         has_breaking: breaking_count > 0,
         display,

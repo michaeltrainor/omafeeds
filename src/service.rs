@@ -23,6 +23,8 @@ pub struct SyncSummary {
     pub feeds: usize,
     pub new_articles: usize,
     pub failures: usize,
+    #[serde(default)]
+    pub new_article_ids: Vec<i64>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -41,19 +43,12 @@ pub struct BriefRunResult {
     pub notification_error: Option<String>,
 }
 
-/// Refreshes all subscribed feeds concurrently (bounded worker pool) and persists
-/// updates to SQLite in short, WAL-friendly transactions.
-pub fn sync_all_feeds(db: &Storage) -> Result<SyncSummary> {
-    let feeds = db.list_feeds()?;
-    let total = feeds.len();
+/// Fetches every URL on a bounded worker pool. The database is not touched.
+pub fn fetch_feeds_concurrent(urls: &[String]) -> Vec<Result<FetchedFeed, String>> {
+    let total = urls.len();
     if total == 0 {
-        return Ok(SyncSummary {
-            feeds: 0,
-            new_articles: 0,
-            failures: 0,
-        });
+        return Vec::new();
     }
-
     let worker_count = total.min(8);
     let next_idx = AtomicUsize::new(0);
     let mut results: Vec<Option<Result<FetchedFeed, String>>> = (0..total).map(|_| None).collect();
@@ -61,17 +56,16 @@ pub fn sync_all_feeds(db: &Storage) -> Result<SyncSummary> {
     std::thread::scope(|s| {
         let mut handles = Vec::with_capacity(worker_count);
         for _ in 0..worker_count {
-            let feeds_ref = &feeds;
+            let urls_ref = urls;
             let idx_ref = &next_idx;
             handles.push(s.spawn(move || {
                 let mut local = Vec::new();
                 loop {
                     let i = idx_ref.fetch_add(1, Ordering::Relaxed);
-                    if i >= feeds_ref.len() {
+                    if i >= urls_ref.len() {
                         break;
                     }
-                    let outcome = fetch_and_parse_feed(&feeds_ref[i].url)
-                        .map_err(|e| e.to_string());
+                    let outcome = fetch_and_parse_feed(&urls_ref[i]).map_err(|e| e.to_string());
                     local.push((i, outcome));
                 }
                 local
@@ -86,11 +80,24 @@ pub fn sync_all_feeds(db: &Storage) -> Result<SyncSummary> {
         }
     });
 
+    results
+        .into_iter()
+        .map(|slot| slot.unwrap_or_else(|| Err("feed worker did not return".into())))
+        .collect()
+}
+
+/// Writes a concurrent fetch back to SQLite. Call this only after the network work is done.
+pub fn persist_feed_fetches(
+    db: &Storage,
+    feeds: &[crate::models::Feed],
+    fetched: Vec<Result<FetchedFeed, String>>,
+) -> Result<SyncSummary> {
     let mut new_articles = 0usize;
     let mut failures = 0usize;
-    for (feed, outcome) in feeds.iter().zip(results.into_iter()) {
+    let mut new_article_ids = Vec::new();
+    for (feed, outcome) in feeds.iter().zip(fetched.into_iter()) {
         match outcome {
-            Some(Ok(fetched)) => {
+            Ok(fetched) => {
                 let _ = db.record_feed_fetch_success(
                     feed.id,
                     Some(&fetched.title),
@@ -98,26 +105,40 @@ pub fn sync_all_feeds(db: &Storage) -> Result<SyncSummary> {
                     Some(&fetched.description),
                     fetched.icon_url.as_deref(),
                 );
-                if let Ok(added) = db.upsert_articles(feed.id, &fetched.articles) {
-                    new_articles += added;
+                if let Ok(ids) = db.upsert_articles_returning_new_ids(feed.id, &fetched.articles) {
+                    new_articles += ids.len();
+                    new_article_ids.extend(ids);
                 }
             }
-            Some(Err(err)) => {
+            Err(err) => {
                 failures += 1;
                 let _ = db.record_feed_fetch_error(feed.id, &err);
             }
-            None => {
-                failures += 1;
-                let _ = db.record_feed_fetch_error(feed.id, "feed worker did not return");
-            }
         }
     }
-
     Ok(SyncSummary {
-        feeds: total,
+        feeds: feeds.len(),
         new_articles,
         failures,
+        new_article_ids,
     })
+}
+
+/// Refreshes all subscribed feeds concurrently (bounded worker pool) and persists
+/// updates to SQLite in short, WAL-friendly transactions.
+pub fn sync_all_feeds(db: &Storage) -> Result<SyncSummary> {
+    let feeds = db.list_feeds()?;
+    if feeds.is_empty() {
+        return Ok(SyncSummary {
+            feeds: 0,
+            new_articles: 0,
+            failures: 0,
+            new_article_ids: Vec::new(),
+        });
+    }
+    let urls: Vec<String> = feeds.iter().map(|feed| feed.url.clone()).collect();
+    let fetched = fetch_feeds_concurrent(&urls);
+    persist_feed_fetches(db, &feeds, fetched)
 }
 
 /// Runs the headless Morning Brief workflow: optional feed sync, article selection,

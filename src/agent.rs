@@ -233,12 +233,33 @@ pub(crate) fn run_agent_prompt_with_schema(
     Ok((agent_id, output_text))
 }
 
+const GROK_BLOCKED_TOOLS: &str = "run_terminal_cmd,web_search,web_fetch,write,search_replace,CallMcpTool,GenerateImage,GenerateVideo,Shell,StrReplace,Delete,Execute,Agent";
+
+fn write_agent_prompt_file(prompt: &str) -> Result<PathBuf> {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_nanos())
+        .unwrap_or(0);
+    let path = std::env::temp_dir().join(format!(
+        "omafeeds-prompt-{}-{nanos}.txt",
+        std::process::id()
+    ));
+    std::fs::write(&path, prompt)
+        .with_context(|| format!("writing agent prompt to {}", path.display()))?;
+    Ok(path)
+}
+
 fn invoke_agent_binary(
     agent_id: &str,
     bin: &str,
     prompt: &str,
     json_schema: Option<&str>,
 ) -> Result<String> {
+    let prompt_file = if agent_id == "grok" {
+        Some(write_agent_prompt_file(prompt)?)
+    } else {
+        None
+    };
     let mut cmd = match agent_id {
         "agy" => {
             let mut c = Command::new(bin);
@@ -279,7 +300,14 @@ fn invoke_agent_binary(
             } else {
                 c.args(["--output-format", "plain"]);
             }
-            c.args(["-p", prompt]);
+            if let Some(path) = prompt_file.as_ref() {
+                c.arg("--prompt-file");
+                c.arg(path);
+            }
+            c.arg("--disable-web-search");
+            c.arg("--disallowed-tools");
+            c.arg(GROK_BLOCKED_TOOLS);
+            c.arg("--single");
             c
         }
         "pi" => {
@@ -352,8 +380,12 @@ fn invoke_agent_binary(
 
     // Run in a temporary directory so coding agents never scan or modify the user's repo.
     cmd.current_dir(std::env::temp_dir());
-    let output = cmd
-        .output()
+    cmd.stdin(std::process::Stdio::null());
+    let output = cmd.output();
+    if let Some(path) = prompt_file.as_ref() {
+        let _ = std::fs::remove_file(path);
+    }
+    let output = output
         .with_context(|| format!("launching Omarchy agent '{agent_id}' ({bin})"))?;
 
     let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();

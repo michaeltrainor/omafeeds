@@ -2585,11 +2585,13 @@ fn top_stories_snapshot_from_brief_and_fallback() {
         .collect();
     db.upsert_articles(feed_id, &articles).unwrap();
 
-    // Without a digest, fallback returns up to 5 newest unread articles and detects breaking.
+    // Without a digest, fallback returns up to 5 newest unread articles.
+    // A single source is not breaking just because it is recent.
     let fallback = build_top_stories_snapshot(&db, 5).unwrap();
     assert_eq!(fallback.stories.len(), 5);
     assert_eq!(fallback.unread_count, 6);
-    assert!(fallback.has_breaking);
+    assert!(!fallback.has_breaking);
+    assert_eq!(fallback.breaking_count, 0);
     assert!(fallback.brief_generated_at.is_none());
     assert_eq!(fallback.stories[0].merged_count, 1);
 
@@ -2623,7 +2625,7 @@ fn top_stories_snapshot_from_brief_and_fallback() {
             category: "Tech".into(),
             url: a1.url.clone(),
             image_url: None,
-            published_label: "15m ago".into(),
+            published_label: "yesterday".into(),
             also_covered_by: vec![
                 BriefCoverage {
                     article_id: a2.id,
@@ -2670,6 +2672,9 @@ fn top_stories_snapshot_from_brief_and_fallback() {
     assert_eq!(snap.stories[0].merged_count, 3);
     assert_eq!(snap.stories[0].extra_sources, 2);
     assert!(snap.stories[0].is_breaking);
+    assert_ne!(snap.stories[0].published_label, "yesterday");
+    assert!(!snap.stories[1].is_breaking);
+    assert_eq!(snap.breaking_count, 1);
 
     // Atomic file write & JSON round-trip.
     let tmp = tempfile::tempdir().unwrap();
@@ -3353,6 +3358,11 @@ fn bar_plugin_files_install_update_legacy_cleanup_and_uninstall() {
     assert!(installed.up_to_date);
     assert!(!installed.legacy_present);
     assert!(target.join("i18n/en.json").is_file());
+    let qml = std::fs::read_to_string(target.join("BarWidget.qml")).expect("read widget");
+    assert!(qml.contains("id: storyRepeater"));
+    assert!(qml.contains("itemAt"));
+    assert!(!qml.contains("interval: 15000"));
+    assert!(qml.contains("footer.syncFailed"));
 
     // Tampering with a file marks the installed copy out of date.
     std::fs::write(target.join("BarWidget.qml"), "// old").expect("tamper qml");
@@ -4241,6 +4251,15 @@ fn extracts_local_concepts_and_filters_stopwords() {
     assert!(!graph_has_concept(&headline, "merges"));
     assert!(!graph_has_concept(&headline, "on"));
 
+    let noisy = omafeeds::graph::extract_concepts(
+        "Warren Buffett's Will Leaves Major Gifts to Family",
+        "The estate plan names Debbie Bosanek.",
+    );
+    assert!(graph_has_concept(&noisy, "warren buffett"));
+    assert!(graph_has_concept(&noisy, "debbie bosanek"));
+    assert!(!graph_has_concept(&noisy, "major gifts"));
+    assert!(!graph_has_concept(&noisy, "eerie comments"));
+
     let tech = omafeeds::graph::extract_concepts("Rust 1.80 and SQLite FTS5 land in Hyprland", "");
     assert!(graph_has_concept(&tech, "rust"));
     assert!(graph_has_concept(&tech, "sqlite"));
@@ -4711,4 +4730,94 @@ fn catalog_junk_filter_and_subscription_sync_preserve_curated_metadata() {
     assert_eq!(hits.len(), 1);
     assert_eq!(hits[0].source, "subscribed");
     assert_eq!(hits[0].popularity, 78);
+}
+
+#[test]
+fn search_uses_fts_and_catch_up_keeps_the_edition() {
+    use chrono::{Duration, Utc};
+    use omafeeds::feeds::ParsedArticle;
+    use omafeeds::graph::fts_match_expression;
+    use omafeeds::models::{NavTarget, SortOrder};
+
+    assert_eq!(
+        fts_match_expression("rust \"gpu\" OR drop"),
+        Some("rust* AND gpu* AND drop*".into())
+    );
+    assert_eq!(fts_match_expression("a"), None);
+
+    let db = Storage::open_in_memory().unwrap();
+    let tables = db.table_names().unwrap();
+    assert!(!tables.iter().any(|name| name == "dossiers" || name == "dossier_items"));
+
+    let feed = db
+        .add_feed("Desk", "https://desk.example/rss", "", "Linux", "", None)
+        .unwrap();
+    let now = Utc::now();
+    db.upsert_articles(
+        feed,
+        &[
+            ParsedArticle {
+                guid: "old".into(),
+                title: "Ancient Hyprland note".into(),
+                url: "https://desk.example/old".into(),
+                author: None,
+                summary: "wayland compositor history".into(),
+                content_html: String::new(),
+                content_text: "A wayland note from last year.".into(),
+                image_url: None,
+                published_at: now - Duration::days(10),
+            },
+            ParsedArticle {
+                guid: "new".into(),
+                title: "Hyprland 0.50 ships".into(),
+                url: "https://desk.example/new".into(),
+                author: None,
+                summary: "Fresh wayland release.".into(),
+                content_html: String::new(),
+                content_text: "Hyprland release notes.".into(),
+                image_url: None,
+                published_at: now - Duration::hours(1),
+            },
+        ],
+    )
+    .unwrap();
+
+    let found = db
+        .query_articles(&NavTarget::AllArticles, false, "hyprland", SortOrder::NewestFirst, 10)
+        .unwrap();
+    assert_eq!(found.len(), 2);
+
+    let keep = db
+        .query_articles(&NavTarget::AllArticles, false, "ships", SortOrder::NewestFirst, 5)
+        .unwrap();
+    assert_eq!(keep.len(), 1);
+    let marked = db.mark_read_before(now - Duration::hours(2), &[keep[0].id]).unwrap();
+    assert_eq!(marked, 1);
+    let unread = db
+        .query_articles(&NavTarget::Unread, true, "", SortOrder::NewestFirst, 10)
+        .unwrap();
+    assert_eq!(unread.len(), 1);
+    assert_eq!(unread[0].guid, "new");
+    assert!(db.attention_since().unwrap() > now - Duration::minutes(1));
+}
+
+#[test]
+fn cli_rejects_unknown_commands_and_sync_flags() {
+    let bin = env!("CARGO_BIN_EXE_omafeeds");
+    let unknown = std::process::Command::new(bin)
+        .arg("not-a-command")
+        .output()
+        .expect("spawn omafeeds");
+    assert!(!unknown.status.success());
+    let err = String::from_utf8_lossy(&unknown.stderr);
+    assert!(err.contains("Unknown command"), "{err}");
+
+    let flag = std::process::Command::new(bin)
+        .args(["sync", "--not-a-flag"])
+        .output()
+        .expect("spawn omafeeds sync");
+    assert!(!flag.status.success());
+    let err = String::from_utf8_lossy(&flag.stderr);
+    assert!(err.contains("Unknown option"), "{err}");
+    assert!(!err.contains("Synced"), "{err}");
 }

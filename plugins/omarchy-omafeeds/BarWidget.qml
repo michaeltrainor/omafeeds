@@ -26,6 +26,7 @@ Panel {
   property bool showSummaries: true
   property bool _statusLoadedOnce: false
   property bool syncing: false
+  property string syncError: ""
 
   property int selectedIndex: 0
   property bool cursorActive: false
@@ -35,6 +36,7 @@ Panel {
   readonly property bool effectiveBreaking: hasBreaking && highlightBreaking
   readonly property Item panelFlick: panel.loadedContent ? panel.loadedContent.panelFlick : null
   readonly property Item storyColumn: panel.loadedContent ? panel.loadedContent.storyColumn : null
+  readonly property var storyRepeaterItem: panel.loadedContent ? panel.loadedContent.storyRepeater : null
 
   function applyRawStatus(raw) {
     var parsed = Model.parseStatusJson(raw)
@@ -94,8 +96,9 @@ Panel {
   }
 
   function scrollCursorIntoView() {
-    if (!panelFlick || !storyColumn || root.selectedIndex < 0 || root.selectedIndex >= storyColumn.children.length) return
-    var item = storyColumn.children[root.selectedIndex]
+    var repeater = root.storyRepeaterItem
+    if (!panelFlick || !repeater || root.selectedIndex < 0 || root.selectedIndex >= repeater.count) return
+    var item = repeater.itemAt(root.selectedIndex)
     if (!item) return
     Qt.callLater(function() {
       if (!item || !panelFlick) return
@@ -162,19 +165,16 @@ Panel {
 
   Component.onCompleted: statusFile.reload()
 
-  Timer {
-    id: statusPollTimer
-    interval: 15000
-    repeat: true
-    running: true
-    onTriggered: statusFile.reload()
-  }
-
   Process {
     id: syncProc
     command: ["omafeeds", "sync"]
     onExited: function(exitCode) {
       root.syncing = false
+      if (exitCode === 0) {
+        root.syncError = ""
+      } else {
+        root.syncError = strings.t("footer.syncFailed")
+      }
       statusFile.reload()
     }
   }
@@ -374,6 +374,7 @@ Panel {
             visible: root.stories.length > 0
 
             Repeater {
+              id: storyRepeater
               model: root.stories
 
               BorderSurface {
@@ -537,8 +538,8 @@ Panel {
               id: footerTime
               anchors.left: parent.left
               anchors.verticalCenter: parent.verticalCenter
-              text: root.formattedUpdatedTime
-              color: root.dimText
+              text: root.syncError.length > 0 ? root.syncError : root.formattedUpdatedTime
+              color: root.syncError.length > 0 ? Commons.Color.accent : root.dimText
               font.pixelSize: Style.font.caption
             }
 
