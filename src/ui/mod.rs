@@ -10,6 +10,7 @@ pub mod modals;
 pub mod nav_history;
 pub mod plugin_settings;
 pub mod reader;
+pub mod research;
 pub mod sidebar;
 pub mod storylines;
 pub mod text_input;

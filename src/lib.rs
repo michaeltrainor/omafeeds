@@ -8,6 +8,7 @@ pub mod images;
 pub mod ipc;
 pub mod models;
 pub mod readability;
+pub mod research;
 pub mod service;
 pub mod signals;
 pub mod storage;

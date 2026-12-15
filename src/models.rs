@@ -69,6 +69,7 @@ pub enum NavTarget {
     AiBriefing,
     Storylines,
     Discover,
+    Research,
     Category(String),
     Feed(i64),
 }
@@ -83,6 +84,7 @@ impl NavTarget {
             Self::AiBriefing => "AI Daily Briefing".into(),
             Self::Storylines => "Living Storylines".into(),
             Self::Discover => "Discover & Catalog".into(),
+            Self::Research => "Research".into(),
             Self::Category(cat) => cat.clone(),
             Self::Feed(id) => feeds
                 .iter()
