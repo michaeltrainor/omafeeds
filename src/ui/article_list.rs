@@ -349,7 +349,26 @@ impl OmafeedsApp {
             };
             list = list.child(row);
         }
+        if !self.article_list_end {
+            list = list.child(self.render_load_more_row(cx));
+        }
         list
+    }
+
+    fn render_load_more_row(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let t = self.theme.clone();
+        div()
+            .id("article-load-more")
+            .cursor_pointer()
+            .px_4()
+            .py_3()
+            .text_sm()
+            .text_color(t.accent)
+            .hover(|style| style.bg(t.surface_hover))
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.load_more_articles(cx);
+            }))
+            .child(format!("Load {} more", 250))
     }
 
     /// Google Reader compact Title-Only list row.
@@ -864,14 +883,17 @@ impl OmafeedsApp {
             grid = grid.child(card);
         }
 
-        div()
+        let mut scroll = div()
             .id("cards-scroll")
             .flex_1()
             .h_full()
             .overflow_y_scroll()
             .track_scroll(&self.list_scroll)
-            .child(grid)
-            .into_any_element()
+            .child(grid);
+        if !self.article_list_end {
+            scroll = scroll.child(self.render_load_more_row(cx));
+        }
+        scroll.into_any_element()
     }
 
     /// Google Reader Expanded / Full Post Style: complete readable posts streamed inline.
@@ -1226,6 +1248,9 @@ impl OmafeedsApp {
                 );
 
             stream = stream.child(post_card);
+        }
+        if !self.article_list_end {
+            stream = stream.child(self.render_load_more_row(cx));
         }
 
         div()

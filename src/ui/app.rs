@@ -22,6 +22,7 @@ use crate::config::UserSettings;
 use crate::feeds::{
     discover_and_fetch_feed, fetch_and_parse_feed, parse_content_blocks, repair_feed_from_site,
 };
+use crate::service::{fetch_feeds_concurrent, persist_feed_fetches};
 use crate::images::{cached_path_for, fetch_image_cached};
 use crate::ipc::{IpcCommand, IpcServerGuard, spawn_ipc_server};
 use crate::models::{
@@ -42,6 +43,8 @@ use crate::ui::context_menu::ContextMenuState;
 use crate::ui::nav_history::{NavEntry, NavHistory};
 use crate::ui::text_input::{TextInput, TextInputEvent, bind_text_input_keys};
 use crate::video::{LaunchOutcome, PlaybackPoll, VideoPlayer};
+
+const ARTICLE_PAGE_SIZE: usize = 250;
 
 actions!(
     omafeeds,
@@ -205,6 +208,8 @@ pub struct OmafeedsApp {
     pub feeds: Vec<Feed>,
     pub collapsed_categories: HashSet<String>,
     pub articles: Vec<Article>,
+    pub article_page_limit: usize,
+    pub article_list_end: bool,
     pub selected_article_id: Option<i64>,
     pub counts: SmartCounts,
     pub subscribed_urls: HashSet<String>,
@@ -372,6 +377,7 @@ impl OmafeedsApp {
             match event {
                 TextInputEvent::Changed(q) | TextInputEvent::Submit(q) => {
                     this.search_query = q.clone();
+                    this.article_page_limit = ARTICLE_PAGE_SIZE;
                     this.reload_articles(cx);
                 }
                 TextInputEvent::Escape => {
@@ -516,6 +522,8 @@ impl OmafeedsApp {
             feeds: Vec::new(),
             collapsed_categories: HashSet::new(),
             articles: Vec::new(),
+            article_page_limit: ARTICLE_PAGE_SIZE,
+            article_list_end: false,
             selected_article_id: None,
             counts: SmartCounts::default(),
             subscribed_urls: HashSet::new(),
@@ -616,10 +624,9 @@ impl OmafeedsApp {
         }
 
         // Fetch feeds automatically on first launch, when empty, or when feeds are stale.
+        // A fresh Daily edition is generated from the Morning Brief timer or the Refresh button.
         if first_run || app.counts.all == 0 || app.feeds_are_stale() {
             app.refresh_all_feeds(cx);
-        } else {
-            app.maybe_auto_refresh_briefing(cx);
         }
 
         app
@@ -833,23 +840,16 @@ impl OmafeedsApp {
     pub fn reload_all_from_db(&mut self, cx: &mut Context<Self>) {
         let muted = &self.settings.mute_keywords;
         if let Ok(db) = self.storage.lock() {
-            self.feeds = db.list_feeds_filtered(muted).unwrap_or_default();
-            self.counts = db.smart_counts_filtered(muted).unwrap_or_default();
             self.subscribed_urls = db.subscribed_urls().unwrap_or_default();
             self.digests = db.list_digests(15).unwrap_or_default();
             if self.selected_digest_id.is_none() {
                 self.selected_digest_id = self.digests.first().map(|d| d.id);
             }
-            self.breaking_articles = db
-                .query_articles_filtered(
-                    &NavTarget::AllArticles,
-                    false,
-                    "",
-                    muted,
-                    SortOrder::NewestFirst,
-                    30,
-                )
-                .unwrap_or_default();
+            self.breaking_articles = db.latest_distinct_sources(25).unwrap_or_default();
+            if !muted.is_empty() {
+                self.breaking_articles
+                    .retain(|article| !crate::signals::is_article_muted(article, muted));
+            }
             self.feed_health = db.list_feed_health().unwrap_or_default();
             self.cached_coverage_keys = db.list_cached_coverage_keys().unwrap_or_default();
             self.storylines = db.list_storylines().unwrap_or_default();
@@ -874,18 +874,22 @@ impl OmafeedsApp {
     pub fn reload_articles(&mut self, cx: &mut Context<Self>) {
         let muted = &self.settings.mute_keywords;
         if let Ok(db) = self.storage.lock() {
-            self.articles = db
+            let fetched = db
                 .query_articles_filtered(
                     &self.nav,
                     self.unread_only,
                     &self.search_query,
                     muted,
                     self.sort_order,
-                    250,
+                    self.article_page_limit + 1,
                 )
                 .unwrap_or_default();
-            self.counts = db.smart_counts_filtered(muted).unwrap_or_default();
-            self.feeds = db.list_feeds_filtered(muted).unwrap_or_default();
+            self.article_list_end = fetched.len() <= self.article_page_limit;
+            self.articles = fetched.into_iter().take(self.article_page_limit).collect();
+            if let Ok((counts, feeds)) = db.filtered_library(muted) {
+                self.counts = counts;
+                self.feeds = feeds;
+            }
         }
 
         // Preserve selection if still visible; in split views pick the first article automatically.
@@ -1087,6 +1091,7 @@ impl OmafeedsApp {
         self.focus_mode = false;
         self.error_message = None;
         self.selected_article_id = None;
+        self.article_page_limit = ARTICLE_PAGE_SIZE;
         self.list_scroll.set_offset(point(px(0.0), px(0.0)));
         self.reader_scroll.set_offset(point(px(0.0), px(0.0)));
         self.reload_articles(cx);
@@ -1146,8 +1151,10 @@ impl OmafeedsApp {
                 let muted = &self.settings.mute_keywords;
                 if let Ok(db) = self.storage.lock() {
                     let _ = db.set_article_read(article_id, true);
-                    self.counts = db.smart_counts_filtered(muted).unwrap_or_default();
-                    self.feeds = db.list_feeds_filtered(muted).unwrap_or_default();
+                    if let Ok((counts, feeds)) = db.filtered_library(muted) {
+                        self.counts = counts;
+                        self.feeds = feeds;
+                    }
                     let _ = refresh_bar_status_file(&db);
                 }
             }
@@ -1437,8 +1444,10 @@ impl OmafeedsApp {
         let muted = &self.settings.mute_keywords;
         if let Ok(db) = self.storage.lock() {
             let _ = db.set_article_read(article_id, next);
-            self.counts = db.smart_counts_filtered(muted).unwrap_or_default();
-            self.feeds = db.list_feeds_filtered(muted).unwrap_or_default();
+            if let Ok((counts, feeds)) = db.filtered_library(muted) {
+                self.counts = counts;
+                self.feeds = feeds;
+            }
             let _ = refresh_bar_status_file(&db);
         }
         cx.notify();
@@ -1454,7 +1463,10 @@ impl OmafeedsApp {
                     a.is_starred = starred;
                 }
             }
-            self.counts = db.smart_counts_filtered(muted).unwrap_or_default();
+            if let Ok((counts, feeds)) = db.filtered_library(muted) {
+                self.counts = counts;
+                self.feeds = feeds;
+            }
             cx.notify();
         }
     }
@@ -1469,7 +1481,10 @@ impl OmafeedsApp {
                     a.is_read_later = saved;
                 }
             }
-            self.counts = db.smart_counts_filtered(muted).unwrap_or_default();
+            if let Ok((counts, feeds)) = db.filtered_library(muted) {
+                self.counts = counts;
+                self.feeds = feeds;
+            }
             cx.notify();
         }
     }
@@ -1527,6 +1542,7 @@ impl OmafeedsApp {
         self.nav = NavTarget::AllArticles;
         self.unread_only = false;
         self.search_query.clear();
+        self.article_page_limit = ARTICLE_PAGE_SIZE;
         if self.view_mode == PresentationMode::Post {
             self.view_mode = PresentationMode::Magazine;
         }
@@ -1570,8 +1586,10 @@ impl OmafeedsApp {
             let muted = &self.settings.mute_keywords;
             if let Ok(db) = self.storage.lock() {
                 let _ = db.set_article_read(article_id, true);
-                self.counts = db.smart_counts_filtered(muted).unwrap_or_default();
-                self.feeds = db.list_feeds_filtered(muted).unwrap_or_default();
+                if let Ok((counts, feeds)) = db.filtered_library(muted) {
+                    self.counts = counts;
+                    self.feeds = feeds;
+                }
                 let _ = refresh_bar_status_file(&db);
             }
         }
@@ -1765,45 +1783,24 @@ impl OmafeedsApp {
             let summary = cx
                 .background_executor()
                 .spawn(async move {
-                    let mut new_articles = 0usize;
-                    let mut new_article_ids = Vec::new();
-                    let mut failures = 0usize;
-                    let total = feeds_snapshot.len();
-
-                    for feed in feeds_snapshot {
-                        match fetch_and_parse_feed(&feed.url) {
-                            Ok(fetched) => {
-                                if let Ok(db) = storage.lock() {
-                                    let _ = db.record_feed_fetch_success(
-                                        feed.id,
-                                        Some(&fetched.title),
-                                        Some(&fetched.site_url),
-                                        Some(&fetched.description),
-                                        fetched.icon_url.as_deref(),
-                                    );
-                                    if let Ok(ids) =
-                                        db.upsert_articles_returning_new_ids(feed.id, &fetched.articles)
-                                    {
-                                        new_articles += ids.len();
-                                        new_article_ids.extend(ids);
-                                    }
-                                }
-                            }
-                            Err(err) => {
-                                failures += 1;
-                                if let Ok(db) = storage.lock() {
-                                    let _ = db.record_feed_fetch_error(feed.id, &err.to_string());
-                                }
-                            }
-                        }
-                    }
+                    let feeds = storage
+                        .lock()
+                        .map_err(|_| anyhow::anyhow!("database lock poisoned"))?
+                        .list_feeds()?;
+                    let urls: Vec<String> = feeds.iter().map(|feed| feed.url.clone()).collect();
+                    let fetched = fetch_feeds_concurrent(&urls);
+                    let db = storage
+                        .lock()
+                        .map_err(|_| anyhow::anyhow!("database lock poisoned"))?;
+                    let synced = persist_feed_fetches(&db, &feeds, fetched)?;
+                    drop(db);
 
                     let mut watchlist_hits = 0usize;
-                    if !new_article_ids.is_empty() && !watchlist_topics.is_empty() {
+                    if !synced.new_article_ids.is_empty() && !watchlist_topics.is_empty() {
                         let newly_added = storage
                             .lock()
                             .ok()
-                            .and_then(|db| db.get_articles_by_ids(&new_article_ids).ok())
+                            .and_then(|db| db.get_articles_by_ids(&synced.new_article_ids).ok())
                             .unwrap_or_default();
                         let matched: Vec<(&Article, Vec<String>)> = newly_added
                             .iter()
@@ -1826,34 +1823,79 @@ impl OmafeedsApp {
                         }
                     }
 
-                    (total, new_articles, failures, watchlist_hits)
+                    Ok::<_, anyhow::Error>((synced, watchlist_hits))
                 })
                 .await;
 
             let _ = this.update(cx, |app, cx| {
                 app.refreshing = false;
-                let (total, new_articles, failures, watchlist_hits) = summary;
-                let watch_note = if watchlist_hits > 0 {
-                    format!(" · ★ {watchlist_hits} watchlist")
-                } else {
-                    String::new()
-                };
-                app.status_message = Some(if failures == 0 {
-                    format!("Synced {total} feeds · {new_articles} new articles{watch_note}")
-                } else {
-                    format!(
-                        "Synced {total} feeds · {new_articles} new · {failures} failed{watch_note}"
-                    )
-                });
-                app.reload_all_from_db(cx);
-                if new_articles > 0 && app.nav == NavTarget::AiBriefing {
-                    app.generate_daily_briefing(cx);
-                } else {
-                    app.maybe_auto_refresh_briefing(cx);
+                match summary {
+                    Ok((synced, watchlist_hits)) => {
+                        let watch_note = if watchlist_hits > 0 {
+                            format!(" · ★ {watchlist_hits} watchlist")
+                        } else {
+                            String::new()
+                        };
+                        app.status_message = Some(if synced.failures == 0 {
+                            format!(
+                                "Synced {} feeds · {} new articles{watch_note}",
+                                synced.feeds, synced.new_articles
+                            )
+                        } else {
+                            format!(
+                                "Synced {} feeds · {} new · {} failed{watch_note}",
+                                synced.feeds, synced.new_articles, synced.failures
+                            )
+                        });
+                    }
+                    Err(err) => {
+                        app.error_message = Some(format!("Refresh failed: {err}"));
+                    }
                 }
+                app.reload_all_from_db(cx);
             });
         })
         .detach();
+    }
+
+    pub fn load_more_articles(&mut self, cx: &mut Context<Self>) {
+        if self.article_list_end {
+            return;
+        }
+        self.article_page_limit = self.article_page_limit.saturating_add(ARTICLE_PAGE_SIZE);
+        self.reload_articles(cx);
+    }
+
+    pub fn catch_up_to_edition(&mut self, cx: &mut Context<Self>) {
+        let digest = self
+            .selected_digest_id
+            .and_then(|id| self.digests.iter().find(|digest| digest.id == id))
+            .cloned();
+        let Some(digest) = digest else {
+            self.error_message = Some("Open a Daily edition before catching up.".into());
+            cx.notify();
+            return;
+        };
+        let keep = DailyBriefEdition::from_digest_content(&digest.content)
+            .map(|edition| edition_keep_ids(&edition))
+            .unwrap_or_default();
+        let marked = self
+            .storage
+            .lock()
+            .ok()
+            .and_then(|db| db.mark_read_before(digest.created_at, &keep).ok());
+        match marked {
+            Some(count) => {
+                self.status_message = Some(format!(
+                    "Caught up · {count} older stories marked read. This edition stays unread."
+                ));
+                self.error_message = None;
+            }
+            None => {
+                self.error_message = Some("Could not update read state.".into());
+            }
+        }
+        self.reload_all_from_db(cx);
     }
 
     pub fn submit_add_feed(&mut self, cx: &mut Context<Self>) {
@@ -3387,6 +3429,37 @@ impl Render for OmafeedsApp {
 
         root
     }
+}
+
+fn edition_keep_ids(edition: &DailyBriefEdition) -> Vec<i64> {
+    let mut ids = Vec::new();
+    let mut push = |story: &crate::models::BriefStory| {
+        if story.article_id > 0 {
+            ids.push(story.article_id);
+        }
+        for coverage in &story.also_covered_by {
+            if coverage.article_id > 0 {
+                ids.push(coverage.article_id);
+            }
+        }
+    };
+    if let Some(lead) = &edition.lead_story {
+        push(lead);
+    }
+    for story in &edition.top_stories {
+        push(story);
+    }
+    for section in &edition.sections {
+        for story in &section.stories {
+            push(story);
+        }
+    }
+    for story in &edition.deep_reads {
+        push(story);
+    }
+    ids.sort_unstable();
+    ids.dedup();
+    ids
 }
 
 impl OmafeedsApp {

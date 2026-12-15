@@ -1899,6 +1899,25 @@ impl OmafeedsApp {
                             )
                             .child(
                                 div()
+                                    .id("briefing-catch-up-btn")
+                                    .cursor_pointer()
+                                    .px_3p5()
+                                    .py_1p5()
+                                    .rounded(t.small_radius())
+                                    .bg(t.bg_elevated)
+                                    .border_1()
+                                    .border_color(t.border_subtle)
+                                    .text_xs()
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .text_color(t.fg)
+                                    .hover(|style| style.bg(t.surface_hover).text_color(t.fg_bright))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.catch_up_to_edition(cx);
+                                    }))
+                                    .child("Catch up"),
+                            )
+                            .child(
+                                div()
                                     .id("briefing-generate-btn")
                                     .cursor_pointer()
                                     .px_3p5()

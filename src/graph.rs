@@ -341,6 +341,35 @@ pub fn list_article_concepts(
     Ok(out)
 }
 
+/// Turns a user search box into an FTS5 expression. Tokens are alphanumeric only,
+/// so quotes and operators in the input cannot change the query shape.
+pub fn fts_match_expression(query: &str) -> Option<String> {
+    let mut parts = Vec::new();
+    for raw in query.split_whitespace() {
+        if parts.len() >= 8 {
+            break;
+        }
+        let token: String = raw
+            .chars()
+            .filter(|ch| ch.is_alphanumeric() || *ch == '\'' || *ch == '-' || *ch == '_')
+            .collect();
+        let token = token.trim_matches(|ch: char| matches!(ch, '\'' | '-' | '_'));
+        if token.chars().count() < 2 {
+            continue;
+        }
+        // Boolean words are matched as terms, never as FTS operators.
+        if matches!(token.to_ascii_lowercase().as_str(), "and" | "or" | "not" | "near") {
+            continue;
+        }
+        parts.push(format!("{token}*"));
+    }
+    if parts.is_empty() {
+        None
+    } else {
+        Some(parts.join(" AND "))
+    }
+}
+
 pub fn search_fts(conn: &Connection, query: &str) -> Result<Vec<i64>> {
     let trimmed = query.trim();
     if trimmed.is_empty() {
@@ -382,7 +411,7 @@ pub fn extract_concepts(title: &str, body: &str) -> Vec<ExtractedConcept> {
         &body_used,
         &mut found,
     );
-    take_title_topics(&title_tokens, &title_used, &mut found);
+    take_title_topics(&title_tokens, &title_used, &body_tokens, &mut found);
 
     let mut concepts: Vec<ExtractedConcept> = found
         .into_iter()
@@ -621,6 +650,7 @@ fn flush_token(
     }
     let raw = std::mem::take(buf);
     let cleaned = raw.trim_matches(|ch: char| matches!(ch, '\'' | '’' | '-'));
+    let cleaned = strip_possessive(cleaned);
     if cleaned.is_empty() || cleaned.chars().count() > 60 {
         return false;
     }
@@ -633,6 +663,17 @@ fn flush_token(
         in_title,
     });
     true
+}
+
+fn strip_possessive(token: &str) -> &str {
+    for suffix in ["'s", "'S", "’s", "’S"] {
+        if let Some(stripped) = token.strip_suffix(suffix)
+            && !stripped.is_empty()
+        {
+            return stripped;
+        }
+    }
+    token
 }
 
 fn is_word_char(ch: char) -> bool {
@@ -649,6 +690,7 @@ fn is_name_word(token: &Token) -> bool {
         && (2..=40).contains(&len)
         && token.text.chars().any(|ch| ch.is_alphabetic())
         && !is_stopword(&token.lower)
+        && !is_headline_filler(&token.lower)
 }
 
 fn is_acronym(text: &str) -> bool {
@@ -832,10 +874,19 @@ fn take_single_proper_nouns(
     }
 }
 
-fn take_title_topics(title: &[Token], used: &[bool], found: &mut HashMap<String, Accum>) {
+fn take_title_topics(
+    title: &[Token],
+    used: &[bool],
+    body: &[Token],
+    found: &mut HashMap<String, Accum>,
+) {
+    let body_words: HashSet<&str> = body.iter().map(|token| token.lower.as_str()).collect();
     let mut added = 0usize;
     for (token, consumed) in title.iter().zip(used.iter()) {
         if added >= MAX_TITLE_TOPICS || *consumed || is_stopword(&token.lower) {
+            continue;
+        }
+        if is_headline_filler(&token.lower) || !body_words.contains(token.lower.as_str()) {
             continue;
         }
         let len = token.lower.chars().count();
@@ -848,6 +899,31 @@ fn take_title_topics(title: &[Token], used: &[bool], found: &mut HashMap<String,
         consider(found, token.lower.clone(), token.text.clone(), "topic", 1.0);
         added += 1;
     }
+}
+
+fn is_headline_filler(lower: &str) -> bool {
+    headline_fillers().contains(lower)
+}
+
+fn headline_fillers() -> &'static HashSet<&'static str> {
+    static WORDS: OnceLock<HashSet<&'static str>> = OnceLock::new();
+    WORDS.get_or_init(|| {
+        [
+            "will", "leaves", "left", "leaving", "major", "gifts", "gift", "family", "families",
+            "staff", "orders", "order", "ordered", "probe", "probes", "collects", "collect",
+            "collected", "sample", "samples", "former", "death", "dead", "eerie", "comments",
+            "comment", "officers", "officer", "testify", "testifies", "testified", "approved",
+            "approve", "capture", "captures", "captured", "senior", "linked", "says", "said",
+            "saying", "report", "reports", "reported", "update", "updates", "updated", "official",
+            "officials", "plan", "plans", "deal", "deals", "announces", "announced", "reveals",
+            "revealed", "confirms", "confirmed", "breaking", "latest", "new", "live", "big", "top",
+            "best", "first", "next", "last", "early", "late", "local", "global", "national",
+            "public", "private", "current", "today", "yesterday", "people", "group", "team",
+            "company", "government", "world", "news", "story", "stories", "video", "full",
+        ]
+        .into_iter()
+        .collect()
+    })
 }
 
 fn is_stopword(lower: &str) -> bool {

@@ -156,27 +156,6 @@ impl Storage {
                 created_at TEXT NOT NULL
             );
 
-            CREATE TABLE IF NOT EXISTS dossiers (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                name TEXT NOT NULL,
-                notes TEXT NOT NULL DEFAULT '',
-                synthesis_json TEXT,
-                synthesis_agent TEXT,
-                synthesis_at TEXT,
-                created_at TEXT NOT NULL,
-                updated_at TEXT NOT NULL
-            );
-
-            CREATE TABLE IF NOT EXISTS dossier_items (
-                dossier_id INTEGER NOT NULL REFERENCES dossiers(id) ON DELETE CASCADE,
-                article_id INTEGER NOT NULL REFERENCES articles(id) ON DELETE CASCADE,
-                annotation TEXT NOT NULL DEFAULT '',
-                pinned_at TEXT NOT NULL,
-                PRIMARY KEY (dossier_id, article_id)
-            );
-
-            CREATE INDEX IF NOT EXISTS idx_dossier_items_article ON dossier_items(article_id);
-
             CREATE TABLE IF NOT EXISTS story_bridges (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 cache_key TEXT NOT NULL,
@@ -213,6 +192,7 @@ impl Storage {
             ",
         )?;
         self.ensure_feed_health_columns()?;
+        self.drop_retired_dossier_tables()?;
         self.migrate_articles_full_content_columns()?;
         self.migrate_digests_columns()?;
         self.migrate_catalog_columns()?;
@@ -244,6 +224,26 @@ impl Storage {
             }
         }
         Ok(())
+    }
+
+    fn drop_retired_dossier_tables(&self) -> Result<()> {
+        self.conn.execute_batch(
+            "DROP TABLE IF EXISTS dossier_items;
+             DROP TABLE IF EXISTS dossiers;",
+        )?;
+        Ok(())
+    }
+
+    pub fn table_names(&self) -> Result<Vec<String>> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT name FROM sqlite_master WHERE type = 'table' ORDER BY name")?;
+        let rows = stmt.query_map([], |row| row.get(0))?;
+        let mut names = Vec::new();
+        for row in rows {
+            names.push(row?);
+        }
+        Ok(names)
     }
 
     fn ensure_feed_health_columns(&self) -> Result<()> {
@@ -780,7 +780,20 @@ impl Storage {
         }
 
         let trimmed_search = search_query.trim();
-        if !trimmed_search.is_empty() {
+        let fts_expr = if trimmed_search.is_empty() {
+            None
+        } else {
+            crate::graph::fts_match_expression(trimmed_search)
+        };
+        if let Some(expr) = &fts_expr {
+            let pattern = format!("%{}%", trimmed_search.to_lowercase());
+            sql.push_str(
+                " AND (a.id IN (SELECT rowid FROM articles_fts WHERE articles_fts MATCH ?) OR lower(f.title) LIKE ? OR lower(COALESCE(a.author, '')) LIKE ?)",
+            );
+            dyn_params.push(rusqlite::types::Value::Text(expr.clone()));
+            dyn_params.push(rusqlite::types::Value::Text(pattern.clone()));
+            dyn_params.push(rusqlite::types::Value::Text(pattern));
+        } else if !trimmed_search.is_empty() {
             let pattern = format!("%{}%", trimmed_search.to_lowercase());
             sql.push_str(
                 " AND (lower(a.title) LIKE ? OR lower(a.summary) LIKE ? OR lower(a.content_text) LIKE ? OR lower(COALESCE(a.full_content_text, '')) LIKE ? OR lower(f.title) LIKE ? OR lower(COALESCE(a.author, '')) LIKE ?)",
@@ -794,15 +807,50 @@ impl Storage {
             SortOrder::NewestFirst => "DESC",
             SortOrder::OldestFirst => "ASC",
         };
+        sql.push_str(&format!(" ORDER BY a.published_at {order}"));
+
         if mute_keywords.is_empty() {
-            sql.push_str(&format!(" ORDER BY a.published_at {order} LIMIT ?"));
+            sql.push_str(" LIMIT ?");
             dyn_params.push(rusqlite::types::Value::Integer(limit as i64));
-        } else {
-            sql.push_str(&format!(" ORDER BY a.published_at {order}"));
+            return self.collect_articles(&sql, &dyn_params);
         }
 
-        let mut stmt = self.conn.prepare(&sql)?;
-        let rows = stmt.query_map(rusqlite::params_from_iter(dyn_params.iter()), |row| {
+        // Mute rules need word boundaries for short tokens, so filter in pages
+        // instead of loading every article body.
+        sql.push_str(" LIMIT ? OFFSET ?");
+        let mut out = Vec::new();
+        let mut offset = 0i64;
+        let batch = 400i64;
+        for _ in 0..50 {
+            let mut page_params = dyn_params.clone();
+            page_params.push(rusqlite::types::Value::Integer(batch));
+            page_params.push(rusqlite::types::Value::Integer(offset));
+            let page = self.collect_articles(&sql, &page_params)?;
+            let page_len = page.len();
+            for article in page {
+                if is_article_muted(&article, mute_keywords) {
+                    continue;
+                }
+                out.push(article);
+                if out.len() >= limit {
+                    return Ok(out);
+                }
+            }
+            if page_len < batch as usize {
+                break;
+            }
+            offset += batch;
+        }
+        Ok(out)
+    }
+
+    fn collect_articles(
+        &self,
+        sql: &str,
+        params: &[rusqlite::types::Value],
+    ) -> Result<Vec<Article>> {
+        let mut stmt = self.conn.prepare(sql)?;
+        let rows = stmt.query_map(rusqlite::params_from_iter(params.iter()), |row| {
             let pub_raw: String = row.get(12)?;
             let published_at = DateTime::parse_from_rfc3339(&pub_raw)
                 .map(|dt| dt.with_timezone(&Utc))
@@ -835,19 +883,76 @@ impl Storage {
                     .map(|dt| dt.with_timezone(&Utc)),
             })
         })?;
-
         let mut out = Vec::new();
-        for r in rows {
-            let article = r?;
-            if !mute_keywords.is_empty() && is_article_muted(&article, mute_keywords) {
-                continue;
-            }
-            out.push(article);
-            if out.len() >= limit {
-                break;
-            }
+        for row in rows {
+            out.push(row?);
         }
         Ok(out)
+    }
+
+    /// Sidebar counts and feed badges. Mute rules are applied in one pass.
+    pub fn filtered_library(
+        &self,
+        mute_keywords: &[String],
+    ) -> Result<(crate::models::SmartCounts, Vec<Feed>)> {
+        let mut feeds = self.list_feeds()?;
+        if mute_keywords.is_empty() {
+            return Ok((self.smart_counts()?, feeds));
+        }
+        let mut counts = crate::models::SmartCounts::default();
+        let mut per_feed: std::collections::HashMap<i64, (usize, usize)> =
+            std::collections::HashMap::new();
+        let mut stmt = self.conn.prepare(
+            "SELECT a.feed_id, a.title, a.summary, f.title, COALESCE(a.author, ''), a.is_read, a.is_starred, a.is_read_later
+             FROM articles a
+             JOIN feeds f ON f.id = a.feed_id",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            Ok((
+                row.get::<_, i64>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, String>(3)?,
+                row.get::<_, String>(4)?,
+                row.get::<_, i64>(5)? != 0,
+                row.get::<_, i64>(6)? != 0,
+                row.get::<_, i64>(7)? != 0,
+            ))
+        })?;
+        for row in rows {
+            let (feed_id, title, summary, feed_title, author, is_read, is_starred, is_read_later) =
+                row?;
+            let muted = mute_keywords.iter().any(|kw| {
+                matches_keyword(&title, kw)
+                    || matches_keyword(&summary, kw)
+                    || matches_keyword(&feed_title, kw)
+                    || matches_keyword(&author, kw)
+            });
+            if muted {
+                continue;
+            }
+            counts.all += 1;
+            if !is_read {
+                counts.unread += 1;
+            }
+            if is_starred {
+                counts.starred += 1;
+            }
+            if is_read_later {
+                counts.read_later += 1;
+            }
+            let entry = per_feed.entry(feed_id).or_insert((0, 0));
+            entry.1 += 1;
+            if !is_read {
+                entry.0 += 1;
+            }
+        }
+        for feed in &mut feeds {
+            let (unread, total) = per_feed.get(&feed.id).copied().unwrap_or((0, 0));
+            feed.unread_count = unread;
+            feed.total_count = total;
+        }
+        Ok((counts, feeds))
     }
 
     pub fn list_feeds_filtered(&self, mute_keywords: &[String]) -> Result<Vec<Feed>> {
@@ -1171,6 +1276,100 @@ impl Storage {
             |r| r.get(0),
         )?;
         Ok(count as usize)
+    }
+
+    pub fn get_meta(&self, key: &str) -> Result<Option<String>> {
+        let value = self
+            .conn
+            .query_row(
+                "SELECT value FROM app_meta WHERE key = ?1",
+                params![key],
+                |row| row.get(0),
+            )
+            .optional()?;
+        Ok(value)
+    }
+
+    pub fn set_meta(&self, key: &str, value: &str) -> Result<()> {
+        self.conn.execute(
+            "INSERT OR REPLACE INTO app_meta (key, value) VALUES (?1, ?2)",
+            params![key, value],
+        )?;
+        Ok(())
+    }
+
+    /// When the user last pressed Catch up. Absent means the bar looks at the last day.
+    pub fn attention_since(&self) -> Result<DateTime<Utc>> {
+        if let Some(raw) = self.get_meta("attention_since")?
+            && let Ok(parsed) = DateTime::parse_from_rfc3339(&raw)
+        {
+            return Ok(parsed.with_timezone(&Utc));
+        }
+        Ok(Utc::now() - chrono::Duration::hours(24))
+    }
+
+    /// Unread articles first stored after `since`. This is the bar badge, not the lifetime unread count.
+    pub fn count_arrived_unread_since(&self, since: DateTime<Utc>) -> Result<usize> {
+        let count: i64 = self.conn.query_row(
+            "SELECT COUNT(*) FROM articles WHERE is_read = 0 AND fetched_at >= ?1",
+            params![since.to_rfc3339()],
+            |r| r.get(0),
+        )?;
+        Ok(count as usize)
+    }
+
+    pub fn attention_unread_count(&self) -> Result<usize> {
+        self.count_arrived_unread_since(self.attention_since()?)
+    }
+
+    /// Marks unread articles published before `cutoff` as read, leaving `keep_ids` unread.
+    pub fn mark_read_before(&self, cutoff: DateTime<Utc>, keep_ids: &[i64]) -> Result<usize> {
+        let changed = if keep_ids.is_empty() {
+            self.conn.execute(
+                "UPDATE articles SET is_read = 1 WHERE is_read = 0 AND published_at < ?1",
+                params![cutoff.to_rfc3339()],
+            )?
+        } else {
+            let placeholders = vec!["?"; keep_ids.len()].join(", ");
+            let sql = format!(
+                "UPDATE articles SET is_read = 1 WHERE is_read = 0 AND published_at < ?1 AND id NOT IN ({placeholders})"
+            );
+            let mut values = Vec::with_capacity(1 + keep_ids.len());
+            values.push(rusqlite::types::Value::Text(cutoff.to_rfc3339()));
+            for id in keep_ids {
+                values.push(rusqlite::types::Value::Integer(*id));
+            }
+            self.conn
+                .execute(&sql, rusqlite::params_from_iter(values.iter()))?
+        };
+        self.set_meta("attention_since", &Utc::now().to_rfc3339())?;
+        Ok(changed)
+    }
+
+    /// Newest articles with at most one row per feed, so the wire does not repeat a source.
+    pub fn latest_distinct_sources(&self, limit: usize) -> Result<Vec<Article>> {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        let scan = limit.saturating_mul(8).max(limit);
+        let recent = self.query_articles(
+            &crate::models::NavTarget::AllArticles,
+            false,
+            "",
+            crate::models::SortOrder::NewestFirst,
+            scan,
+        )?;
+        let mut seen = HashSet::new();
+        let mut out = Vec::new();
+        for article in recent {
+            if seen.insert(article.feed_id) {
+                out.push(article);
+                if out.len() >= limit {
+                    break;
+                }
+            }
+        }
+        Ok(out)
     }
 
     pub fn set_article_read(&self, article_id: i64, is_read: bool) -> Result<()> {

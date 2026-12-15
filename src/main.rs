@@ -12,7 +12,6 @@ use omafeeds::agent::{
 };
 use omafeeds::catalog::fetch_community_directories;
 use omafeeds::config::UserSettings;
-use omafeeds::feeds::fetch_and_parse_feed;
 use omafeeds::ipc::{IpcCommand, try_send_to_running_instance};
 use omafeeds::models::{NavTarget, PresentationMode};
 use omafeeds::service::{
@@ -21,10 +20,7 @@ use omafeeds::service::{
     run_headless_brief,
 };
 use omafeeds::storage::Storage;
-use omafeeds::top_stories::{
-    DEFAULT_TOP_STORIES_LIMIT, build_top_stories_snapshot, default_bar_status_path,
-    refresh_bar_status_file, write_snapshot_atomic,
-};
+use omafeeds::top_stories::{default_bar_status_path, refresh_bar_status_file, write_snapshot_atomic};
 use omafeeds::ui::app::{ActiveModal, LaunchOptions, OmafeedsApp, bind_app_keys};
 
 fn main() -> ExitCode {
@@ -50,7 +46,8 @@ fn main() -> ExitCode {
             "discover" => return cli_discover(&args[i + 1..]),
             "sync-catalog" => return cli_sync_catalog(&args[i + 1..]),
             "fill-catalog" => return cli_fill_catalog(&args[i + 1..]),
-            "export-opml" => return cli_export_opml(),
+            "export-opml" => return cli_export_opml(&args[i + 1..]),
+            "import-opml" => return cli_import_opml(&args[i + 1..]),
             "top-stories" => return cli_top_stories(&args[i + 1..]),
             "open" => {}
             "--article" => {
@@ -89,7 +86,10 @@ fn main() -> ExitCode {
                 eprintln!("Unknown option: {other}\nRun `omafeeds --help` for usage.");
                 return ExitCode::from(2);
             }
-            _ => {}
+            other => {
+                eprintln!("Unknown command: {other}\nRun `omafeeds --help` for usage.");
+                return ExitCode::from(2);
+            }
         }
         i += 1;
     }
@@ -130,6 +130,7 @@ Usage:\n  \
   omafeeds top-stories [--json]         Print top 5 stories & unread/breaking status\n  \
   omafeeds agents [--json]              List detected Omarchy AI agents\n  \
   omafeeds sync [--json]                Refresh all subscribed feeds headlessly\n  \
+  omafeeds import-opml <file>           Subscribe to feeds from an OPML file\n  \
   omafeeds brief [--sync] [--notify] [--json]\n                                       Generate & save a deduplicated Daily Brief headlessly\n  \
   omafeeds service <enable|disable|status> [--at <time>] [--json]\n                                       Manage the user systemd Morning Brief timer\n  \
   omafeeds discover <topic> [--json]    Search feeds (cache-first, then Omarchy agent)\n  \
@@ -143,6 +144,10 @@ Usage:\n  \
 }
 
 fn cli_agents(args: &[String]) -> ExitCode {
+    if let Some(unknown) = unknown_flag(args, &["--json"]) {
+        eprintln!("Unknown option for `omafeeds agents`: {unknown}\nUsage: omafeeds agents [--json]");
+        return ExitCode::from(2);
+    }
     let as_json = args.iter().any(|a| a == "--json");
     let agents = discover_agents();
     if as_json {
@@ -174,7 +179,21 @@ fn cli_agents(args: &[String]) -> ExitCode {
     ExitCode::SUCCESS
 }
 
+fn unknown_flag<'a>(args: &'a [String], allowed: &[&str]) -> Option<&'a str> {
+    args.iter().find_map(|arg| {
+        if arg.starts_with('-') && !allowed.contains(&arg.as_str()) {
+            Some(arg.as_str())
+        } else {
+            None
+        }
+    })
+}
+
 fn cli_sync(args: &[String]) -> ExitCode {
+    if let Some(unknown) = unknown_flag(args, &["--json"]) {
+        eprintln!("Unknown option for `omafeeds sync`: {unknown}\nUsage: omafeeds sync [--json]");
+        return ExitCode::from(2);
+    }
     let as_json = args.iter().any(|a| a == "--json");
     let db = match Storage::open_default() {
         Ok(db) => db,
@@ -184,51 +203,32 @@ fn cli_sync(args: &[String]) -> ExitCode {
         }
     };
     let _ = db.seed_defaults_if_first_run();
-    let feeds = db.list_feeds().unwrap_or_default();
-    let mut new_articles = 0usize;
-    let mut failures = 0usize;
-    for feed in &feeds {
-        match fetch_and_parse_feed(&feed.url) {
-            Ok(fetched) => {
-                let _ = db.record_feed_fetch_success(
-                    feed.id,
-                    Some(&fetched.title),
-                    Some(&fetched.site_url),
-                    Some(&fetched.description),
-                    fetched.icon_url.as_deref(),
-                );
-                if let Ok(n) = db.upsert_articles(feed.id, &fetched.articles) {
-                    new_articles += n;
-                }
-            }
-            Err(err) => {
-                failures += 1;
-                let _ = db.record_feed_fetch_error(feed.id, &err.to_string());
-            }
+    let summary = match omafeeds::service::sync_all_feeds(&db) {
+        Ok(summary) => summary,
+        Err(err) => {
+            eprintln!("error: {err}");
+            return ExitCode::FAILURE;
         }
-    }
+    };
     let _ = refresh_bar_status_file(&db);
     if as_json {
-        println!(
-            "{}",
-            serde_json::json!({
-                "feeds": feeds.len(),
-                "new_articles": new_articles,
-                "failures": failures,
-            })
-        );
+        println!("{}", serde_json::to_string_pretty(&summary).unwrap_or_default());
     } else {
         println!(
             "Synced {} feeds: {} new articles ({} failures)",
-            feeds.len(),
-            new_articles,
-            failures
+            summary.feeds, summary.new_articles, summary.failures
         );
     }
     ExitCode::SUCCESS
 }
 
 fn cli_sync_catalog(args: &[String]) -> ExitCode {
+    if let Some(unknown) = unknown_flag(args, &["--json"]) {
+        eprintln!(
+            "Unknown option for `omafeeds sync-catalog`: {unknown}\nUsage: omafeeds sync-catalog [--json]"
+        );
+        return ExitCode::from(2);
+    }
     let as_json = args.iter().any(|a| a == "--json");
     let db = match Storage::open_default() {
         Ok(db) => db,
@@ -267,6 +267,12 @@ fn cli_sync_catalog(args: &[String]) -> ExitCode {
 }
 
 fn cli_discover(args: &[String]) -> ExitCode {
+    if let Some(unknown) = unknown_flag(args, &["--json", "--force-agent"]) {
+        eprintln!(
+            "Unknown option for `omafeeds discover`: {unknown}\nUsage: omafeeds discover <topic> [--json] [--force-agent]"
+        );
+        return ExitCode::from(2);
+    }
     let as_json = args.iter().any(|a| a == "--json");
     let force_agent = args.iter().any(|a| a == "--force-agent");
     let topic: Vec<&str> = args
@@ -367,6 +373,12 @@ fn cli_discover(args: &[String]) -> ExitCode {
 }
 
 fn cli_fill_catalog(args: &[String]) -> ExitCode {
+    if let Some(unknown) = unknown_flag(args, &["--json"]) {
+        eprintln!(
+            "Unknown option for `omafeeds fill-catalog`: {unknown}\nUsage: omafeeds fill-catalog <category> [--json]"
+        );
+        return ExitCode::from(2);
+    }
     let as_json = args.iter().any(|a| a == "--json");
     let cat_parts: Vec<&str> = args
         .iter()
@@ -424,7 +436,11 @@ fn cli_fill_catalog(args: &[String]) -> ExitCode {
     }
 }
 
-fn cli_export_opml() -> ExitCode {
+fn cli_export_opml(args: &[String]) -> ExitCode {
+    if let Some(unknown) = args.first() {
+        eprintln!("Unknown option for `omafeeds export-opml`: {unknown}\nUsage: omafeeds export-opml");
+        return ExitCode::from(2);
+    }
     match Storage::open_default().and_then(|db| db.export_opml()) {
         Ok(xml) => {
             println!("{xml}");
@@ -682,16 +698,66 @@ Usage: omafeeds service <enable|disable|status> [--at <time>] [--no-notify] [--a
     }
 }
 
+fn cli_import_opml(args: &[String]) -> ExitCode {
+    let Some(path) = args.first() else {
+        eprintln!("Usage: omafeeds import-opml <file>");
+        return ExitCode::from(2);
+    };
+    if path.starts_with('-') || args.len() != 1 {
+        eprintln!("Usage: omafeeds import-opml <file>");
+        return ExitCode::from(2);
+    }
+    let xml = match std::fs::read_to_string(path) {
+        Ok(xml) => xml,
+        Err(err) => {
+            eprintln!("error: reading {path}: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let db = match Storage::open_default() {
+        Ok(db) => db,
+        Err(err) => {
+            eprintln!("error: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+    match db.import_opml(&xml) {
+        Ok(count) => {
+            println!("Imported {count} feeds from {path}");
+            ExitCode::SUCCESS
+        }
+        Err(err) => {
+            eprintln!("error: {err}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
 fn cli_top_stories(args: &[String]) -> ExitCode {
-    let as_json = args.iter().any(|a| a == "--json");
-    let mut limit = DEFAULT_TOP_STORIES_LIMIT;
+    if let Some(unknown) = unknown_flag(args, &["--json", "--limit"]) {
+        eprintln!(
+            "Unknown option for `omafeeds top-stories`: {unknown}\nUsage: omafeeds top-stories [--json] [--limit <1-10>]"
+        );
+        return ExitCode::from(2);
+    }
+    let as_json = args.iter().any(|arg| arg == "--json");
+    let mut limit_override = None;
     let mut i = 0;
     while i < args.len() {
-        if args[i] == "--limit"
-            && let Some(raw) = args.get(i + 1)
-            && let Ok(parsed) = raw.parse::<usize>()
-        {
-            limit = parsed.clamp(1, 10);
+        if args[i] == "--limit" {
+            let Some(raw) = args.get(i + 1) else {
+                eprintln!("--limit requires a number from 1 to 10");
+                return ExitCode::from(2);
+            };
+            let Ok(parsed) = raw.parse::<usize>() else {
+                eprintln!("Invalid --limit value: {raw}");
+                return ExitCode::from(2);
+            };
+            if !(1..=10).contains(&parsed) {
+                eprintln!("--limit must be from 1 to 10");
+                return ExitCode::from(2);
+            }
+            limit_override = Some(parsed);
             i += 1;
         }
         i += 1;
@@ -705,7 +771,14 @@ fn cli_top_stories(args: &[String]) -> ExitCode {
         }
     };
     let _ = db.seed_defaults_if_first_run();
-    let snapshot = match build_top_stories_snapshot(&db, limit) {
+    let settings = UserSettings::load();
+    let snapshot = match limit_override {
+        Some(limit) => omafeeds::top_stories::build_top_stories_snapshot_with_settings_and_limit(
+            &db, &settings, limit,
+        ),
+        None => omafeeds::top_stories::build_top_stories_snapshot_with_settings(&db, &settings),
+    };
+    let snapshot = match snapshot {
         Ok(s) => s,
         Err(e) => {
             eprintln!("error: {e}");
@@ -721,7 +794,7 @@ fn cli_top_stories(args: &[String]) -> ExitCode {
         );
     } else {
         println!(
-            "Omafeeds · {} unread · {} breaking",
+            "Omafeeds · {} new · {} breaking",
             snapshot.unread_count, snapshot.breaking_count
         );
         for (idx, s) in snapshot.stories.iter().enumerate() {

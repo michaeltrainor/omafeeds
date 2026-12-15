@@ -35,6 +35,25 @@ pub struct FetchedFeed {
     pub articles: Vec<ParsedArticle>,
 }
 
+/// Feed and discovery responses larger than this are rejected instead of buffered whole.
+pub const MAX_RESPONSE_BYTES: usize = 5 * 1024 * 1024;
+
+fn read_limited_body(resp: reqwest::blocking::Response, what: &str) -> Result<Vec<u8>> {
+    use std::io::Read;
+    let mut resp = resp;
+    let mut reader = (&mut resp).take(MAX_RESPONSE_BYTES as u64 + 1);
+    let mut buf = Vec::new();
+    reader
+        .read_to_end(&mut buf)
+        .with_context(|| format!("reading response body from {what}"))?;
+    if buf.len() > MAX_RESPONSE_BYTES {
+        return Err(anyhow!(
+            "response exceeded {MAX_RESPONSE_BYTES} bytes from {what}"
+        ));
+    }
+    Ok(buf)
+}
+
 pub fn http_client() -> Result<reqwest::blocking::Client> {
     reqwest::blocking::Client::builder()
         .timeout(Duration::from_secs(12))
@@ -76,9 +95,7 @@ pub fn fetch_and_parse_feed(url: &str) -> Result<FetchedFeed> {
     }
 
     let final_url = resp.url().to_string();
-    let bytes = resp
-        .bytes()
-        .with_context(|| format!("reading response body from {final_url}"))?;
+    let bytes = read_limited_body(resp, &final_url)?;
 
     parse_feed_bytes(&bytes, &final_url)
 }
@@ -106,7 +123,7 @@ pub fn discover_and_fetch_feed(raw_input: &str) -> Result<FetchedFeed> {
     }
 
     let final_url = resp.url().to_string();
-    let bytes = resp.bytes().context("reading response body")?;
+    let bytes = read_limited_body(resp, &final_url)?;
 
     if let Ok(parsed) = parse_feed_bytes(&bytes, &final_url) {
         return Ok(parsed);

@@ -2,8 +2,8 @@
   "title": "Omafeeds",
   "tooltip.caughtUp": "Omafeeds — all caught up",
   "tooltip.unread": {
-    "one": "Omafeeds — %1 unread article",
-    "other": "Omafeeds — %1 unread articles"
+    "one": "Omafeeds — %1 new since you caught up",
+    "other": "Omafeeds — %1 new since you caught up"
   },
   "tooltip.breaking": {
     "one": "Omafeeds — %1 breaking, %2 unread",
@@ -11,8 +11,8 @@
   },
   "header.caughtUp": "All caught up",
   "header.unread": {
-    "one": "%1 unread",
-    "other": "%1 unread"
+    "one": "%1 new",
+    "other": "%1 new"
   },
   "header.breakingAndUnread": {
     "one": "%1 breaking · %2 unread",
@@ -28,5 +28,6 @@
   "action.open": "Open",
   "action.fullBrief": "Full Daily Brief",
   "footer.updated": "Updated %1",
-  "footer.notSynced": "Waiting for sync"
+  "footer.notSynced": "Waiting for sync",
+  "footer.syncFailed": "Sync failed"
 }
