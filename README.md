@@ -1,11 +1,11 @@
 <p align="center">
-  <img src="docs/omafeeds-banner.jpg" alt="Omafeeds — GPU-Accelerated RSS & AI Daily Newsroom · Made with Omarchy" width="100%" />
+  <img src="docs/omafeeds-banner.jpg" alt="Omafeeds — An RSS reader for Omarchy · Made with Omarchy" width="100%" />
 </p>
 
 <p align="center">
   <a href="https://omarchy.org"><img src="https://img.shields.io/badge/Made%20with-Omarchy-7aa2f7?style=for-the-badge&logo=archlinux&logoColor=white" alt="Made with Omarchy" /></a>
   <img src="https://img.shields.io/badge/Built%20with-Rust%20%2B%20GPUI-bb9af7?style=for-the-badge&logo=rust&logoColor=white" alt="Rust + GPUI" />
-  <img src="https://img.shields.io/badge/Wayland-120fps%20GPU-9ece6a?style=for-the-badge&logo=linux&logoColor=white" alt="Wayland 120fps GPU" />
+  <img src="https://img.shields.io/badge/Wayland%20%2B%20X11-Native-9ece6a?style=for-the-badge&logo=linux&logoColor=white" alt="Wayland + X11 Native" />
   <img src="https://img.shields.io/badge/License-MIT-e0af68?style=for-the-badge" alt="MIT License" />
 </p>
 
@@ -77,10 +77,12 @@ The buttons do these. The keys are optional.
 | --- | --- |
 | `Ctrl + K` | Open Command Palette |
 | `J` / `N` / `↓` | Next article |
-| `K` / `P` / `↑` | Previous article |
+| `K` / `↑` | Previous article |
 | `M` | Toggle read / unread |
 | `S` | Star / unstar article |
 | `L` | Save to Read Later |
+| `F` | Fetch full article |
+| `P` | Play video in floating window |
 | `V` | Open original article in browser |
 | `I` | AI summarize current article |
 | `Z` | Toggle Focus Reading Mode |
@@ -90,7 +92,7 @@ The buttons do these. The keys are optional.
 | `/` or `Ctrl + F` | Focus search |
 | `A` | Subscribe to new feed (with URL autodiscovery) |
 | `G` then `A` / `U` / `S` | Go to All / Unread / Starred |
-| `G` then `D` / `B` / `L` | Go to Discover Newsstand / Omafeeds Daily / Living Storylines |
+| `G` then `D` / `B` / `L` / `R` | Go to Discover / Omafeeds Daily / Storylines / Research |
 | `Alt + ←` / `→` or Mouse Back/Fwd | Navigate history back / forward |
 | Right-Click | Context menu (feeds, stories, reader) |
 | Middle-Click | Open original link in browser |
@@ -112,6 +114,7 @@ omafeeds service status [--json]              # Check Morning Brief timer status
 omafeeds sync-catalog [--json]                # Cache 980+ feeds from free OPML directories
 omafeeds discover "rust gpu" [--json]         # Search feeds (cache-first, then Omarchy agent)
 omafeeds fill-catalog "AI & Machine Learning" # Populate a catalog category with your agent
+omafeeds import-opml <file>                   # Subscribe to feeds from an OPML file
 omafeeds export-opml                          # Print subscriptions as OPML 2.0 XML
 ```
 

@@ -124,7 +124,7 @@ fn main() -> ExitCode {
 
 fn print_help() {
     println!(
-        "Omafeeds {} — GPU-accelerated Omarchy RSS reader (GPUI)\n\n\
+        "Omafeeds {} — An RSS reader for Omarchy\n\n\
 Usage:\n  \
   omafeeds                              Launch the desktop RSS reader\n  \
   omafeeds open                         Launch the desktop RSS reader\n  \

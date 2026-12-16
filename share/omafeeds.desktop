@@ -2,10 +2,10 @@
 Type=Application
 Name=Omafeeds
 GenericName=RSS Reader
-Comment=GPU-accelerated RSS reader with Feedly views and Omarchy AI agents
+Comment=An Omarchy RSS reader: a daily front page, your feeds, and the story you open
 Exec=omafeeds
 Icon=omafeeds
 Terminal=false
 Categories=Network;News;Feed;
 StartupWMClass=omafeeds
-Keywords=rss;atom;feed;reader;news;feedly;ai;
+Keywords=rss;atom;feed;reader;news;omarchy;ai;
