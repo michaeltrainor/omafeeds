@@ -10,8 +10,8 @@
 </p>
 
 <p align="center">
-  <strong>More than an RSS reader — a native, 120fps GPU-accelerated sense-making newsroom crafted on <a href="https://omarchy.org">Omarchy Linux</a>.</strong><br/>
-  Connect the dots across your feeds with Cross-Feed Bridges, Living Storylines, a sub-5ms Local Knowledge Graph, Omafeeds Newsstand Starter Packs & YouTube Creators, and a deduplicated AI Daily Front Page.
+  <strong>An RSS reader for <a href="https://omarchy.org">Omarchy</a>.</strong><br/>
+  A daily front page, the story you open, and the feeds in your sidebar. You click through it. The bar chip only jumps back into the app.
 </p>
 
 ---
@@ -20,36 +20,58 @@
   <img src="docs/omafeeds-screenshot-1080p.png" alt="Omafeeds 1080p Desktop Screenshot" width="100%" />
 </p>
 
-## What's New: Connect-the-Dots Sense-Making Engine
+## The daily front page
 
-Omafeeds goes beyond chronological post lists by surfacing hidden relationships across news, technical blogs, and essays:
+Omafeeds opens on a page of what your feeds published.
 
-- **Cross-Feed Bridges & Two-Angles Tension Radar:** Click **`✦ Find Connections`** on the Omafeeds Daily front page to uncover **Hidden Connections** (non-obvious links bridging separate categories like policy → engineering → markets) and **Two-Angles Tension Radar** cards pairing competing theses and counter-arguments side by side — cached locally in SQLite.
-- **Living Storylines (`G` then `L`):** Automatically threads multi-day and multi-week developments into longitudinal timelines across **News → Tech → Essay** stages. Pin key threads to your sidebar and see a highlighted **"What changed since last week"** delta card every time the storyline updates.
-- **Local Knowledge Graph & FTS5 (Zero-Token, <5ms):** Every ingested article is indexed locally into SQLite FTS5 (`articles_fts`) and an automatic concept graph (`article_concepts`). Open any story in the Reader to see a zero-token **"Related in Archive"** strip prioritized for cross-feed and cross-category discoveries.
-- **Omafeeds Newsstand & YouTube Creators (`G` then `D`):** Browse curated **Starter Packs** with one-click follow, a **YouTube Creator Spotlight** (with optional Shorts-free `UULF` feeds), segmented lenses (*Newsstand*, *Featured*, *Most Popular*, *YouTube*, *Publications*, *Newsletters*), and visual Topic Hubs across 30+ categories with automatic SEO/content-mill filtering.
+- **Lead story and top stories.** When several sites cover the same thing, they fold into one card. The other outlets sit underneath it.
+- **Compare.** On a card with more than one source, Compare shows where they agree, where they differ, and what is missing.
+- **Find connections.** From the front page, this lists links across categories and pairs of stories that argue opposite sides.
+- **Breaking.** A column of the newest items, with Sync. Hide it when you want the page quiet.
+- **Today, 48h, and 7d.** Narrow the edition, or open an older one from Editions.
 
-## AI Newsroom & Reading Experience
+## Reading a story
 
-- **Omafeeds Daily (Deduplicated AI Front Page):** Opens directly to a newspaper-style front page with a Lead Story hero, Top Stories grid, thematic news desks, and Worth a Deep Read. Overlapping stories across feeds are clustered into a single card with clickable **"Also covered by"** source chips. Scope briefs by **Today / 48h / 7d** or per-category, and browse past **Editions**.
-- **Compare Coverage (Local Ground News):** On any multi-source story cluster, click **`✦ Compare N Sources`** to break down **Consensus**, **Key Differences**, **Framing & Bias**, and **What's Missing** across outlets.
-- **Breaking News Live Wire:** A toggleable right-hand ticker on the Daily Front Page showing the freshest incoming stories across all subscriptions with zero AI token overhead.
-- **Full-Article Readability Mode:** Automatically detects truncated teaser feeds and extracts the clean full article (with hero images) right inside Omafeeds, with one-click fallback to the original RSS snippet.
-- **Native Video Playback:** Detects YouTube, Vimeo, PeerTube, and HTML5 video enclosures in feeds and plays them in a floating Picture-in-Picture `mpv` window directly from the Reader.
-- **Four Presentation Modes & Focus Mode:** Switch instantaneously between **Title List** (`1`), **Magazine** (`2`), **Cards** (`3`), and **Full Post** (`4`), or press **`Z`** for distraction-free **Focus Reading Mode**.
-- **Any Omarchy AI Agent:** Automatically discovers installed Omarchy agents (`grok`, `agy`, `claude`, `codex`, `pi`, `ollama`, etc.) and follows `omarchy default agent` for one-click **Summarize**, **Key Takeaways**, **Deep Analysis**, interactive **Ask Agent** Q&A, and structured JSON intelligence workflows.
+Open a story from the front page, the sidebar, or All Articles.
 
-## Desktop Integration, Speed & Signal Control
+- **Title list, magazine, cards, and the full post.** Switch from the view controls in the window.
+- **The article itself.** A short feed teaser can be replaced with the full page. One click returns to the feed text.
+- **Video.** YouTube, Vimeo, PeerTube, and HTML5 clips open in a floating window.
+- **The agent you already use.** Summarize, takeaways, and questions go to whichever Omarchy agent is installed.
 
-- **Omarchy Top-Bar Plugin (`mtd3v.omafeeds`):** Sits cleanly in your Omarchy bar, showing unread/breaking status and a hover/click briefing card of your top stories that deep-links straight into Omafeeds via Unix IPC. Install, update, and configure directly in **Settings → Top Bar**.
-- **Morning Brief Background Service:** Enable a `systemd --user` timer (`omafeeds service enable --at 07:00`) to sync feeds, generate your deduplicated Morning Brief in the background, and fire a desktop notification before you even open the app.
-- **Signal Control:** Mute noisy keywords, domains, or topics and highlight high-signal stories across your feeds without unsubscribing.
-- **Feed Health Doctor:** Automatically monitors feed freshness, HTTP errors, and redirects, offering one-click auto-repair in Settings.
-- **980+ Local Feed Directory (Cache-First):** Pre-populated with 20 free open-source community OPML directories (`engineering-blogs`, `awesome-tech-rss`, `awesome-rss-feeds`) plus curated feeds across 28 topics. Searches verify live feeds concurrently in Rust and prune dead links before spending AI tokens.
-- **Command Palette & Full Mouse/Keyboard Navigation:** Jump anywhere with **`Ctrl + K`**, navigate history with **Mouse Back/Forward** or `Alt + ←/→`, middle-click to open in browser, and right-click feeds, articles, or reader text for context menus.
-- **Live Omarchy Theme Integration:** Watches `~/.local/state/omarchy/current/theme/colors.toml`, `~/.config/omarchy/shell.toml`, and Hyprland's reload events to inherit dark/light palettes, accents, font size, and corner rounding live.
+Related stories from your own library show up under the one you are reading.
 
-## Keyboard & Mouse Shortcuts
+## Research
+
+Open Research on a post. The agent splits it into topics, brings in related stories from your library, and keeps a summary on the page as you add a topic or a source.
+
+## Feeds
+
+The sidebar is the library: All Articles, Unread, Starred, Read Later, and each subscription, grouped by category.
+
+- **Discover.** Starter packs, a YouTube shelf, and topic hubs. Follow a feed from the card.
+- **Storylines.** A thread that continues across days. Pin one in the sidebar and see what changed.
+- **Quiet and repair.** Mute a noisy topic, and fix a feed that stopped updating, from Settings.
+
+Colors, type size, and corner radius follow the Omarchy theme you already use.
+
+## On the bar
+
+`mtd3v.omafeeds` is a status chip for this app. It shows how many stories are unread or breaking, and a short card of the top few. Click a story and it opens in Omafeeds. It is not a separate reader.
+
+Install and configure it from **Settings → Top Bar**.
+
+## Morning brief
+
+A user timer can sync feeds and post the daily brief before you open the app:
+
+```bash
+omafeeds service enable --at 07:00
+```
+
+## Shortcuts
+
+The buttons do these. The keys are optional.
 
 | Input | Action |
 | --- | --- |
@@ -102,6 +124,6 @@ omafeeds export-opml                          # Print subscriptions as OPML 2.0 
 
 ## Made with Omarchy
 
-Omafeeds was designed, built, and themed natively on **[Omarchy](https://omarchy.org)** — Arch Linux + Hyprland + live theme sync + Omarchy top-bar plugin + Omarchy AI agent integration.
+Omafeeds is a desktop app for [Omarchy](https://omarchy.org). It follows the theme you already use, and it can ask the Omarchy agent you already run. The bar chip only opens the app.
 
 > Social preview graphic included at [`docs/omafeeds-social-preview.jpg`](docs/omafeeds-social-preview.jpg) for GitHub repository settings.
