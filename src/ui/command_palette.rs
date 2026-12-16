@@ -397,7 +397,7 @@ pub fn build_palette_items(ctx: &PaletteContext<'_>) -> Vec<PaletteItem> {
         id: "act-open-shortcuts".into(),
         kind: PaletteKind::Action,
         title: "Keyboard Shortcuts".into(),
-        subtitle: "View all Google Reader / Feedly keybindings".into(),
+        subtitle: "View all keyboard shortcuts".into(),
         keywords: "keys help hotkeys bindings".into(),
         shortcut: Some("?"),
         badge: None,

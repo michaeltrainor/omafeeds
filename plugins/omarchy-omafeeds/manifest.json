@@ -4,14 +4,14 @@
   "name": "Omafeeds",
   "version": "1.0.0",
   "author": "mtd3v",
-  "description": "Top stories briefing card and unread/breaking news indicator for Omafeeds",
+  "description": "Status chip and top stories card that opens articles in Omafeeds",
   "kinds": ["bar-widget"],
   "entryPoints": {
     "barWidget": "BarWidget.qml"
   },
   "barWidget": {
     "displayName": "Omafeeds",
-    "description": "Top news briefing cards and unread/breaking status",
+    "description": "Unread/breaking status chip and top stories card for Omafeeds",
     "category": "Tools",
     "allowMultiple": false,
     "defaultSection": "right"
