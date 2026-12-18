@@ -56,6 +56,16 @@ fn read_limited_body(resp: reqwest::blocking::Response, what: &str) -> Result<Ve
     Ok(buf)
 }
 
+fn is_safe_public_ipv4(ip: std::net::Ipv4Addr) -> bool {
+    !(ip.is_loopback()
+        || ip.is_private()
+        || ip.is_link_local()
+        || ip.is_broadcast()
+        || ip.is_unspecified()
+        || ip.is_multicast()
+        || (ip.octets()[0] == 100 && (ip.octets()[1] & 0b1100_0000) == 64))
+}
+
 /// Blocks loopback, RFC1918, link-local, metadata, and local-domain URLs so untrusted
 /// RSS feeds or HTML redirects cannot trigger SSRF requests against local services.
 pub fn is_safe_public_url(url: &Url) -> bool {
@@ -74,22 +84,10 @@ pub fn is_safe_public_url(url: &Url) -> bool {
                 || lower.ends_with(".local")
                 || lower.ends_with(".internal"))
         }
-        url::Host::Ipv4(ip) => {
-            !(ip.is_loopback()
-                || ip.is_private()
-                || ip.is_link_local()
-                || ip.is_broadcast()
-                || ip.is_unspecified()
-                || ip.is_multicast()
-                || (ip.octets()[0] == 100 && (ip.octets()[1] & 0b1100_0000) == 64))
-        }
+        url::Host::Ipv4(ip) => is_safe_public_ipv4(ip),
         url::Host::Ipv6(ip) => {
             if let Some(v4) = ip.to_ipv4_mapped() {
-                return !(v4.is_loopback()
-                    || v4.is_private()
-                    || v4.is_link_local()
-                    || v4.is_broadcast()
-                    || v4.is_unspecified());
+                return is_safe_public_ipv4(v4);
             }
             let seg0 = ip.segments()[0];
             let is_unique_local = (seg0 & 0xfe00) == 0xfc00;

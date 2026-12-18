@@ -231,13 +231,9 @@ fn build_top_stories_snapshot_with_prefs(
     let limit = limit.clamp(1, 10);
     let now = Utc::now();
 
-    let attention_unread = if mute_keywords.is_empty() {
-        db.attention_unread_count().unwrap_or(0)
-    } else {
-        db.filtered_library(mute_keywords)
-            .map(|(counts, _)| counts.unread)
-            .unwrap_or_else(|_| db.attention_unread_count().unwrap_or(0))
-    };
+    let attention_unread = db
+        .attention_unread_count_filtered(mute_keywords)
+        .unwrap_or(0);
 
     // Prefer the latest global (AllFeeds) structured brief created within 36 hours
     // so stale or single-category digests don't hijack the top bar.

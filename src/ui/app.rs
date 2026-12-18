@@ -1329,6 +1329,7 @@ impl OmafeedsApp {
 
     fn apply_nav_entry(&mut self, entry: NavEntry, cx: &mut Context<Self>) {
         self.context_menu = None;
+        self.pending_delete_feed_id = None;
         self.error_message = None;
         self.return_to_briefing = false;
         self.return_to_storylines = false;
@@ -1357,6 +1358,9 @@ impl OmafeedsApp {
                 exists = true;
             }
             self.selected_article_id = exists.then_some(article_id);
+            if exists {
+                self.refresh_related_articles_cache(article_id);
+            }
         }
         if self.nav == NavTarget::Discover {
             self.reload_catalog(cx);
@@ -1369,9 +1373,13 @@ impl OmafeedsApp {
     }
 
     pub fn handle_mouse_back(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.triage.is_some() {
+            self.close_triage(cx);
+            return;
+        }
         if self.context_menu.take().is_some()
+            || self.pending_delete_feed_id.take().is_some()
             || self.quick_peek_article_id.take().is_some()
-            || self.triage.take().is_some()
         {
             cx.notify();
             return;
@@ -1404,6 +1412,7 @@ impl OmafeedsApp {
 
     pub fn select_nav(&mut self, target: NavTarget, cx: &mut Context<Self>) {
         self.context_menu = None;
+        self.pending_delete_feed_id = None;
         self.return_to_briefing = false;
         self.return_to_storylines = false;
         self.return_to_research = false;
@@ -1452,6 +1461,9 @@ impl OmafeedsApp {
         ) && self.selected_article_id.is_none()
         {
             self.selected_article_id = self.articles.first().map(|a| a.id);
+            if let Some(id) = self.selected_article_id {
+                self.refresh_related_articles_cache(id);
+            }
         }
         self.focus_mode = true;
         cx.notify();
@@ -1467,6 +1479,9 @@ impl OmafeedsApp {
             && self.selected_article_id.is_none()
         {
             self.selected_article_id = self.articles.first().map(|a| a.id);
+            if let Some(id) = self.selected_article_id {
+                self.refresh_related_articles_cache(id);
+            }
         } else if mode == PresentationMode::Cards {
             self.selected_article_id = None;
         }
@@ -2206,6 +2221,12 @@ impl OmafeedsApp {
         self.quick_peek_article_id = None;
         self.triage = Some(TriageSession::new(ids));
         cx.notify();
+    }
+
+    pub fn close_triage(&mut self, cx: &mut Context<Self>) {
+        if self.triage.take().is_some() {
+            self.reload_articles(cx);
+        }
     }
 
     pub fn triage_decide(&mut self, decision: TriageDecision, cx: &mut Context<Self>) {
@@ -4435,9 +4456,11 @@ impl OmafeedsApp {
     }
 
     fn on_close_overlay(&mut self, _: &CloseOverlay, window: &mut Window, cx: &mut Context<Self>) {
-        if self.context_menu.take().is_some()
+        if self.triage.is_some() {
+            self.close_triage(cx);
+        } else if self.context_menu.take().is_some()
+            || self.pending_delete_feed_id.take().is_some()
             || self.quick_peek_article_id.take().is_some()
-            || self.triage.take().is_some()
         {
             cx.notify();
         } else if self.active_modal.is_some() {
@@ -4462,8 +4485,7 @@ impl OmafeedsApp {
             return;
         }
         if self.triage.is_some() {
-            self.triage = None;
-            cx.notify();
+            self.close_triage(cx);
         } else {
             self.open_triage_deck(cx);
         }
@@ -4512,9 +4534,8 @@ impl OmafeedsApp {
                 self.triage = None;
                 self.open_article_in_reader(id, cx);
             } else {
-                // Dismiss completion card on Enter.
-                self.triage = None;
-                cx.notify();
+                // Dismiss completion card on Enter and sync the library list.
+                self.close_triage(cx);
             }
             return;
         }

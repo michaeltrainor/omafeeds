@@ -257,6 +257,28 @@ pub fn agent_supports_web_search(agent_id: &str) -> bool {
     !matches!(agent_id, "pi" | "ollama")
 }
 
+#[cfg(unix)]
+fn terminate_process_group(child: &mut std::process::Child) {
+    unsafe extern "C" {
+        fn kill(pid: std::ffi::c_int, sig: std::ffi::c_int) -> std::ffi::c_int;
+    }
+    const SIGKILL: std::ffi::c_int = 9;
+    let pgid = child.id() as std::ffi::c_int;
+    if pgid > 0 {
+        unsafe {
+            kill(-pgid, SIGKILL);
+        }
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+#[cfg(not(unix))]
+fn terminate_process_group(child: &mut std::process::Child) {
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
 fn run_command_with_timeout(
     mut cmd: Command,
     timeout: std::time::Duration,
@@ -265,6 +287,13 @@ fn run_command_with_timeout(
 ) -> Result<std::process::Output> {
     use std::io::Read as _;
     use std::time::{Duration, Instant};
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt as _;
+        // Isolate each agent in its own process group so timeouts reap grandchildren cleanly.
+        cmd.process_group(0);
+    }
 
     cmd.stdout(std::process::Stdio::piped());
     cmd.stderr(std::process::Stdio::piped());
@@ -295,10 +324,10 @@ fn run_command_with_timeout(
             Ok(Some(status)) => break status,
             Ok(None) => {
                 if start.elapsed() >= timeout {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    let _ = stdout_handle.join();
-                    let _ = stderr_handle.join();
+                    terminate_process_group(&mut child);
+                    // Detach reader threads on timeout so a stubborn grandchild fd never blocks forever.
+                    drop(stdout_handle);
+                    drop(stderr_handle);
                     return Err(anyhow!(
                         "Agent '{agent_id}' timed out after {}s",
                         timeout.as_secs()
@@ -307,8 +336,9 @@ fn run_command_with_timeout(
                 std::thread::sleep(Duration::from_millis(50));
             }
             Err(err) => {
-                let _ = child.kill();
-                let _ = child.wait();
+                terminate_process_group(&mut child);
+                drop(stdout_handle);
+                drop(stderr_handle);
                 return Err(anyhow!("waiting for Omarchy agent '{agent_id}': {err}"));
             }
         }

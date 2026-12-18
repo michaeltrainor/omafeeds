@@ -715,6 +715,7 @@ pub fn spawn_theme_watcher(tx: mpsc::Sender<OmarchyTheme>) {
                     .map(|d| d.join("omarchy/current"));
                 let config_current = dirs::config_dir().map(|d| d.join("omarchy/current"));
 
+                let toggles_exact = OmarchyTheme::hypr_toggles_dir();
                 let non_recursive_targets = [
                     state_current.as_deref().and_then(existing_dir_or_ancestor),
                     config_current.as_deref().and_then(existing_dir_or_ancestor),
@@ -722,6 +723,11 @@ pub fn spawn_theme_watcher(tx: mpsc::Sender<OmarchyTheme>) {
                     nearest_existing_ancestor(&OmarchyTheme::theme_name_path()),
                     nearest_existing_ancestor(&OmarchyTheme::shell_toml_path()),
                     existing_dir_or_ancestor(&OmarchyTheme::hypr_config_dir()),
+                    if !toggles_exact.is_dir() {
+                        nearest_existing_ancestor(&toggles_exact)
+                    } else {
+                        None
+                    },
                 ];
                 let mut watched: Vec<PathBuf> = Vec::new();
                 for target in non_recursive_targets.into_iter().flatten() {
@@ -730,10 +736,8 @@ pub fn spawn_theme_watcher(tx: mpsc::Sender<OmarchyTheme>) {
                         watched.push(target);
                     }
                 }
-                if let Some(toggles_dir) =
-                    existing_dir_or_ancestor(&OmarchyTheme::hypr_toggles_dir())
-                {
-                    let _ = w.watch(&toggles_dir, RecursiveMode::Recursive);
+                if toggles_exact.is_dir() {
+                    let _ = w.watch(&toggles_exact, RecursiveMode::Recursive);
                 }
                 w
             });

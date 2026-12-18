@@ -1406,6 +1406,45 @@ impl Storage {
         self.count_arrived_unread_since(self.attention_since()?)
     }
 
+    /// Unread articles arrived since `attention_since`, excluding articles matching `mute_keywords`.
+    pub fn attention_unread_count_filtered(&self, mute_keywords: &[String]) -> Result<usize> {
+        if mute_keywords.is_empty() {
+            return self.attention_unread_count();
+        }
+        let since = self.attention_since()?.to_rfc3339();
+        let mut stmt = self.conn.prepare(
+            "SELECT a.title, a.summary, a.author, f.title, f.category
+             FROM articles a
+             JOIN feeds f ON f.id = a.feed_id
+             WHERE a.is_read = 0 AND a.fetched_at >= ?1",
+        )?;
+        let rows = stmt.query_map(params![since], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, Option<String>>(2)?,
+                r.get::<_, String>(3)?,
+                r.get::<_, String>(4)?,
+            ))
+        })?;
+        let mut count = 0usize;
+        for row in rows {
+            let (title, summary, author, feed_title, feed_category) = row?;
+            let author_s = author.as_deref().unwrap_or("");
+            let muted = mute_keywords.iter().any(|kw| {
+                crate::signals::matches_keyword(&title, kw)
+                    || crate::signals::matches_keyword(&summary, kw)
+                    || crate::signals::matches_keyword(&feed_title, kw)
+                    || crate::signals::matches_keyword(&feed_category, kw)
+                    || crate::signals::matches_keyword(author_s, kw)
+            });
+            if !muted {
+                count += 1;
+            }
+        }
+        Ok(count)
+    }
+
     /// Marks unread articles published before `cutoff` as read, leaving `keep_ids` unread.
     pub fn mark_read_before(&self, cutoff: DateTime<Utc>, keep_ids: &[i64]) -> Result<usize> {
         let changed = if keep_ids.is_empty() {

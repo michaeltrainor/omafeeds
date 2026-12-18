@@ -475,8 +475,7 @@ impl OmafeedsApp {
                         .text_color(t.accent_fg)
                         .hover(|s| s.opacity(0.9))
                         .on_click(cx.listener(|this, _, _, cx| {
-                            this.triage = None;
-                            cx.notify();
+                            this.close_triage(cx);
                         }))
                         .child("Back to Omafeeds"),
                 )
@@ -551,8 +550,7 @@ impl OmafeedsApp {
                                     .text_color(t.fg_muted)
                                     .hover(|s| s.bg(t.surface_hover).text_color(t.fg_bright))
                                     .on_click(cx.listener(|this, _, _, cx| {
-                                        this.triage = None;
-                                        cx.notify();
+                                        this.close_triage(cx);
                                     }))
                                     .child("Esc · Close"),
                             ),
@@ -586,8 +584,7 @@ impl OmafeedsApp {
                 .gap_4()
                 .p_6()
                 .on_click(cx.listener(|this, _, _, cx| {
-                    this.triage = None;
-                    cx.notify();
+                    this.close_triage(cx);
                 }))
                 .child(
                     div()

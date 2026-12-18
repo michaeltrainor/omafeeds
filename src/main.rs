@@ -25,6 +25,7 @@ use omafeeds::top_stories::{default_bar_status_path, refresh_bar_status_file, wr
 use omafeeds::ui::app::{ActiveModal, LaunchOptions, OmafeedsApp, bind_app_keys};
 
 fn main() -> ExitCode {
+    omafeeds::video::ensure_c_numeric_locale();
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("warn")).init();
 
     let args: Vec<String> = env::args().skip(1).collect();

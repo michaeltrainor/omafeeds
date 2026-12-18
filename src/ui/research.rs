@@ -222,6 +222,9 @@ impl OmafeedsApp {
         self.expanded_claim_indices.clear();
         self.expanded_claim_indices.insert(0);
         self.select_nav(NavTarget::Research, cx);
+        // Set source article AFTER `select_nav(NavTarget::Research)` so right-clicking a
+        // non-selected article is never overwritten by the previously selected library article.
+        self.research_source_article_id = Some(article_id);
         self.reload_investigation_state();
         // Run a single focused Investigation pass if no dossier is cached yet
         // (Topics & Map can be triggered on demand from the header without firing 3 LLM calls at once).

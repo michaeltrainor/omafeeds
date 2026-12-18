@@ -539,6 +539,7 @@ impl OmafeedsApp {
         target: ContextMenuTarget,
         cx: &mut Context<Self>,
     ) {
+        self.pending_delete_feed_id = None;
         self.context_menu = Some(ContextMenuState { position, target });
         cx.notify();
     }

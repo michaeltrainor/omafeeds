@@ -334,10 +334,9 @@ impl TextInput {
             self.select_to(self.content.len(), window, cx);
             self.is_selecting = false;
         } else if event.click_count == 2 {
-            let start = self.previous_word_boundary(idx);
-            let end = self.next_word_boundary(idx);
-            self.move_to(start, window, cx);
-            self.select_to(end, window, cx);
+            let range = self.word_range_at(idx);
+            self.move_to(range.start, window, cx);
+            self.select_to(range.end, window, cx);
             self.is_selecting = false;
         } else if event.modifiers.shift {
             self.select_to(idx, window, cx);
@@ -510,6 +509,42 @@ impl TextInput {
             .map(|&(rel, _)| clamped + rel)
             .unwrap_or(self.content.len())
     }
+
+    fn word_range_at(&self, offset: usize) -> Range<usize> {
+        let len = self.content.len();
+        if len == 0 {
+            return 0..0;
+        }
+        let is_word = |ch: char| ch.is_alphanumeric() || ch == '_';
+        let pos = offset.min(len);
+        // Pick the character under the caret, or immediately before if at the end of text.
+        let anchor_char = self.content[pos..]
+            .chars()
+            .next()
+            .or_else(|| self.content[..pos].chars().next_back());
+        let Some(ch) = anchor_char else {
+            return pos..pos;
+        };
+        let target_is_word = is_word(ch);
+
+        let mut start = pos;
+        for (idx, c) in self.content[..pos].char_indices().rev() {
+            if is_word(c) == target_is_word {
+                start = idx;
+            } else {
+                break;
+            }
+        }
+        let mut end = pos;
+        for (rel, c) in self.content[pos..].char_indices() {
+            if is_word(c) == target_is_word {
+                end = pos + rel + c.len_utf8();
+            } else {
+                break;
+            }
+        }
+        start..end
+    }
 }
 
 impl EntityInputHandler for TextInput {
@@ -648,15 +683,13 @@ impl EntityInputHandler for TextInput {
             return None;
         }
         let range = self.range_from_utf16(&range_utf16);
+        let left = (bounds.left() + last_layout.x_for_index(range.start) - self.scroll_x)
+            .clamp(bounds.left(), bounds.right());
+        let right = (bounds.left() + last_layout.x_for_index(range.end) - self.scroll_x)
+            .clamp(bounds.left(), bounds.right());
         Some(Bounds::from_corners(
-            point(
-                bounds.left() + last_layout.x_for_index(range.start),
-                bounds.top(),
-            ),
-            point(
-                bounds.left() + last_layout.x_for_index(range.end),
-                bounds.bottom(),
-            ),
+            point(left, bounds.top()),
+            point(right, bounds.bottom()),
         ))
     }
 
@@ -683,7 +716,7 @@ impl EntityInputHandler for TextInput {
         if last_layout.text != self.content {
             return None;
         }
-        let utf8_index = last_layout.closest_index_for_x(line_point.x);
+        let utf8_index = last_layout.closest_index_for_x(line_point.x + self.scroll_x);
         Some(self.offset_to_utf16(utf8_index))
     }
 }

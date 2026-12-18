@@ -1146,6 +1146,7 @@ impl OmafeedsApp {
                                 .font_weight(gpui::FontWeight::SEMIBOLD)
                                 .text_color(t_p.accent)
                                 .on_click(cx.listener(move |this, _, _, cx| {
+                                    cx.stop_propagation();
                                     this.play_video_pip(
                                         play_url.clone(),
                                         play_title.clone(),
@@ -1168,6 +1169,7 @@ impl OmafeedsApp {
                         .text_color(t_p.accent)
                         .hover(|s| s.text_color(t_p.fg_bright))
                         .on_click(cx.listener(move |this, _, _, cx| {
+                            cx.stop_propagation();
                             this.open_article_in_reader(id, cx);
                         }))
                         .child(format!("Continue reading (+{} more blocks) →", total_blocks - 24)),
@@ -1249,6 +1251,7 @@ impl OmafeedsApp {
                                         .text_color(t_p.accent)
                                         .hover(|s| s.underline())
                                         .on_click(cx.listener(move |this, _, _, cx| {
+                                            cx.stop_propagation();
                                             this.select_nav(NavTarget::Feed(feed_id), cx);
                                         }))
                                         .child(article.feed_title.clone()),
@@ -1335,6 +1338,7 @@ impl OmafeedsApp {
                                         .text_color(t_p.fg)
                                         .hover(|s| s.bg(t_p.surface_hover))
                                         .on_click(cx.listener(move |this, _, _, cx| {
+                                            cx.stop_propagation();
                                             this.toggle_read_for(id, cx);
                                         }))
                                         .child(if article.is_read {
@@ -1359,6 +1363,7 @@ impl OmafeedsApp {
                                         })
                                         .hover(|s| s.bg(t_p.surface_hover))
                                         .on_click(cx.listener(move |this, _, _, cx| {
+                                            cx.stop_propagation();
                                             this.toggle_star_for(id, cx);
                                         }))
                                         .child(if article.is_starred {
@@ -1380,6 +1385,7 @@ impl OmafeedsApp {
                                         .text_color(t_p.accent)
                                         .hover(|s| s.opacity(0.85))
                                         .on_click(cx.listener(move |this, _, _, cx| {
+                                            cx.stop_propagation();
                                             this.run_ai_on_article(
                                                 article_clone.clone(),
                                                 AiActionKind::Summarize,
@@ -1401,6 +1407,7 @@ impl OmafeedsApp {
                                 .text_color(t_p.fg)
                                 .hover(|s| s.bg(t_p.surface_hover).text_color(t_p.fg_bright))
                                 .on_click(cx.listener(move |this, _, _, cx| {
+                                    cx.stop_propagation();
                                     this.open_article_in_browser(&url, cx);
                                 }))
                                 .child("Open Original ↗"),

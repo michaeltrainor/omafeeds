@@ -990,7 +990,7 @@ const MPV_END_FILE_REASON_REDIRECT: c_int = 5;
 
 const MPV_RENDER_PARAM_INVALID: c_int = 0;
 const MPV_RENDER_PARAM_API_TYPE: c_int = 1;
-const MPV_RENDER_PARAM_BLOCK_FOR_TARGET_TIME: c_int = 14;
+const MPV_RENDER_PARAM_BLOCK_FOR_TARGET_TIME: c_int = 12;
 const MPV_RENDER_PARAM_SW_SIZE: c_int = 17;
 const MPV_RENDER_PARAM_SW_FORMAT: c_int = 18;
 const MPV_RENDER_PARAM_SW_STRIDE: c_int = 19;
@@ -1002,14 +1002,19 @@ unsafe extern "C" {
     fn setlocale(category: c_int, locale: *const c_char) -> *const c_char;
 }
 
-fn ensure_c_numeric_locale() {
+/// Must be called once at process startup (before spawning threads) so `libmpv`'s
+/// `mpv_create()` never rejects a comma-decimal `LC_NUMERIC` locale.
+pub fn ensure_c_numeric_locale() {
     #[cfg(target_os = "linux")]
     {
-        // Linux glibc LC_NUMERIC == 1; required by libmpv before mpv_create().
-        const LC_NUMERIC: c_int = 1;
-        unsafe {
-            setlocale(LC_NUMERIC, c"C".as_ptr());
-        }
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        ONCE.call_once(|| {
+            // Linux glibc LC_NUMERIC == 1; required by libmpv before mpv_create().
+            const LC_NUMERIC: c_int = 1;
+            unsafe {
+                setlocale(LC_NUMERIC, c"C".as_ptr());
+            }
+        });
     }
 }
 
@@ -1296,7 +1301,6 @@ fn run_embedded_mpv_loop(
         }
     };
 
-    ensure_c_numeric_locale();
     let lib = match load_libmpv() {
         Ok(l) => l,
         Err(e) => {

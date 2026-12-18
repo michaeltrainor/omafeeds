@@ -39,6 +39,7 @@ Panel {
   readonly property var storyRepeaterItem: panel.loadedContent ? panel.loadedContent.storyRepeater : null
 
   function applyRawStatus(raw) {
+    var prevUpdatedAt = root.updatedAtIso
     var parsed = Model.parseStatusJson(raw)
     root.unreadCount = parsed.unreadCount
     root.breakingCount = parsed.breakingCount
@@ -48,7 +49,7 @@ Panel {
     root.highlightBreaking = parsed.display.highlightBreaking
     root.showSummaries = parsed.display.showSummaries
     root.stories = parsed.stories
-    if (parsed.updatedAt !== "") {
+    if (parsed.updatedAt !== "" && parsed.updatedAt !== prevUpdatedAt) {
       root.syncError = ""
     }
     if (root.selectedIndex >= root.stories.length) {
