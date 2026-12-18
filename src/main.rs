@@ -3,7 +3,8 @@ use std::env;
 use std::process::ExitCode;
 
 use gpui::{
-    App, Bounds, TitlebarOptions, WindowBounds, WindowOptions, prelude::*, px, size,
+    App, Bounds, TitlebarOptions, WindowBackgroundAppearance, WindowBounds, WindowOptions,
+    prelude::*, px, size,
 };
 use gpui_platform::application;
 use omafeeds::agent::{
@@ -833,6 +834,7 @@ fn run_gui(opts: LaunchOptions) {
             WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
                 window_min_size: Some(size(px(960.0), px(620.0))),
+                window_background: WindowBackgroundAppearance::Blurred,
                 titlebar: Some(TitlebarOptions {
                     title: Some("Omafeeds".into()),
                     ..Default::default()

@@ -195,7 +195,7 @@ impl OmafeedsApp {
             rows = rows.child(
                 div()
                     .p_6()
-                    .rounded(t.small_radius())
+                    .rounded(t.radius())
                     .bg(t.bg_dark)
                     .border_1()
                     .border_color(t.border_subtle)
@@ -274,7 +274,7 @@ impl OmafeedsApp {
                         .gap_2()
                         .px_3()
                         .py_2()
-                        .rounded(t_r.small_radius())
+                        .rounded(t_r.radius())
                         .bg(t_r.bg_dark)
                         .border_1()
                         .border_color(if is_failing {

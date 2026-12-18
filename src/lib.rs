@@ -5,6 +5,7 @@ pub mod config;
 pub mod feeds;
 pub mod graph;
 pub mod images;
+pub mod investigation;
 pub mod ipc;
 pub mod models;
 pub mod readability;

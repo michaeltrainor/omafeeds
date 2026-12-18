@@ -1,8 +1,10 @@
 use gpui::{Context, Window, div, prelude::*, px};
 
 use crate::catalog::all_catalog_categories;
+use crate::config::{PipCorner, VideoPipMode};
 use crate::models::PresentationMode;
 use crate::ui::app::{ActiveModal, OmafeedsApp, SettingsTab};
+use crate::ui::category_mark::{category_color, category_mark, category_soft};
 
 impl OmafeedsApp {
     pub fn render_modal_backdrop(
@@ -52,19 +54,23 @@ impl OmafeedsApp {
                 div()
                     .id(gpui::SharedString::from(format!("quick-cat-{cat}")))
                     .cursor_pointer()
+                    .flex()
+                    .items_center()
+                    .gap_1()
                     .px_2()
                     .py_0p5()
                     .rounded(t_c.small_radius())
-                    .bg(t_c.bg_elevated)
+                    .bg(category_soft(cat, &t_c))
                     .border_1()
-                    .border_color(t_c.border_subtle)
+                    .border_color(category_color(cat, &t_c).opacity(0.45))
                     .text_xs()
-                    .text_color(t_c.fg_muted)
-                    .hover(|s| s.border_color(t_c.accent).text_color(t_c.fg_bright))
+                    .text_color(category_color(cat, &t_c))
+                    .hover(|s| s.opacity(0.85))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.add_feed_category_input
                             .update(cx, |i, cx| i.set_text(cat, cx));
                     }))
+                    .child(category_mark(cat, &t_c))
                     .child(cat),
             );
         }
@@ -75,9 +81,9 @@ impl OmafeedsApp {
             .w(px(520.0))
             .p_6()
             .rounded(t.radius())
-            .bg(t.bg)
+            .bg(t.modal_bg())
             .border_1()
-            .border_color(t.border)
+            .border_color(t.glass_border())
             .shadow_lg()
             .flex()
             .flex_col()
@@ -99,8 +105,11 @@ impl OmafeedsApp {
                             .id("close-add-feed")
                             .cursor_pointer()
                             .px_1p5()
+                            .py_0p5()
+                            .rounded(t.small_radius())
                             .text_sm()
                             .text_color(t.fg_muted)
+                            .hover(|s| s.bg(t.surface_hover).text_color(t.fg_bright))
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.active_modal = None;
                                 this.focus_handle.focus(window, cx);
@@ -208,9 +217,9 @@ impl OmafeedsApp {
                 })
                 .on_click(cx.listener(move |this, _, _, cx| {
                     this.settings_tab = tab;
-                    if tab == SettingsTab::Health {
+                    if tab == SettingsTab::Feeds {
                         this.reload_feed_health(cx);
-                    } else if tab == SettingsTab::Plugin {
+                    } else if tab == SettingsTab::Omarchy {
                         this.refresh_bar_plugin_status(cx);
                     }
                     cx.notify();
@@ -219,19 +228,45 @@ impl OmafeedsApp {
         };
 
         let body = match self.settings_tab {
-            SettingsTab::Agents => self.render_settings_agents_tab(cx).into_any_element(),
             SettingsTab::Reading => self.render_settings_reading_tab(cx).into_any_element(),
-            SettingsTab::Health => self.render_settings_health_tab(cx).into_any_element(),
-            SettingsTab::Signals => self.render_settings_signals_tab(cx).into_any_element(),
-            SettingsTab::Data => self.render_settings_data_tab(cx).into_any_element(),
-            SettingsTab::Plugin => self.render_settings_plugin_tab(cx).into_any_element(),
-            SettingsTab::Appearance => self.render_settings_appearance_tab().into_any_element(),
+            SettingsTab::Feeds => div()
+                .flex()
+                .flex_col()
+                .gap_5()
+                .child(self.render_settings_signals_tab(cx))
+                .child(div().w_full().h(px(1.0)).bg(t.border_subtle))
+                .child(self.render_settings_data_tab(cx))
+                .child(div().w_full().h(px(1.0)).bg(t.border_subtle))
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_2p5()
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_weight(gpui::FontWeight::BOLD)
+                                .text_color(t.fg_subtle)
+                                .child("FEED HEALTH"),
+                        )
+                        .child(self.render_settings_health_tab(cx)),
+                )
+                .into_any_element(),
+            SettingsTab::Agents => self.render_settings_agents_tab(cx).into_any_element(),
+            SettingsTab::Omarchy => div()
+                .flex()
+                .flex_col()
+                .gap_5()
+                .child(self.render_settings_appearance_tab())
+                .child(div().w_full().h(px(1.0)).bg(t.border_subtle))
+                .child(self.render_settings_plugin_tab(cx))
+                .into_any_element(),
         };
 
         let vp = window.viewport_size();
         let max_w = (f32::from(vp.width) - 48.0).max(360.0);
         let max_h = (f32::from(vp.height) - 48.0).max(360.0);
-        let target_w: f32 = if self.settings_tab == SettingsTab::Health {
+        let target_w: f32 = if self.settings_tab == SettingsTab::Feeds {
             860.0
         } else {
             780.0
@@ -249,9 +284,9 @@ impl OmafeedsApp {
             .overflow_hidden()
             .p_6()
             .rounded(t.radius())
-            .bg(t.bg)
+            .bg(t.modal_bg())
             .border_1()
-            .border_color(t.border)
+            .border_color(t.glass_border())
             .shadow_lg()
             .flex()
             .flex_col()
@@ -274,8 +309,11 @@ impl OmafeedsApp {
                             .id("close-settings")
                             .cursor_pointer()
                             .px_1p5()
+                            .py_0p5()
+                            .rounded(t.small_radius())
                             .text_sm()
                             .text_color(t.fg_muted)
+                            .hover(|s| s.bg(t.surface_hover).text_color(t.fg_bright))
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.active_modal = None;
                                 this.focus_handle.focus(window, cx);
@@ -293,13 +331,10 @@ impl OmafeedsApp {
                     .pb_2()
                     .border_b_1()
                     .border_color(t.border_subtle)
-                    .child(tab_btn(SettingsTab::Agents, "✦ Omarchy Agents", cx))
-                    .child(tab_btn(SettingsTab::Reading, "Reading & Sync", cx))
-                    .child(tab_btn(SettingsTab::Health, "Feed Health", cx))
-                    .child(tab_btn(SettingsTab::Signals, "Signal Control", cx))
-                    .child(tab_btn(SettingsTab::Data, "OPML & Data", cx))
-                    .child(tab_btn(SettingsTab::Plugin, "Top Bar", cx))
-                    .child(tab_btn(SettingsTab::Appearance, "Omarchy Theme", cx)),
+                    .child(tab_btn(SettingsTab::Reading, "Reading & Video", cx))
+                    .child(tab_btn(SettingsTab::Feeds, "Feeds & Signals", cx))
+                    .child(tab_btn(SettingsTab::Agents, "✦ AI Agents", cx))
+                    .child(tab_btn(SettingsTab::Omarchy, "Omarchy", cx)),
             )
             .child(
                 div()
@@ -328,7 +363,7 @@ impl OmafeedsApp {
                 .cursor_pointer()
                 .px_3()
                 .py_2()
-                .rounded(t.small_radius())
+                .rounded(t.radius())
                 .border_1()
                 .border_color(if is_default_sel { t.accent } else { t.border_subtle })
                 .bg(if is_default_sel { t.accent_soft } else { t.bg_dark })
@@ -364,7 +399,7 @@ impl OmafeedsApp {
                     .cursor_pointer()
                     .px_3()
                     .py_2()
-                    .rounded(t_a.small_radius())
+                    .rounded(t_a.radius())
                     .border_1()
                     .border_color(if is_sel { t_a.accent } else { t_a.border_subtle })
                     .bg(if is_sel { t_a.accent_soft } else { t_a.bg_dark })
@@ -417,7 +452,7 @@ impl OmafeedsApp {
                 .cursor_pointer()
                 .px_3()
                 .py_2()
-                .rounded(t.small_radius())
+                .rounded(t.radius())
                 .border_1()
                 .border_color(if is_custom { t.accent } else { t.border_subtle })
                 .bg(if is_custom { t.accent_soft } else { t.bg_dark })
@@ -816,6 +851,115 @@ impl OmafeedsApp {
                             }),
                     ),
             )
+            // Video PiP Playback Mode (In-App Corner vs Separate Window)
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .pt_2()
+                    .border_t_1()
+                    .border_color(t.border_subtle)
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .text_color(t.fg_bright)
+                                    .child("Video PiP Playback"),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(t.fg_muted)
+                                    .child("Play videos docked in a corner of Omafeeds or in a separate mpv window."),
+                            ),
+                    )
+                    .child({
+                        let mut row = div().flex().gap_1p5();
+                        for mode in [VideoPipMode::EmbeddedCorner, VideoPipMode::ExternalWindow] {
+                            let active = self.settings.video_pip_mode == mode;
+                            let t_m = t.clone();
+                            row = row.child(
+                                div()
+                                    .id(gpui::SharedString::from(format!(
+                                        "set-pip-mode-{}",
+                                        mode.label()
+                                    )))
+                                    .cursor_pointer()
+                                    .px_2p5()
+                                    .py_1()
+                                    .rounded(t_m.small_radius())
+                                    .bg(if active { t_m.accent } else { t_m.bg_elevated })
+                                    .text_xs()
+                                    .font_weight(gpui::FontWeight::MEDIUM)
+                                    .text_color(if active { t_m.accent_fg } else { t_m.fg })
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.settings.video_pip_mode = mode;
+                                        let _ = this.settings.save();
+                                        cx.notify();
+                                    }))
+                                    .child(mode.label()),
+                            );
+                        }
+                        row
+                    }),
+            )
+            // Default Video Corner
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .text_color(t.fg_bright)
+                                    .child("Video PiP Corner"),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(t.fg_muted)
+                                    .child("Choose which corner anchors the video player (also switchable live on the player)."),
+                            ),
+                    )
+                    .child({
+                        let mut row = div().flex().gap_1();
+                        for corner in PipCorner::all() {
+                            let active = self.settings.video_pip_corner == corner;
+                            let t_c = t.clone();
+                            row = row.child(
+                                div()
+                                    .id(gpui::SharedString::from(format!(
+                                        "set-pip-corner-{}",
+                                        corner.label()
+                                    )))
+                                    .cursor_pointer()
+                                    .px_2()
+                                    .py_1()
+                                    .rounded(t_c.small_radius())
+                                    .bg(if active { t_c.accent } else { t_c.bg_elevated })
+                                    .text_xs()
+                                    .font_weight(gpui::FontWeight::MEDIUM)
+                                    .text_color(if active { t_c.accent_fg } else { t_c.fg })
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.set_video_pip_corner(corner, cx);
+                                    }))
+                                    .child(format!("{} {}", corner.glyph(), corner.label())),
+                            );
+                        }
+                        row
+                    }),
+            )
     }
 
     fn render_settings_signals_tab(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -916,7 +1060,7 @@ impl OmafeedsApp {
                     .flex_col()
                     .gap_2()
                     .p_3p5()
-                    .rounded(t.small_radius())
+                    .rounded(t.radius())
                     .bg(t.bg_dark)
                     .border_1()
                     .border_color(t.border_subtle)
@@ -997,7 +1141,7 @@ impl OmafeedsApp {
                     .flex_col()
                     .gap_2()
                     .p_3p5()
-                    .rounded(t.small_radius())
+                    .rounded(t.radius())
                     .bg(t.bg_dark)
                     .border_1()
                     .border_color(t.border_subtle)
@@ -1141,7 +1285,7 @@ impl OmafeedsApp {
                     .items_center()
                     .justify_between()
                     .p_3p5()
-                    .rounded(t.small_radius())
+                    .rounded(t.radius())
                     .bg(t.bg_dark)
                     .border_1()
                     .border_color(t.border_subtle)
@@ -1176,7 +1320,7 @@ impl OmafeedsApp {
                     .flex_col()
                     .gap_2()
                     .p_3p5()
-                    .rounded(t.small_radius())
+                    .rounded(t.radius())
                     .bg(t.bg_dark)
                     .border_1()
                     .border_color(t.border_subtle)
@@ -1251,7 +1395,7 @@ impl OmafeedsApp {
             .child(
                 div()
                     .p_3p5()
-                    .rounded(t.small_radius())
+                    .rounded(t.radius())
                     .bg(t.bg_dark)
                     .border_1()
                     .border_color(t.border_subtle)
@@ -1270,9 +1414,11 @@ impl OmafeedsApp {
                             .text_xs()
                             .text_color(t.fg_muted)
                             .child(format!(
-                                "Mode: {} · Hyprland Corner Rounding: {}px · Shell Base Font: {}px",
+                                "Mode: {} · Corners: {} ({}px) · Transparency: {} · Font: {}px",
                                 if t.is_light { "Light" } else { "Dark" },
-                                t.rounding as i32,
+                                t.corners_mode.label(),
+                                t.rounding.round() as i32,
+                                t.transparency_mode.label(),
                                 t.base_font_size as i32
                             )),
                     )
@@ -1280,7 +1426,7 @@ impl OmafeedsApp {
                         div()
                             .text_xs()
                             .text_color(t.fg_subtle)
-                            .child("Omafeeds watches ~/.local/state/omarchy/current/theme/colors.toml and Hyprland events to update colors and corners instantly when you switch themes."),
+                            .child("Omafeeds watches Omarchy theme files, corner & transparency toggles, and Hyprland events to update colors, corners, and glass surfaces live."),
                     ),
             )
             .child(swatch_row)
@@ -1299,6 +1445,8 @@ impl OmafeedsApp {
             ("F", "Fetch / toggle full article"),
             ("I", "AI summarize current article"),
             ("Z", "Toggle Focus Reading Mode"),
+            ("T", "Open Morning Triage Deck (E archive, L later, S star, U undo)"),
+            ("Space", "Quick-Peek drawer (or Skip in Triage)"),
             ("1 / 2 / 3 / 4", "List / Magazine / Cards / Full Post"),
             ("R", "Refresh all feeds"),
             ("Shift + A", "Mark all read in view"),
@@ -1348,9 +1496,9 @@ impl OmafeedsApp {
             .w(px(460.0))
             .p_6()
             .rounded(t.radius())
-            .bg(t.bg)
+            .bg(t.modal_bg())
             .border_1()
-            .border_color(t.border)
+            .border_color(t.glass_border())
             .shadow_lg()
             .flex()
             .flex_col()
@@ -1372,8 +1520,11 @@ impl OmafeedsApp {
                             .id("close-shortcuts")
                             .cursor_pointer()
                             .px_1p5()
+                            .py_0p5()
+                            .rounded(t.small_radius())
                             .text_sm()
                             .text_color(t.fg_muted)
+                            .hover(|s| s.bg(t.surface_hover).text_color(t.fg_bright))
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.active_modal = None;
                                 this.focus_handle.focus(window, cx);

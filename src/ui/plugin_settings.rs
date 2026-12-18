@@ -297,7 +297,7 @@ impl OmafeedsApp {
             .child(
                 div()
                     .p_3p5()
-                    .rounded(t.small_radius())
+                    .rounded(t.radius())
                     .bg(t.bg_dark)
                     .border_1()
                     .border_color(t.border_subtle)

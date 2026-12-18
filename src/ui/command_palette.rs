@@ -70,6 +70,7 @@ pub enum PaletteAction {
     ToggleSortOrder,
     MarkAllRead,
     OpenAddFeed,
+    OpenMorningTriage,
     OpenSettings,
     OpenShortcuts,
     ExportOpml,
@@ -382,6 +383,16 @@ pub fn build_palette_items(ctx: &PaletteContext<'_>) -> Vec<PaletteItem> {
         shortcut: None,
         badge: None,
         action: PaletteAction::ExportOpml,
+    });
+    items.push(PaletteItem {
+        id: "act-morning-triage".into(),
+        kind: PaletteKind::Action,
+        title: "Open Morning Triage Deck".into(),
+        subtitle: "Rapid keyboard-first catch-up stack for unread stories".into(),
+        keywords: "triage catchup inbox zero deck unread".into(),
+        shortcut: Some("T"),
+        badge: None,
+        action: PaletteAction::OpenMorningTriage,
     });
     items.push(PaletteItem {
         id: "act-open-settings".into(),
@@ -1010,6 +1021,9 @@ impl OmafeedsApp {
                 h.focus(window, cx);
                 cx.notify();
             }
+            PaletteAction::OpenMorningTriage => {
+                self.open_triage_deck(cx);
+            }
             PaletteAction::OpenSettings => {
                 self.agents = discover_agents();
                 self.active_modal = Some(ActiveModal::Settings);
@@ -1287,9 +1301,9 @@ impl OmafeedsApp {
             .w(px(640.0))
             .max_h(px(520.0))
             .rounded(t.radius())
-            .bg(t.bg)
+            .bg(t.modal_bg())
             .border_1()
-            .border_color(t.border)
+            .border_color(t.glass_border())
             .shadow_lg()
             .overflow_hidden()
             .flex()
@@ -1302,6 +1316,7 @@ impl OmafeedsApp {
                     .gap_2p5()
                     .px_3p5()
                     .py_3()
+                    .rounded_t(t.inner_radius())
                     .bg(t.bg_dark)
                     .border_b_1()
                     .border_color(t.border_subtle)
@@ -1344,6 +1359,7 @@ impl OmafeedsApp {
                     .justify_between()
                     .px_3p5()
                     .py_1p5()
+                    .rounded_b(t.inner_radius())
                     .bg(t.bg_darker)
                     .border_t_1()
                     .border_color(t.border_subtle)

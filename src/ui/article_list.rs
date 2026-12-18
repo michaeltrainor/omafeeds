@@ -1,9 +1,13 @@
 use gpui::{Context, MouseButton, MouseDownEvent, ObjectFit, Window, div, img, prelude::*, px};
 
 use crate::feeds::parse_content_blocks;
+use crate::images::cached_cover_accent_hex;
 use crate::models::{AiActionKind, Article, ContentBlock, NavTarget, PresentationMode};
 use crate::signals::matched_watchlist_topics;
 use crate::ui::app::{ActiveModal, OmafeedsApp, SettingsTab};
+use crate::ui::category_mark::{category_color, category_mark};
+use crate::ui::site_mark::render_header_logo;
+use crate::ui::layout::{LayoutMetrics, balanced_grid};
 
 impl OmafeedsApp {
     pub fn render_reader_workspace(
@@ -22,19 +26,27 @@ impl OmafeedsApp {
         }
 
         let t = self.theme.clone();
+        let layout = LayoutMetrics::from_window(window, self.focus_mode);
 
         let body = match self.view_mode {
-            PresentationMode::TitleOnly | PresentationMode::Magazine => div()
-                .flex()
-                .flex_row()
-                .flex_1()
-                .min_h(px(0.0))
-                .min_w(px(0.0))
-                .child(self.render_article_stream_pane(cx))
-                .child(self.render_article_reader_pane(window, cx))
-                .into_any_element(),
+            PresentationMode::TitleOnly | PresentationMode::Magazine => {
+                let pane_width = match self.view_mode {
+                    PresentationMode::TitleOnly => layout.article_list_title_width,
+                    _ => layout.article_list_magazine_width,
+                };
+                div()
+                    .flex()
+                    .flex_row()
+                    .flex_1()
+                    .min_h(px(0.0))
+                    .min_w(px(0.0))
+                    .child(self.render_article_stream_pane(pane_width, cx))
+                    .child(self.render_article_reader_pane(window, cx))
+                    .into_any_element()
+            }
             PresentationMode::Cards => {
                 if self.selected_article_id.is_some() {
+                    let cols = layout.cards_columns(true);
                     div()
                         .flex()
                         .flex_row()
@@ -44,16 +56,17 @@ impl OmafeedsApp {
                         .child(
                             div()
                                 .flex_1()
-                                .min_w(px(360.0))
+                                .min_w(px(320.0))
                                 .h_full()
                                 .border_r_1()
                                 .border_color(t.border_subtle)
-                                .child(self.render_cards_grid(cx)),
+                                .child(self.render_cards_grid(cols, cx)),
                         )
                         .child(self.render_article_reader_pane(window, cx))
                         .into_any_element()
                 } else {
-                    self.render_cards_grid(cx).into_any_element()
+                    let cols = layout.cards_columns(false);
+                    self.render_cards_grid(cols, cx).into_any_element()
                 }
             }
             PresentationMode::Post => self.render_full_post_stream(cx).into_any_element(),
@@ -86,11 +99,17 @@ impl OmafeedsApp {
         for mode in PresentationMode::all() {
             let active = self.view_mode == mode;
             let t_m = t.clone();
+            let glyph = match mode {
+                PresentationMode::TitleOnly => "≡",
+                PresentationMode::Magazine => "◧",
+                PresentationMode::Cards => "⊞",
+                PresentationMode::Post => "▤",
+            };
             mode_switcher = mode_switcher.child(
                 div()
                     .id(gpui::SharedString::from(format!("view-mode-{}", mode.short_label())))
                     .cursor_pointer()
-                    .px_2p5()
+                    .px_2()
                     .py_1()
                     .rounded(t_m.small_radius())
                     .text_xs()
@@ -115,27 +134,129 @@ impl OmafeedsApp {
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.set_view_mode(mode, cx);
                     }))
-                    .child(mode.short_label()),
+                    .child(glyph),
             );
         }
 
+        // Combined segmented filter + sort pill (All | Unread | ↑/↓)
+        let filter_sort_pill = div()
+            .flex()
+            .items_center()
+            .p_0p5()
+            .gap_0p5()
+            .rounded(t.small_radius())
+            .bg(t.bg_dark)
+            .border_1()
+            .border_color(t.border_subtle)
+            .child(
+                div()
+                    .id("toolbar-unread-all")
+                    .cursor_pointer()
+                    .px_2()
+                    .py_1()
+                    .rounded(t.small_radius())
+                    .text_xs()
+                    .font_weight(gpui::FontWeight::MEDIUM)
+                    .bg(if !self.unread_only {
+                        t.bg_elevated
+                    } else {
+                        gpui::transparent_black()
+                    })
+                    .text_color(if !self.unread_only {
+                        t.fg_bright
+                    } else {
+                        t.fg_muted
+                    })
+                    .hover(|s| s.text_color(t.fg_bright))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        if this.unread_only {
+                            this.unread_only = false;
+                            this.reload_articles(cx);
+                        }
+                    }))
+                    .child("All"),
+            )
+            .child(
+                div()
+                    .id("toolbar-unread-toggle")
+                    .cursor_pointer()
+                    .px_2()
+                    .py_1()
+                    .rounded(t.small_radius())
+                    .text_xs()
+                    .font_weight(gpui::FontWeight::MEDIUM)
+                    .bg(if self.unread_only {
+                        t.accent_soft
+                    } else {
+                        gpui::transparent_black()
+                    })
+                    .text_color(if self.unread_only {
+                        t.accent
+                    } else {
+                        t.fg_muted
+                    })
+                    .hover(|s| s.text_color(t.fg_bright))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        if !this.unread_only {
+                            this.unread_only = true;
+                            this.reload_articles(cx);
+                        }
+                    }))
+                    .child("Unread"),
+            )
+            .child(div().w(px(1.0)).h(px(14.0)).mx_0p5().bg(t.border_subtle))
+            .child(
+                div()
+                    .id("toolbar-sort-toggle")
+                    .cursor_pointer()
+                    .px_1p5()
+                    .py_1()
+                    .rounded(t.small_radius())
+                    .text_xs()
+                    .text_color(t.fg_muted)
+                    .hover(|s| s.bg(t.surface_hover).text_color(t.fg_bright))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.sort_order = this.sort_order.toggle();
+                        this.settings.sort_order = this.sort_order;
+                        let _ = this.settings.save();
+                        this.reload_articles(cx);
+                    }))
+                    .child(match self.sort_order {
+                        crate::models::SortOrder::NewestFirst => "↓ New",
+                        crate::models::SortOrder::OldestFirst => "↑ Old",
+                    }),
+            );
+
+        let reader_shows_focus = matches!(
+            self.view_mode,
+            PresentationMode::TitleOnly | PresentationMode::Magazine
+        ) && self.selected_article_id.is_some();
+
         div()
             .flex()
+            .flex_wrap()
             .items_center()
             .justify_between()
             .gap_3()
             .px_4()
-            .py_2p5()
-            .bg(t.bg)
+            .py_2()
+            .bg(t.chrome_bg())
             .border_b_1()
             .border_color(t.border_subtle)
-            // Left: title & unread pill
+            // Left: title & quiet inline count
             .child(
                 div()
                     .flex()
                     .items_center()
-                    .gap_2p5()
+                    .gap_2()
                     .min_w(px(0.0))
+                    .when_some(
+                        match &self.nav {
+                            NavTarget::Category(name) if !name.trim().is_empty() => Some(name.clone()),
+                            _ => None,
+                        },
+                        |row, name| row.child(category_mark(&name, &t)),
+                    )
                     .child(
                         div()
                             .text_base()
@@ -147,12 +268,12 @@ impl OmafeedsApp {
                     .child(
                         div()
                             .text_xs()
-                            .px_2()
-                            .py_0p5()
-                            .rounded(t.small_radius())
-                            .bg(t.bg_elevated)
-                            .text_color(t.fg_muted)
-                            .child(format!("{} items · {} unread", self.articles.len(), unread_in_view)),
+                            .text_color(t.fg_subtle)
+                            .child(if unread_in_view > 0 {
+                                format!("{unread_in_view} unread · {}", self.articles.len())
+                            } else {
+                                format!("{}", self.articles.len())
+                            }),
                     )
                     .when(!self.settings.mute_keywords.is_empty(), |el| {
                         let count = self.settings.mute_keywords.len();
@@ -161,84 +282,30 @@ impl OmafeedsApp {
                                 .id("toolbar-mute-badge")
                                 .cursor_pointer()
                                 .text_xs()
-                                .px_2()
+                                .px_1p5()
                                 .py_0p5()
                                 .rounded(t.small_radius())
                                 .bg(t.red.opacity(0.12))
                                 .text_color(t.red)
                                 .hover(|s| s.opacity(0.85))
                                 .on_click(cx.listener(|this, _, _, cx| {
-                                    this.settings_tab = SettingsTab::Signals;
+                                    this.settings_tab = SettingsTab::Feeds;
                                     this.active_modal = Some(ActiveModal::Settings);
                                     cx.notify();
                                 }))
-                                .child(format!(
-                                    "⊘ {count} muted {}",
-                                    if count == 1 { "rule" } else { "rules" }
-                                )),
+                                .child(format!("⊘ {count} muted")),
                         )
                     }),
             )
-            // Right: search + presentation modes + filters + mark all read
+            // Right: search + compact segmented view & filter pills + actions
             .child(
                 div()
                     .flex()
                     .items_center()
-                    .gap_2()
-                    .child(div().w(px(210.0)).child(self.search_input.clone()))
+                    .gap_1p5()
+                    .child(div().w(px(196.0)).child(self.search_input.clone()))
                     .child(mode_switcher)
-                    .child(
-                        div()
-                            .id("toolbar-unread-toggle")
-                            .cursor_pointer()
-                            .px_2p5()
-                            .py_1()
-                            .rounded(t.small_radius())
-                            .border_1()
-                            .border_color(if self.unread_only {
-                                t.accent
-                            } else {
-                                t.border_subtle
-                            })
-                            .bg(if self.unread_only {
-                                t.accent_soft
-                            } else {
-                                t.bg_dark
-                            })
-                            .text_xs()
-                            .text_color(if self.unread_only {
-                                t.accent
-                            } else {
-                                t.fg_muted
-                            })
-                            .hover(|s| s.bg(t.surface_hover))
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.unread_only = !this.unread_only;
-                                this.reload_articles(cx);
-                            }))
-                            .child("Unread Only"),
-                    )
-                    .child(
-                        div()
-                            .id("toolbar-sort-toggle")
-                            .cursor_pointer()
-                            .px_2()
-                            .py_1()
-                            .rounded(t.small_radius())
-                            .border_1()
-                            .border_color(t.border_subtle)
-                            .bg(t.bg_dark)
-                            .text_xs()
-                            .text_color(t.fg_muted)
-                            .hover(|s| s.bg(t.surface_hover).text_color(t.fg_bright))
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.sort_order = this.sort_order.toggle();
-                                this.settings.sort_order = this.sort_order;
-                                let _ = this.settings.save();
-                                this.reload_articles(cx);
-                            }))
-                            .child(format!("↕ {}", self.sort_order.label())),
-                    )
+                    .child(filter_sort_pill)
                     .child(
                         div()
                             .id("toolbar-mark-all-read")
@@ -255,7 +322,7 @@ impl OmafeedsApp {
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.mark_all_current_read(cx);
                             }))
-                            .child("✓ Mark Read"),
+                            .child("✓ Read All"),
                     )
                     .when_some(
                         match &self.nav {
@@ -284,51 +351,49 @@ impl OmafeedsApp {
                             )
                         },
                     )
-                    .child(
-                        div()
-                            .id("toolbar-focus-toggle")
-                            .cursor_pointer()
-                            .px_2p5()
-                            .py_1()
-                            .rounded(t.small_radius())
-                            .border_1()
-                            .border_color(if self.focus_mode {
-                                t.accent
-                            } else {
-                                t.border_subtle
-                            })
-                            .bg(if self.focus_mode {
-                                t.accent_soft
-                            } else {
-                                t.bg_dark
-                            })
-                            .text_xs()
-                            .text_color(if self.focus_mode {
-                                t.accent
-                            } else {
-                                t.fg_muted
-                            })
-                            .hover(|s| s.bg(t.surface_hover).text_color(t.fg_bright))
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.toggle_focus_mode(cx);
-                            }))
-                            .child("⤢ Focus"),
-                    ),
+                    .when(!reader_shows_focus, |el| {
+                        el.child(
+                            div()
+                                .id("toolbar-focus-toggle")
+                                .cursor_pointer()
+                                .px_2()
+                                .py_1()
+                                .rounded(t.small_radius())
+                                .border_1()
+                                .border_color(if self.focus_mode {
+                                    t.accent
+                                } else {
+                                    t.border_subtle
+                                })
+                                .bg(if self.focus_mode {
+                                    t.accent_soft
+                                } else {
+                                    t.bg_dark
+                                })
+                                .text_xs()
+                                .text_color(if self.focus_mode {
+                                    t.accent
+                                } else {
+                                    t.fg_muted
+                                })
+                                .hover(|s| s.bg(t.surface_hover).text_color(t.fg_bright))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.toggle_focus_mode(cx);
+                                }))
+                                .child("⤢"),
+                        )
+                    }),
             )
     }
 
-    fn render_article_stream_pane(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_article_stream_pane(&self, pane_width: f32, cx: &mut Context<Self>) -> impl IntoElement {
         let t = self.theme.clone();
-        let pane_width = match self.view_mode {
-            PresentationMode::TitleOnly => px(410.0),
-            _ => px(460.0),
-        };
 
         let mut list = div()
             .id("article-list-scroll")
             .flex()
             .flex_col()
-            .w(pane_width)
+            .w(px(pane_width))
             .flex_shrink_0()
             .h_full()
             .overflow_y_scroll()
@@ -448,6 +513,10 @@ impl OmafeedsApp {
                     }))
                     .child(if article.is_starred { "★" } else { "☆" }),
             )
+            .when(!article.feed_category.trim().is_empty(), |row| {
+                row.child(category_mark(&article.feed_category, &t))
+            })
+            .child(self.render_site_mark(article.feed_id, &article.feed_title))
             // Source + Headline
             .child(
                 div()
@@ -567,6 +636,7 @@ impl OmafeedsApp {
                             img(path)
                                 .w(px(96.0))
                                 .h(px(72.0))
+                                .rounded(t.small_radius())
                                 .object_fit(ObjectFit::Cover),
                         ),
                 )
@@ -591,6 +661,10 @@ impl OmafeedsApp {
                                     .items_center()
                                     .gap_1p5()
                                     .min_w(px(0.0))
+                                    .when(!article.feed_category.trim().is_empty(), |row| {
+                                        row.child(category_mark(&article.feed_category, &t))
+                                    })
+                                    .child(self.render_site_mark(article.feed_id, &article.feed_title))
                                     .when(!article.is_read, |d| {
                                         d.child(
                                             div()
@@ -677,7 +751,7 @@ impl OmafeedsApp {
     }
 
     /// Feedly Card Style: visual multi-column card grid with hero covers & category badges.
-    fn render_cards_grid(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_cards_grid(&self, columns: usize, cx: &mut Context<Self>) -> impl IntoElement {
         let t = self.theme.clone();
         if self.articles.is_empty() {
             return div()
@@ -687,23 +761,19 @@ impl OmafeedsApp {
                 .into_any_element();
         }
 
-        let mut grid = div()
-            .flex()
-            .flex_row()
-            .flex_wrap()
-            .gap_4()
-            .p_5()
-            .w_full();
+        let mut cards: Vec<gpui::AnyElement> = Vec::with_capacity(self.articles.len());
 
-        let accent_palette = [t.blue, t.magenta, t.cyan, t.green, t.orange, t.yellow];
-
-        for (idx, article) in self.articles.iter().enumerate() {
+        for article in self.articles.iter() {
             let id = article.id;
             let selected = self.selected_article_id == Some(id);
             let t_c = t.clone();
             let article_for_ctx = article.clone();
             let mid_url = article.url.clone();
-            let card_accent = accent_palette[idx % accent_palette.len()];
+            let card_accent = if article.feed_category.trim().is_empty() {
+                t_c.accent
+            } else {
+                category_color(&article.feed_category, &t_c)
+            };
             let thumb_path = if self.settings.show_thumbnails {
                 article
                     .image_url
@@ -713,14 +783,26 @@ impl OmafeedsApp {
             } else {
                 None
             };
+            let cover_glow = thumb_path
+                .as_deref()
+                .and_then(cached_cover_accent_hex)
+                .map(|hex| t_c.cover_glow(hex));
+            let hover_accent = cover_glow.unwrap_or(card_accent);
 
             let cover = if let Some(path) = thumb_path {
                 div()
                     .w_full()
                     .h(px(148.0))
+                    .rounded_t(t_c.inner_radius())
                     .bg(t_c.bg_dark)
                     .overflow_hidden()
-                    .child(img(path).w_full().h(px(148.0)).object_fit(ObjectFit::Cover))
+                    .child(
+                        img(path)
+                            .w_full()
+                            .h(px(148.0))
+                            .rounded_t(t_c.inner_radius())
+                            .object_fit(ObjectFit::Cover),
+                    )
                     .into_any_element()
             } else {
                 // Tasteful typographic editorial banner when an article has no lead image.
@@ -729,6 +811,7 @@ impl OmafeedsApp {
                     .h(px(88.0))
                     .px_4()
                     .py_3()
+                    .rounded_t(t_c.inner_radius())
                     .bg(card_accent.opacity(if t_c.is_light { 0.14 } else { 0.18 }))
                     .border_b_1()
                     .border_color(card_accent.opacity(0.3))
@@ -737,10 +820,18 @@ impl OmafeedsApp {
                     .justify_between()
                     .child(
                         div()
-                            .text_xs()
-                            .font_weight(gpui::FontWeight::SEMIBOLD)
-                            .text_color(card_accent)
-                            .child(article.feed_category.to_uppercase()),
+                            .flex()
+                            .items_center()
+                            .gap_1p5()
+                            .child(category_mark(&article.feed_category, &t_c))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .text_color(card_accent)
+                                    .truncate()
+                                    .child(article.feed_category.to_uppercase()),
+                            ),
                     )
                     .child(
                         div()
@@ -758,17 +849,18 @@ impl OmafeedsApp {
                 .cursor_pointer()
                 .flex()
                 .flex_col()
-                .w(px(292.0))
+                .w_full()
+                .h_full()
                 .rounded(t_c.radius())
                 .overflow_hidden()
                 .bg(t_c.bg_dark)
                 .border_1()
                 .border_color(if selected {
-                    t_c.accent
+                    hover_accent
                 } else {
                     t_c.border_subtle
                 })
-                .hover(|s| s.border_color(t_c.accent).bg(t_c.bg_elevated))
+                .hover(move |s| s.border_color(hover_accent).bg(t_c.bg_elevated))
                 .on_click(cx.listener(move |this, _, _, cx| {
                     this.select_article(id, cx);
                 }))
@@ -805,9 +897,29 @@ impl OmafeedsApp {
                                         .flex()
                                         .items_center()
                                         .justify_between()
+                                        .gap_2()
                                         .text_xs()
                                         .text_color(t_c.fg_muted)
-                                        .child(article.feed_title.clone())
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .items_center()
+                                                .gap_1p5()
+                                                .min_w(px(0.0))
+                                                .flex_1()
+                                                .when(!article.feed_category.trim().is_empty(), |row| {
+                                                    row.child(category_mark(&article.feed_category, &t_c))
+                                                })
+                                                .child(self.render_site_mark(
+                                                    article.feed_id,
+                                                    &article.feed_title,
+                                                ))
+                                                .child(
+                                                    div()
+                                                        .truncate()
+                                                        .child(article.feed_title.clone()),
+                                                ),
+                                        )
                                         .child(article.relative_time()),
                                 )
                                 .child(
@@ -880,8 +992,10 @@ impl OmafeedsApp {
                         ),
                 );
 
-            grid = grid.child(card);
+            cards.push(card.into_any_element());
         }
+
+        let grid = div().p_5().w_full().child(balanced_grid(cards, columns, 16.0));
 
         let mut scroll = div()
             .id("cards-scroll")
@@ -927,6 +1041,7 @@ impl OmafeedsApp {
             let article_clone = article.clone();
             let article_for_ctx = article.clone();
             let t_p = t.clone();
+            let header_logo = self.header_logo(feed_id);
             let blocks = parse_content_blocks(
                 article.effective_content_html(),
                 article.effective_content_text(),
@@ -971,7 +1086,7 @@ impl OmafeedsApp {
                         body_el = body_el.child(
                             div()
                                 .p_3()
-                                .rounded(t_p.small_radius())
+                                .rounded(t_p.radius())
                                 .bg(t_p.bg_darker)
                                 .border_1()
                                 .border_color(t_p.border_subtle)
@@ -1082,6 +1197,15 @@ impl OmafeedsApp {
                                 .flex()
                                 .items_center()
                                 .gap_2()
+                                .when(!article.feed_category.trim().is_empty(), |row| {
+                                    row.child(category_mark(&article.feed_category, &t_p))
+                                })
+                                .when_some(header_logo.clone(), |row, logo| {
+                                    row.child(render_header_logo(&logo, &t_p))
+                                })
+                                .when(header_logo.is_none(), |row| {
+                                    row.child(self.render_site_mark(feed_id, &article.feed_title))
+                                })
                                 .child(
                                     div()
                                         .id(("post-feed-link", id as usize))
@@ -1114,7 +1238,7 @@ impl OmafeedsApp {
                     el.child(
                         div()
                             .p_3()
-                            .rounded(t_p.small_radius())
+                            .rounded_r(t_p.small_radius())
                             .bg(t_p.accent_soft)
                             .border_l_2()
                             .border_color(t_p.accent)
@@ -1137,12 +1261,13 @@ impl OmafeedsApp {
                         div()
                             .w_full()
                             .max_h(px(300.0))
-                            .rounded(t_p.small_radius())
+                            .rounded(t_p.radius())
                             .overflow_hidden()
                             .child(
                                 img(path)
                                     .w_full()
                                     .max_h(px(300.0))
+                                    .rounded(t_p.radius())
                                     .object_fit(ObjectFit::Cover),
                             ),
                     )

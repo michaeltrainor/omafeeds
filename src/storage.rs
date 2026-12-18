@@ -199,6 +199,7 @@ impl Storage {
         self.init_storylines_schema()?;
         crate::graph::ensure_schema(&self.conn)?;
         crate::research::ensure_schema(&self.conn)?;
+        crate::investigation::ensure_schema(&self.conn)?;
         if let Err(err) = crate::graph::backfill_unindexed(&self.conn, 500) {
             log::warn!("concept backfill failed: {err:#}");
         }
@@ -250,11 +251,13 @@ impl Storage {
     fn ensure_feed_health_columns(&self) -> Result<()> {
         let mut stmt = self.conn.prepare("PRAGMA table_info(feeds)")?;
         let mut has_consecutive_failures = false;
+        let mut has_logo_url = false;
         let rows = stmt.query_map([], |row| row.get::<_, String>(1))?;
         for col in rows {
-            if col? == "consecutive_failures" {
-                has_consecutive_failures = true;
-                break;
+            match col?.as_str() {
+                "consecutive_failures" => has_consecutive_failures = true,
+                "logo_url" => has_logo_url = true,
+                _ => {}
             }
         }
         if !has_consecutive_failures {
@@ -262,6 +265,10 @@ impl Storage {
                 "ALTER TABLE feeds ADD COLUMN consecutive_failures INTEGER NOT NULL DEFAULT 0",
                 [],
             )?;
+        }
+        if !has_logo_url {
+            self.conn
+                .execute("ALTER TABLE feeds ADD COLUMN logo_url TEXT", [])?;
         }
         Ok(())
     }
@@ -445,6 +452,34 @@ impl Storage {
         Ok(())
     }
 
+    /// Stores a discovered site icon without touching fetch time or an icon already saved.
+    pub fn set_feed_icon_if_empty(&self, feed_id: i64, icon_url: &str) -> Result<bool> {
+        let icon_url = icon_url.trim();
+        if icon_url.is_empty() {
+            return Ok(false);
+        }
+        let changed = self.conn.execute(
+            "UPDATE feeds SET icon_url = ?1
+             WHERE id = ?2 AND (icon_url IS NULL OR trim(icon_url) = '')",
+            params![icon_url, feed_id],
+        )?;
+        Ok(changed > 0)
+    }
+
+    /// Stores a transparent header logo without replacing one already saved.
+    pub fn set_feed_logo_if_empty(&self, feed_id: i64, logo_url: &str) -> Result<bool> {
+        let logo_url = logo_url.trim();
+        if logo_url.is_empty() {
+            return Ok(false);
+        }
+        let changed = self.conn.execute(
+            "UPDATE feeds SET logo_url = ?1
+             WHERE id = ?2 AND (logo_url IS NULL OR trim(logo_url) = '')",
+            params![logo_url, feed_id],
+        )?;
+        Ok(changed > 0)
+    }
+
     pub fn record_feed_fetch_error(&self, feed_id: i64, error: &str) -> Result<()> {
         let now = Utc::now().to_rfc3339();
         self.conn.execute(
@@ -462,7 +497,7 @@ impl Storage {
         let mut stmt = self.conn.prepare(
             "SELECT
                 f.id, f.title, f.url, f.site_url, f.category, f.description,
-                f.icon_url, f.last_fetched_at, f.last_error,
+                f.icon_url, f.logo_url, f.last_fetched_at, f.last_error,
                 COALESCE(SUM(CASE WHEN a.is_read = 0 THEN 1 ELSE 0 END), 0) AS unread_count,
                 COUNT(a.id) AS total_count
              FROM feeds f
@@ -472,7 +507,7 @@ impl Storage {
         )?;
 
         let rows = stmt.query_map([], |row| {
-            let last_fetched_raw: Option<String> = row.get(7)?;
+            let last_fetched_raw: Option<String> = row.get(8)?;
             let last_fetched_at = last_fetched_raw
                 .and_then(|s| DateTime::parse_from_rfc3339(&s).ok())
                 .map(|dt| dt.with_timezone(&Utc));
@@ -484,10 +519,11 @@ impl Storage {
                 category: row.get(4)?,
                 description: row.get(5)?,
                 icon_url: row.get(6)?,
+                logo_url: row.get(7)?,
                 last_fetched_at,
-                last_error: row.get(8)?,
-                unread_count: row.get::<_, i64>(9)? as usize,
-                total_count: row.get::<_, i64>(10)? as usize,
+                last_error: row.get(9)?,
+                unread_count: row.get::<_, i64>(10)? as usize,
+                total_count: row.get::<_, i64>(11)? as usize,
             })
         })?;
 
@@ -1278,6 +1314,46 @@ impl Storage {
             |r| r.get(0),
         )?;
         Ok(count as usize)
+    }
+
+    /// Returns per-feed daily article counts for the last `days` calendar days (oldest -> newest).
+    pub fn feed_activity_sparklines(&self, days: usize) -> Result<std::collections::HashMap<i64, Vec<usize>>> {
+        self.feed_activity_sparklines_at(days, Utc::now())
+    }
+
+    pub fn feed_activity_sparklines_at(
+        &self,
+        days: usize,
+        now: DateTime<Utc>,
+    ) -> Result<std::collections::HashMap<i64, Vec<usize>>> {
+        let days = days.clamp(1, 30);
+        let today = now.date_naive();
+        let start_date = today - chrono::Duration::days((days - 1) as i64);
+        let since_iso = format!("{}T00:00:00", start_date.format("%Y-%m-%d"));
+
+        let mut stmt = self.conn.prepare(
+            "SELECT feed_id, substr(published_at, 1, 10) AS day_str, COUNT(*)
+             FROM articles
+             WHERE published_at >= ?1
+             GROUP BY feed_id, day_str",
+        )?;
+        let rows = stmt.query_map(params![since_iso], |r| {
+            Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?, r.get::<_, i64>(2)?))
+        })?;
+
+        let mut out: std::collections::HashMap<i64, Vec<usize>> = std::collections::HashMap::new();
+        for row in rows {
+            let (feed_id, day_str, count) = row?;
+            let Ok(date) = chrono::NaiveDate::parse_from_str(&day_str, "%Y-%m-%d") else {
+                continue;
+            };
+            let delta = date.signed_duration_since(start_date).num_days();
+            if delta >= 0 && (delta as usize) < days {
+                let entry = out.entry(feed_id).or_insert_with(|| vec![0; days]);
+                entry[delta as usize] += count.max(0) as usize;
+            }
+        }
+        Ok(out)
     }
 
     pub fn get_meta(&self, key: &str) -> Result<Option<String>> {

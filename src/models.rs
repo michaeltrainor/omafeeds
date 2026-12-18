@@ -104,6 +104,9 @@ pub struct Feed {
     pub category: String,
     pub description: String,
     pub icon_url: Option<String>,
+    /// Transparent PNG suitable for the reading header. Opaque logos stay out of this field.
+    #[serde(default)]
+    pub logo_url: Option<String>,
     pub last_fetched_at: Option<DateTime<Utc>>,
     pub last_error: Option<String>,
     pub unread_count: usize,

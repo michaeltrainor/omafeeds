@@ -233,10 +233,19 @@ pub(crate) fn run_agent_prompt_with_schema(
     Ok((agent_id, output_text))
 }
 
-/// Research drafts may search. Shell and file tools stay blocked.
+/// Research may search the web. Shell and file tools stay blocked.
 pub fn run_research_prompt(settings: &UserSettings, prompt: &str) -> Result<(String, String)> {
+    run_research_prompt_with_schema(settings, prompt, None)
+}
+
+/// Web research that must come back as JSON. Shell and file tools stay blocked.
+pub fn run_research_prompt_with_schema(
+    settings: &UserSettings,
+    prompt: &str,
+    json_schema: Option<&str>,
+) -> Result<(String, String)> {
     let (agent_id, bin) = resolve_active_agent(settings)?;
-    let output_text = invoke_agent_binary(&agent_id, &bin, prompt, None, true)?;
+    let output_text = invoke_agent_binary(&agent_id, &bin, prompt, json_schema, true)?;
     Ok((agent_id, output_text))
 }
 
@@ -298,16 +307,20 @@ fn invoke_agent_binary(
         "grok" => {
             let mut c = Command::new(bin);
             c.args(["--no-memory", "--no-subagents", "--no-plan", "--max-turns"]);
-            // A research draft searches, then writes. One turn would stop after the search.
-            c.arg(if allow_web { "6" } else { "1" });
+            // Web research searches, then writes. One turn would stop after the first search.
+            c.arg(if allow_web { "12" } else { "1" });
             if let Some(schema) = json_schema {
                 c.args(["--output-format", "json", "--json-schema", schema]);
             } else {
                 c.args(["--output-format", "plain"]);
             }
             if let Some(path) = prompt_file.as_ref() {
+                // --prompt-file is already a single-turn prompt. Combining it with
+                // --single makes current Grok exit 2.
                 c.arg("--prompt-file");
                 c.arg(path);
+            } else {
+                c.arg("--single");
             }
             if !allow_web {
                 c.arg("--disable-web-search");
@@ -318,7 +331,6 @@ fn invoke_agent_binary(
             } else {
                 GROK_BLOCKED_TOOLS
             });
-            c.arg("--single");
             c
         }
         "pi" => {
@@ -406,11 +418,7 @@ fn invoke_agent_binary(
         return Err(anyhow!(
             "Agent '{agent_id}' exited with {}: {}",
             output.status,
-            if stderr.is_empty() {
-                "no output"
-            } else {
-                &stderr
-            }
+            agent_error_summary(&stderr)
         ));
     }
 
@@ -420,12 +428,42 @@ fn invoke_agent_binary(
             if stderr.is_empty() {
                 String::new()
             } else {
-                format!(": {stderr}")
+                format!(": {}", agent_error_summary(&stderr))
             }
         ));
     }
 
     Ok(stdout)
+}
+
+/// First useful line of an agent failure. Clap's multi-line usage dump is not an error the UI can show.
+fn agent_error_summary(stderr: &str) -> String {
+    let mut kept = String::new();
+    for line in stderr.lines() {
+        let line = line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        if line.starts_with("Usage:") || line.starts_with("For more information") {
+            break;
+        }
+        if !kept.is_empty() {
+            kept.push(' ');
+        }
+        kept.push_str(line);
+        if kept.chars().count() >= 240 {
+            break;
+        }
+    }
+    if kept.is_empty() {
+        return "no output".into();
+    }
+    if kept.chars().count() > 240 {
+        let mut out: String = kept.chars().take(239).collect();
+        out.push('…');
+        return out;
+    }
+    kept
 }
 
 fn first_ollama_model(bin: &str) -> Option<String> {

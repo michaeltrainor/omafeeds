@@ -5,15 +5,20 @@ use omafeeds::agent::{
     extract_json_array, parse_daily_brief_json, parse_suggested_feeds_json, run_agent_prompt,
     search_feeds_with_agent,
 };
-use omafeeds::config::UserSettings;
+use omafeeds::config::{PipCorner, UserSettings, VideoPipMode};
 use omafeeds::feeds::{
-    extract_feed_links_from_html, parse_content_blocks, parse_feed_bytes,
+    choose_site_icon_from_html, extract_feed_links_from_html, parse_content_blocks, parse_feed_bytes,
+    site_initial, site_mark_slot, usable_site_icon_url,
 };
 use omafeeds::models::{
     Article, ContentBlock, DailyBriefEdition, NavTarget, PresentationMode, SortOrder,
 };
 use omafeeds::storage::Storage;
-use omafeeds::theme::{OmarchyTheme, parse_colors_toml, read_shell_base_font_size};
+use omafeeds::theme::{
+    CornersMode, OmarchyTheme, TransparencyMode, parse_colors_toml, parse_lua_rounding,
+    parse_transparency_mode, read_omarchy_corners_mode, read_shell_base_font_size,
+    resolve_omarchy_rounding, resolve_omarchy_transparency,
+};
 use tempfile::TempDir;
 use omafeeds::agent::{
     build_daily_brief_prompt, parse_coverage_comparison_json, parse_daily_brief_json_with_meta,
@@ -24,6 +29,148 @@ use omafeeds::models::{
     AiActionKind, BriefCoverage, BriefScope, BriefStory, BriefWindow,
 };
 use omafeeds::readability::{extract_readable_article, is_likely_truncated_teaser};
+
+#[test]
+fn site_icon_choice_prefers_png_and_storage_keeps_the_first_mark() {
+    let html = r#"
+      <html><head>
+        <link rel="stylesheet" href="/app.css">
+        <link rel="icon" href="/favicon.ico" sizes="32x32">
+        <link rel="apple-touch-icon" href="/apple-touch-icon.png">
+        <link rel="mask-icon" href="/mask.svg">
+      </head></html>
+    "#;
+    let chosen = choose_site_icon_from_html(html, "https://example.com/news/story").unwrap();
+    assert_eq!(chosen, "https://example.com/apple-touch-icon.png");
+    assert_eq!(
+        usable_site_icon_url(Some("  https://cdn.example/logo.png  ")),
+        Some("https://cdn.example/logo.png")
+    );
+    assert!(usable_site_icon_url(Some("logo.png")).is_none());
+    assert_eq!(site_initial("  ars technica"), "A");
+    assert_eq!(site_initial("!!!"), "•");
+    assert_eq!(site_mark_slot("Ars", 6), site_mark_slot("Ars", 6));
+
+    let db = Storage::open_in_memory().unwrap();
+    let id = db
+        .add_feed(
+            "Ars",
+            "https://feeds.example/rss",
+            "https://example.com",
+            "Tech",
+            "",
+            None,
+        )
+        .unwrap();
+    assert!(
+        db.set_feed_icon_if_empty(id, "https://example.com/apple-touch-icon.png")
+            .unwrap()
+    );
+    assert!(
+        !db.set_feed_icon_if_empty(id, "https://example.com/other.png")
+            .unwrap()
+    );
+    let feed = db
+        .list_feeds()
+        .unwrap()
+        .into_iter()
+        .find(|feed| feed.id == id)
+        .unwrap();
+    assert_eq!(
+        feed.icon_url.as_deref(),
+        Some("https://example.com/apple-touch-icon.png")
+    );
+}
+
+#[test]
+fn header_logo_candidates_prefer_png_and_storage_keeps_the_first_logo() {
+    use omafeeds::feeds::png_logo_candidates;
+
+    let html = r#"
+      <html><head>
+        <link rel="apple-touch-icon" href="/apple-touch-icon.png">
+        <link rel="icon" type="image/jpeg" href="/photo.jpg">
+        <link rel="icon" type="image/png" href="/logo.png" sizes="128x128">
+        <link rel="mask-icon" href="/mask.png">
+      </head></html>
+    "#;
+    let found = png_logo_candidates(html, "https://example.com/news/story");
+    assert_eq!(
+        found.first().map(String::as_str),
+        Some("https://example.com/logo.png")
+    );
+    assert!(found.iter().all(|url| !url.ends_with(".jpg")));
+    assert!(found.iter().all(|url| !url.contains("mask")));
+
+    let db = Storage::open_in_memory().unwrap();
+    let id = db
+        .add_feed(
+            "Ars",
+            "https://feeds.example/logo-rss",
+            "https://example.com",
+            "Tech",
+            "",
+            Some("https://example.com/apple-touch-icon.png"),
+        )
+        .unwrap();
+    assert!(
+        db.set_feed_logo_if_empty(id, "https://example.com/logo.png")
+            .unwrap()
+    );
+    assert!(
+        !db.set_feed_logo_if_empty(id, "https://example.com/other.png")
+            .unwrap()
+    );
+    let feed = db
+        .list_feeds()
+        .unwrap()
+        .into_iter()
+        .find(|feed| feed.id == id)
+        .unwrap();
+    assert_eq!(feed.logo_url.as_deref(), Some("https://example.com/logo.png"));
+    assert_eq!(
+        feed.icon_url.as_deref(),
+        Some("https://example.com/apple-touch-icon.png")
+    );
+}
+
+#[test]
+fn category_brands_are_stable_across_aliases_and_unique_per_topic() {
+    use std::collections::HashSet;
+
+    use omafeeds::catalog::{CategoryHue, all_catalog_categories, category_brand};
+
+    assert_eq!(category_brand("Music"), category_brand("Music & Audio"));
+    assert_eq!(category_brand("games"), category_brand("Gaming & Interactive"));
+    assert_eq!(
+        category_brand("Technology and Science"),
+        category_brand("Tech & Gadgets")
+    );
+    assert_eq!(
+        category_brand("Development and Coding"),
+        category_brand("Programming & Software")
+    );
+    assert_eq!(
+        category_brand("Art and Animation"),
+        category_brand("Blender")
+    );
+    assert_eq!(category_brand("").hue, CategoryHue::Neutral);
+    assert_eq!(category_brand("   ").icon, "•");
+
+    let mut seen = HashSet::new();
+    for cat in all_catalog_categories() {
+        let brand = category_brand(cat);
+        assert_ne!(brand.hue, CategoryHue::Neutral, "{cat}");
+        assert!(
+            seen.insert((brand.icon, brand.hue)),
+            "duplicate brand for {cat}: {brand:?}"
+        );
+    }
+    assert_eq!(
+        category_brand("Neighborhood Notes"),
+        category_brand("Neighborhood Notes")
+    );
+}
 
 #[test]
 fn theme_parses_quoted_bare_and_commented_colors_toml() {
@@ -67,6 +214,412 @@ fn shell_toml_base_font_size_parses() {
     let path = dir.path().join("shell.toml");
     fs::write(&path, "[font]\nbase-size = 14\n").unwrap();
     assert_eq!(read_shell_base_font_size(&path), Some(14.0));
+}
+
+#[test]
+fn omarchy_corners_mode_lua_parsing_and_radius_scale() {
+    // Lua rounding parser handles Omarchy toggle syntax and ignores comments & rounding_power.
+    let lua = r#"
+-- Round window corners, whatever the theme sets.
+-- rounding = 99
+hl.config({
+  decoration = {
+    rounding = 6,
+    rounding_power = 3,
+  },
+})
+"#;
+    assert_eq!(parse_lua_rounding(lua), Some(6.0));
+    assert_eq!(parse_lua_rounding("decoration.rounding = 10\n"), Some(10.0));
+    assert_eq!(parse_lua_rounding("-- rounding = 8\n"), None);
+
+    let dir = TempDir::new().unwrap();
+    let toggles = dir.path().join("toggles/hypr");
+    fs::create_dir_all(&toggles).unwrap();
+    let theme_hypr = dir.path().join("theme/hyprland.lua");
+    fs::create_dir_all(theme_hypr.parent().unwrap()).unwrap();
+    fs::write(&theme_hypr, "hl.config({ decoration = { rounding = 8 } })\n").unwrap();
+
+    // Default Theme mode reads theme hyprland.lua when hyprctl is unavailable.
+    assert_eq!(read_omarchy_corners_mode(&toggles), CornersMode::Theme);
+    assert_eq!(
+        resolve_omarchy_rounding(&toggles, &theme_hypr, None),
+        (CornersMode::Theme, 8.0)
+    );
+    // Live hyprctl value always takes precedence while preserving the toggle mode.
+    assert_eq!(
+        resolve_omarchy_rounding(&toggles, &theme_hypr, Some(4.0)),
+        (CornersMode::Theme, 4.0)
+    );
+
+    // Sharp toggle overrides theme rounding to 0px.
+    fs::write(toggles.join("corners-sharp.lua"), "hl.config({ decoration = { rounding = 0 } })\n")
+        .unwrap();
+    assert_eq!(read_omarchy_corners_mode(&toggles), CornersMode::Sharp);
+    assert_eq!(
+        resolve_omarchy_rounding(&toggles, &theme_hypr, None),
+        (CornersMode::Sharp, 0.0)
+    );
+    fs::remove_file(toggles.join("corners-sharp.lua")).unwrap();
+
+    // Rounded toggle parses corners-rounded.lua (and defaults to 6px).
+    fs::write(toggles.join("corners-rounded.lua"), lua).unwrap();
+    assert_eq!(read_omarchy_corners_mode(&toggles), CornersMode::Rounded);
+    assert_eq!(
+        resolve_omarchy_rounding(&toggles, &theme_hypr, None),
+        (CornersMode::Rounded, 6.0)
+    );
+
+    // Radius scale stays strictly sharp at 0px and concentric when rounded.
+    let sharp = OmarchyTheme::from_toml_str("", false, 0.0, 12.0, "Sharp".into());
+    assert_eq!(f32::from(sharp.radius()), 0.0);
+    assert_eq!(f32::from(sharp.inner_radius()), 0.0);
+    assert_eq!(f32::from(sharp.small_radius()), 0.0);
+    assert_eq!(f32::from(sharp.inner_small_radius()), 0.0);
+    assert_eq!(f32::from(sharp.micro_radius()), 0.0);
+
+    let rounded = OmarchyTheme::from_toml_str("", false, 6.0, 12.0, "Rounded".into());
+    assert_eq!(f32::from(rounded.radius()), 6.0);
+    assert_eq!(f32::from(rounded.inner_radius()), 5.0);
+    assert_eq!(f32::from(rounded.small_radius()), 4.0);
+    assert_eq!(f32::from(rounded.inner_small_radius()), 3.0);
+    assert_eq!(f32::from(rounded.micro_radius()), 2.0);
+}
+
+#[test]
+fn omarchy_transparency_modes_and_cover_glow_behave_cleanly() {
+    assert_eq!(parse_transparency_mode("glassy\n"), Some(TransparencyMode::Glassy));
+    assert_eq!(parse_transparency_mode("Transparent"), Some(TransparencyMode::Transparent));
+    assert_eq!(parse_transparency_mode("opaque"), Some(TransparencyMode::Opaque));
+    assert_eq!(parse_transparency_mode("unknown"), None);
+
+    let dir = TempDir::new().unwrap();
+    let toggles = dir.path().join("toggles/hypr");
+    fs::create_dir_all(&toggles).unwrap();
+    assert_eq!(resolve_omarchy_transparency(&toggles, None), TransparencyMode::Opaque);
+    assert_eq!(
+        resolve_omarchy_transparency(&toggles, Some(TransparencyMode::Transparent)),
+        TransparencyMode::Transparent
+    );
+    fs::write(toggles.join("window-glassy.lua"), "-- glassy\n").unwrap();
+    assert_eq!(resolve_omarchy_transparency(&toggles, None), TransparencyMode::Glassy);
+
+    let mut theme = OmarchyTheme::from_toml_str("", false, 6.0, 12.0, "Test".into());
+    theme.transparency_mode = TransparencyMode::Opaque;
+    assert_eq!(theme.chrome_bg().a, 1.0);
+    assert_eq!(theme.canvas_bg().a, 1.0);
+    theme.transparency_mode = TransparencyMode::Glassy;
+    assert!(theme.chrome_bg().a < 0.85);
+    assert!(theme.canvas_bg().a > theme.chrome_bg().a);
+
+    // Dominant cover-color extraction on a vibrant orange PNG.
+    let mut png_bytes = Vec::new();
+    {
+        let mut enc = png::Encoder::new(&mut png_bytes, 16, 16);
+        enc.set_color(png::ColorType::Rgb);
+        enc.set_depth(png::BitDepth::Eight);
+        let mut writer = enc.write_header().unwrap();
+        let mut pixels = Vec::with_capacity(16 * 16 * 3);
+        for _ in 0..16 * 16 {
+            pixels.extend_from_slice(&[235, 110, 40]);
+        }
+        writer.write_image_data(&pixels).unwrap();
+    }
+    let hex = omafeeds::images::sample_cover_accent_hex(&png_bytes).expect("sampled cover color");
+    let r = (hex >> 16) & 0xff;
+    let b = hex & 0xff;
+    assert!(r > 180 && b < 80, "expected warm orange sample, got #{hex:06x}");
+    let glow = theme.cover_glow(hex);
+    assert!(glow.l >= 0.45 && glow.l <= 0.78);
+}
+
+#[test]
+fn video_pip_settings_corners_sparklines_research_clips_and_triage_session() {
+    // Video PiP mode & corner settings round-trip + mpv geometry args.
+    let dir = TempDir::new().unwrap();
+    let cfg_path = dir.path().join("settings.toml");
+    let mut settings = UserSettings::default();
+    assert_eq!(settings.video_pip_mode, VideoPipMode::EmbeddedCorner);
+    assert_eq!(settings.video_pip_corner, PipCorner::BottomRight);
+    settings.video_pip_mode = VideoPipMode::ExternalWindow;
+    settings.video_pip_corner = PipCorner::TopLeft;
+    settings.save_to(&cfg_path).unwrap();
+    let loaded = UserSettings::load_from(&cfg_path).unwrap();
+    assert_eq!(loaded.video_pip_mode, VideoPipMode::ExternalWindow);
+    assert_eq!(loaded.video_pip_corner, PipCorner::TopLeft);
+    assert_eq!(PipCorner::BottomRight.next_clockwise(), PipCorner::BottomLeft);
+    assert_eq!(PipCorner::BottomLeft.next_clockwise(), PipCorner::TopLeft);
+    assert_eq!(PipCorner::TopLeft.next_clockwise(), PipCorner::TopRight);
+    assert_eq!(PipCorner::TopRight.next_clockwise(), PipCorner::BottomRight);
+
+    let args = omafeeds::video::build_mpv_pip_args_with_options(
+        "https://example.org/demo.mp4",
+        Some("Demo"),
+        None,
+        PipCorner::TopLeft,
+        Some(42.5),
+    );
+    assert!(args.iter().any(|a| a == "--geometry=+24+24"));
+    assert!(args.iter().any(|a| a == "--start=42.5"));
+
+    // 7-day feed activity sparklines + one-click reader quote clipping to Research.
+    let db = Storage::open_in_memory().unwrap();
+    let feed_id = db
+        .add_feed("https://example.org/rss", "Beat Feed", "https://example.org", "Tech", "", None)
+        .unwrap();
+    let now = chrono::Utc::now();
+    let p1 = ParsedArticle {
+        guid: "sp-1".into(),
+        title: "Breakthrough Story".into(),
+        url: "https://example.org/story-1".into(),
+        author: None,
+        summary: "Summary".into(),
+        content_html: "<p>First key insight paragraph.</p>".into(),
+        content_text: "First key insight paragraph.".into(),
+        image_url: None,
+        published_at: now - chrono::Duration::days(2),
+    };
+    let p2 = ParsedArticle {
+        guid: "sp-2".into(),
+        title: "Follow-up Story".into(),
+        url: "https://example.org/story-2".into(),
+        author: None,
+        summary: "Summary".into(),
+        content_html: "<p>Second story today.</p>".into(),
+        content_text: "Second story today.".into(),
+        image_url: None,
+        published_at: now,
+    };
+    db.upsert_articles(feed_id, &[p1, p2]).unwrap();
+    let sparks = db.feed_activity_sparklines_at(7, now).unwrap();
+    let series = sparks.get(&feed_id).expect("sparkline series for feed");
+    assert_eq!(series.len(), 7);
+    assert_eq!(series[4], 1);
+    assert_eq!(series[6], 1);
+
+    let articles = db
+        .query_articles(&NavTarget::AllArticles, false, "", SortOrder::NewestFirst, 10)
+        .unwrap();
+    let proj_id = db.create_research_project("Reading Clips").unwrap();
+    db.clip_quote_to_research(
+        proj_id,
+        articles[0].id,
+        &articles[0].title,
+        &articles[0].feed_title,
+        &articles[0].url,
+        "First highlight from the story.",
+    )
+    .unwrap();
+    db.clip_quote_to_research(
+        proj_id,
+        articles[0].id,
+        &articles[0].title,
+        &articles[0].feed_title,
+        &articles[0].url,
+        "Second distinct highlight from the same story.",
+    )
+    .unwrap();
+    let records = db.list_project_records(proj_id).unwrap();
+    assert_eq!(records.len(), 2);
+
+    // Triage Deck session transitions + undo.
+    let mut triage = omafeeds::ui::triage::TriageSession::new(vec![10, 20, 30]);
+    assert_eq!(triage.current_article_id(), Some(10));
+    assert_eq!(triage.record(omafeeds::ui::triage::TriageDecision::Archived), Some(10));
+    assert_eq!(triage.record(omafeeds::ui::triage::TriageDecision::SavedLater), Some(20));
+    assert_eq!(triage.cleared, 1);
+    assert_eq!(triage.saved_later, 1);
+    assert_eq!(triage.current_article_id(), Some(30));
+    let undone = triage.undo().unwrap();
+    assert_eq!(undone.article_id, 20);
+    assert_eq!(triage.saved_later, 0);
+    assert_eq!(triage.current_article_id(), Some(20));
+    assert_eq!(triage.record(omafeeds::ui::triage::TriageDecision::Starred), Some(20));
+    assert_eq!(triage.record(omafeeds::ui::triage::TriageDecision::Skipped), Some(30));
+    assert!(triage.is_complete());
+    assert_eq!(triage.progress_ratio(), 1.0);
+}
+
+#[test]
+fn investigation_dossier_parsing_persistence_and_local_author_publisher_context() {
+    use omafeeds::investigation::{
+        ClaimStatus, ExplanationFit, LeadCategory, build_investigation_prompt,
+        build_registry_links, lead_launch_url, parse_investigation_dossier,
+    };
+
+    let db = Storage::open_in_memory().unwrap();
+    let feed_a = db
+        .add_feed("Outlet A", "https://outlet-a.example/rss", "https://outlet-a.example", "Tech", "", None)
+        .unwrap();
+    let feed_b = db
+        .add_feed("Outlet B", "https://outlet-b.example/rss", "https://outlet-b.example", "Tech", "", None)
+        .unwrap();
+    let now = chrono::Utc::now();
+    db.upsert_articles(
+        feed_a,
+        &[
+            ParsedArticle {
+                guid: "inv-1".into(),
+                title: "Chip Startup Claims 10x Efficiency Leap".into(),
+                url: "https://outlet-a.example/chip-leap".into(),
+                author: Some("Jane Reporter".into()),
+                summary: "Startup cites internal benchmark.".into(),
+                content_html: "<p>Acme Silicon claims 10x efficiency based on internal tests.</p>".into(),
+                content_text: "Acme Silicon claims 10x efficiency based on internal tests.".into(),
+                image_url: None,
+                published_at: now,
+            },
+            ParsedArticle {
+                guid: "inv-2".into(),
+                title: "Why AI Hardware Startups Are Raising Record Rounds".into(),
+                url: "https://outlet-a.example/ai-rounds".into(),
+                author: Some("Other Writer".into()),
+                summary: "Funding wave.".into(),
+                content_html: "<p>Funding wave in hardware.</p>".into(),
+                content_text: "Funding wave in hardware.".into(),
+                image_url: None,
+                published_at: now - chrono::Duration::days(1),
+            },
+        ],
+    )
+    .unwrap();
+    db.upsert_articles(
+        feed_b,
+        &[ParsedArticle {
+            guid: "inv-3".into(),
+            title: "Earlier Profile of Acme Silicon Founders".into(),
+            url: "https://outlet-b.example/acme-profile".into(),
+            author: Some("Jane Reporter".into()),
+            summary: "Prior reporting by Jane Reporter.".into(),
+            content_html: "<p>Prior piece by the same writer at another outlet.</p>".into(),
+            content_text: "Prior piece by the same writer at another outlet.".into(),
+            image_url: None,
+            published_at: now - chrono::Duration::days(5),
+        }],
+    )
+    .unwrap();
+
+    let articles = db
+        .query_articles(&NavTarget::Feed(feed_a), false, "", SortOrder::NewestFirst, 10)
+        .unwrap();
+    let target = &articles[0];
+
+    let local_ctx = db
+        .load_local_archive_context(target.id, &std::collections::HashSet::new())
+        .unwrap();
+    assert_eq!(local_ctx.author_other_articles.len(), 1);
+    assert_eq!(local_ctx.author_other_articles[0].feed_title, "Outlet B");
+    assert_eq!(local_ctx.publisher_other_articles.len(), 1);
+
+    let prompt = build_investigation_prompt(&local_ctx).unwrap();
+    assert!(prompt.contains("Jane Reporter"));
+    assert!(prompt.contains("Earlier Profile of Acme Silicon Founders"));
+    assert!(prompt.contains("Why AI Hardware Startups Are Raising Record Rounds"));
+
+    let raw_json = r#"```json
+    {
+      "purpose_tag": "PR / Launch",
+      "verdict_headline": "Core 10x efficiency claim rests solely on unverified vendor benchmarks.",
+      "trigger_context": "Published alongside Acme Silicon's Series B announcement.",
+      "who_benefits": "Acme Silicon and its Series B investors.",
+      "claims": [
+        {
+          "claim": "Acme Silicon achieves 10x efficiency over rival GPUs.",
+          "verbatim_quote": "Acme Silicon claims 10x efficiency based on internal tests.",
+          "status": "single_source",
+          "is_load_bearing": true,
+          "evidence_note": "No peer-reviewed or MLPerf benchmark published.",
+          "what_would_change": "Independent MLPerf submission with matching workloads.",
+          "source_urls": ["https://mlcommons.org", "not-a-url"]
+        },
+        {
+          "claim": "The company announced a Series B funding round.",
+          "verbatim_quote": "announced Series B",
+          "status": "corroborated",
+          "is_load_bearing": false,
+          "evidence_note": "Confirmed by SEC Form D filing.",
+          "what_would_change": "Retraction of filing.",
+          "source_urls": ["https://www.sec.gov/edgar"]
+        }
+      ],
+      "author": {
+        "name": "Jane Reporter",
+        "role_and_beat": "Semiconductor & venture beat reporter",
+        "background": "Previously wrote for Outlet B covering startups.",
+        "framing_tendency": "Access-driven launch coverage",
+        "affiliations_or_incentives": "None disclosed",
+        "reliability_note": "Accurate on funding scoops, rarely tests vendor benchmarks."
+      },
+      "publisher": {
+        "name": "Outlet A",
+        "ownership_and_funding": "Venture-backed tech media network",
+        "business_model": "Display ads and sponsored events",
+        "editorial_lens": "Fast-moving startup launch news",
+        "audience_and_incentives": "Founders and investors seeking rapid launch buzz"
+      },
+      "adversarial": {
+        "steelman": "Early architectural prototypes can show large gains on narrow kernels.",
+        "red_team": "Vendor-selected benchmarks routinely omit memory bandwidth and power overhead.",
+        "fragility_warning": "Without independent MLPerf data, the entire 10x leap headline collapses.",
+        "unstated_assumptions": ["Internal test reflects real production workloads"],
+        "omitted_context": ["No comparison to latest rival silicon generation"],
+        "rhetoric_flags": ["Single-source vendor claim stated in headline"],
+        "competing_explanations": [
+          {
+            "label": "Genuine narrow-kernel speedup",
+            "summary": "Real gains only on synthetic quantized workload.",
+            "fit": "strong",
+            "key_evidence": "Consistent with early-stage accelerator demos"
+          },
+          {
+            "label": "Broad 10x general-purpose leap",
+            "summary": "Outperforms rivals across all workloads.",
+            "fit": "weak",
+            "key_evidence": "No independent benchmarks or shipping hardware"
+          }
+        ]
+      },
+      "leads": [
+        {
+          "category": "primary_source",
+          "title": "MLPerf Inference Results",
+          "why_look": "Check if Acme Silicon submitted independent benchmarks.",
+          "url_or_query": "https://mlcommons.org/benchmarks/inference-datacenter/"
+        },
+        {
+          "category": "different_incentive",
+          "title": "SemiAnalysis / Chips and Cheese technical breakdown",
+          "why_look": "Independent hardware engineers scrutinizing architecture claims.",
+          "url_or_query": "Acme Silicon benchmark analysis"
+        }
+      ]
+    }
+    ```"#;
+
+    let dossier = parse_investigation_dossier(raw_json, Some(target), "grok").unwrap();
+    assert_eq!(dossier.purpose_tag, "PR / Launch");
+    assert_eq!(dossier.claims.len(), 2);
+    assert_eq!(dossier.claims[0].status, ClaimStatus::SingleSource);
+    assert!(dossier.claims[0].is_load_bearing);
+    assert_eq!(dossier.claims[0].source_urls, vec!["https://mlcommons.org"]);
+    assert_eq!(dossier.claim_counts(), (1, 1, 0, 0));
+    assert_eq!(dossier.unverified_claim_count(), 1);
+    assert_eq!(dossier.adversarial.competing_explanations[0].fit, ExplanationFit::Strong);
+    assert_eq!(dossier.adversarial.competing_explanations[1].fit, ExplanationFit::Weak);
+    assert_eq!(dossier.leads[0].category, LeadCategory::PrimarySource);
+    assert_eq!(dossier.leads[1].category, LeadCategory::DifferentIncentive);
+    assert!(lead_launch_url(&dossier.leads[1].url_or_query).starts_with("https://duckduckgo.com/?q="));
+
+    let proj_id = db.create_research_project("Chip Investigation").unwrap();
+    db.save_investigation_dossier(proj_id, &dossier).unwrap();
+    let loaded = db.load_investigation_dossier(proj_id).unwrap().expect("saved dossier");
+    assert_eq!(loaded.verdict_headline, dossier.verdict_headline);
+    assert_eq!(loaded.claims.len(), 2);
+
+    let registries = build_registry_links(&target.title, target.author.as_deref(), &target.feed_title, &target.url);
+    assert!(registries.iter().any(|r| r.label == "Google Scholar"));
+    assert!(registries.iter().any(|r| r.label == "SEC EDGAR"));
+    assert!(registries.iter().any(|r| r.label == "Wayback Archive"));
 }
 
 #[test]
@@ -1023,6 +1576,7 @@ fn command_palette_builder_prefix_filters_and_dedup() {
             category: "Tech & Engineering".into(),
             description: "Official Rust language blog".into(),
             icon_url: None,
+            logo_url: None,
             last_fetched_at: None,
             last_error: None,
             unread_count: 3,
@@ -1036,6 +1590,7 @@ fn command_palette_builder_prefix_filters_and_dedup() {
             category: "Tech & Engineering".into(),
             description: "Linux kernel and free software news".into(),
             icon_url: None,
+            logo_url: None,
             last_fetched_at: None,
             last_error: None,
             unread_count: 2,
@@ -2957,6 +3512,8 @@ fn mpv_pip_args_and_player_fallback_and_cleanup() {
     assert!(args.iter().any(|a| a == "--hwdec=auto-safe"));
     assert!(args.iter().any(|a| a == "--ontop"));
     assert!(args.iter().any(|a| a == "--wayland-app-id=omafeeds-pip"));
+    assert!(args.iter().any(|a| a == "--target-colorspace-hint=no"));
+    assert!(!args.iter().any(|a| a == "--force-window=immediate"));
     assert!(args.iter().any(|a| a == "--script-opts=ytdl_hook-ytdl_path=/usr/bin/yt-dlp"));
     assert!(args.iter().any(|a| a == "--force-media-title=Demo Video"));
     assert_eq!(args[args.len() - 2], "--");
@@ -4828,7 +5385,8 @@ fn research_project_links_sources_and_infographic() {
     use omafeeds::feeds::ParsedArticle;
     use omafeeds::research::{
         claim_spans, edge_samples, infographic_svg, layout_nodes, parse_wikipedia_summary,
-        reference_links, research_draft_prompt, research_node_width, subjects_from_article,
+        reference_links, research_canvas_height, research_draft_prompt, research_node_width,
+        subjects_from_article,
         wikipedia_is_fresh, ResearchSubject, WikiSummary, KIND_HISTORICAL, KIND_MATHEMATICAL,
         KIND_SCIENTIFIC,
     };
@@ -4953,6 +5511,7 @@ fn research_project_links_sources_and_infographic() {
             norm: format!("n{i}"),
             display: format!("Node {i}"),
             kind: "topic".into(),
+            note: String::new(),
         })
         .collect();
     let placed = layout_nodes(&crowded);
@@ -4972,6 +5531,25 @@ fn research_project_links_sources_and_infographic() {
         min_gap + 0.5 >= width,
         "node boxes overlap: gap {min_gap} width {width}"
     );
+    let pair = layout_nodes(&[
+        ResearchSubject {
+            id: 1,
+            norm: "a".into(),
+            display: "Alpha".into(),
+            kind: "topic".into(),
+            note: String::new(),
+        },
+        ResearchSubject {
+            id: 2,
+            norm: "b".into(),
+            display: "Beta".into(),
+            kind: "topic".into(),
+            note: String::new(),
+        },
+    ]);
+    assert!((pair[0].y - pair[1].y).abs() < 0.5);
+    assert!(pair[0].x + 40.0 < pair[1].x);
+    assert!(pair.iter().all(|node| node.y > 0.0 && node.y < research_canvas_height(2)));
     let svg = infographic_svg("Berlin notes", &nodes, &view.edges, &[("Wikipedia".into(), "A barrier".into())]);
     assert!(svg.contains("Berlin notes"));
     assert!(svg.contains("&lt;") || !svg.contains("<script"));
@@ -4983,4 +5561,501 @@ fn research_project_links_sources_and_infographic() {
     );
     assert!(prompt.contains("Berlin Wall"));
     assert!(prompt.contains("Gaps"));
+}
+
+#[test]
+fn research_breakdown_summary_keeps_related_posts() {
+    use chrono::{Duration, Utc};
+    use omafeeds::feeds::ParsedArticle;
+    use omafeeds::models::{NavTarget, SortOrder};
+    use omafeeds::research::{
+        parse_research_breakdown, parse_research_summary, ResearchPost, ORIGIN_READING, ORIGIN_RELATED,
+    };
+    use omafeeds::storage::Storage;
+
+    let people = parse_research_breakdown(
+        r#"{"summary":"People named in the post.","topics":[{"name":"Ada Lovelace","kind":"people","context":"Named in the post.","related":[]}],"links":[]}"#,
+        &[],
+    )
+    .unwrap();
+    assert_eq!(people.topics[0].kind, "person");
+
+    let fenced = parse_research_breakdown(
+        "notes before\n{\"summary\":\"Fenced reading.\",\"topics\":[{\"name\":\"Ada\",\"kind\":\"science\",\"context\":\"A measured claim.\",\"related\":[]}],\"links\":[]}\n",
+        &[],
+    )
+    .unwrap();
+    assert!(fenced.summary.contains("Fenced reading."));
+    assert_eq!(fenced.topics[0].kind, "scientific");
+
+    let wrapped = parse_research_breakdown(
+        r#"{"is_error":false,"structured_output":{"summary":"A second reading.","topics":[{"name":"Checkpoint Charlie","kind":"person","context":"Named as a crossing.","related":[{"article_id":5,"note":"Not on the allowed list."}]}],"links":[]}}"#,
+        &[],
+    )
+    .unwrap();
+    assert_eq!(wrapped.topics[0].kind, "person");
+    assert!(wrapped.topics[0].related.is_empty());
+    assert!(parse_research_breakdown(r#"{"is_error":true,"result":"nope"}"#, &[]).is_err());
+    assert!(
+        parse_research_breakdown(r#"{"summary":"Only a summary.","topics":[],"links":[]}"#, &[])
+            .is_err()
+    );
+
+    let updated = parse_research_summary(
+        r#"{"structured_output":{"summary":"Updated after a link."}}"#,
+    )
+    .unwrap();
+    assert!(updated.contains("Updated after a link."));
+    assert!(parse_research_summary(r#"{"summary":"  "}"#).is_err());
+
+    let db = Storage::open_in_memory().unwrap();
+    let feed = db
+        .add_feed("Desk", "https://desk.example/rss", "", "History", "", None)
+        .unwrap();
+    let now = Utc::now();
+    db.upsert_articles(
+        feed,
+        &[
+            ParsedArticle {
+                guid: "wall".into(),
+                title: "The Berlin Wall opened in 1989".into(),
+                url: "https://desk.example/wall".into(),
+                author: None,
+                summary: "The wall opened and the political bargain stayed open.".into(),
+                content_html: String::new(),
+                content_text: String::new(),
+                image_url: None,
+                published_at: now,
+            },
+            ParsedArticle {
+                guid: "night".into(),
+                title: "The announcement was read at midnight".into(),
+                url: "https://desk.example/night".into(),
+                author: None,
+                summary: "A later report on the night the announcement was read.".into(),
+                content_html: String::new(),
+                content_text: String::new(),
+                image_url: None,
+                published_at: now - Duration::hours(2),
+            },
+        ],
+    )
+    .unwrap();
+    let articles = db
+        .query_articles(&NavTarget::AllArticles, false, "", SortOrder::NewestFirst, 10)
+        .unwrap();
+    let source_id = articles
+        .iter()
+        .find(|article| article.title.contains("Berlin Wall"))
+        .unwrap()
+        .id;
+    let related_id = articles
+        .iter()
+        .find(|article| article.title.contains("announcement"))
+        .unwrap()
+        .id;
+    let raw = format!(
+        r#"{{"summary":"The post places the opening in 1989. A related story adds the night the announcement was read.","topics":[{{"name":"Berlin Wall","kind":"history","context":"The post says the wall opened in 1989 and leaves the political bargain open.","related":[{{"article_id":{related_id},"note":"Adds the night the announcement was read."}},{{"article_id":999,"note":"Invented source."}}]}},{{"name":"Checkpoint Charlie","kind":"place","context":"Named as a crossing that stayed in use.","related":[]}},{{"name":"Berlin Wall","kind":"topic","context":"Duplicate topic."}}],"links":[{{"from":"Berlin Wall","relation":"context","to":"Checkpoint Charlie"}},{{"from":"Berlin Wall","relation":"supports","to":"No Such Topic"}},{{"from":"Berlin Wall","relation":"invented","to":"Checkpoint Charlie"}},{{"from":"Berlin Wall","relation":"same as","to":"Berlin Wall"}}]}}"#
+    );
+    let breakdown = parse_research_breakdown(&raw, &[related_id]).unwrap();
+    assert_eq!(breakdown.topics.len(), 2);
+    assert_eq!(breakdown.topics[0].kind, "historical");
+    assert_eq!(breakdown.topics[1].kind, "topic");
+    assert_eq!(breakdown.topics[0].related.len(), 1);
+    assert_eq!(breakdown.topics[0].related[0].article_id, related_id);
+    assert_eq!(breakdown.links.len(), 1);
+    assert_eq!(breakdown.links[0].relation, "context");
+
+    let project_id = db.create_research_project("Wall").unwrap();
+    let related_posts = vec![ResearchPost {
+        id: related_id,
+        title: "The announcement was read at midnight".into(),
+        url: "https://desk.example/night".into(),
+        feed_title: "Desk".into(),
+        body: "A later report.".into(),
+    }];
+    db.apply_research_breakdown(
+        project_id,
+        source_id,
+        "https://desk.example/wall",
+        &related_posts,
+        &breakdown,
+    )
+    .unwrap();
+    let view = db.load_research_project(project_id).unwrap();
+    assert!(view.summary.contains("1989"));
+    assert!(view.subjects.iter().any(|subject| subject.norm == "berlin wall"));
+    assert!(view.subjects.iter().any(|subject| subject.norm == "checkpoint charlie"));
+    let wall_id = view
+        .subjects
+        .iter()
+        .find(|subject| subject.norm == "berlin wall")
+        .unwrap()
+        .id;
+    let reading = view
+        .records
+        .iter()
+        .find(|record| record.subject_id == wall_id && record.origin == ORIGIN_READING)
+        .unwrap();
+    assert_eq!(reading.article_id, Some(source_id));
+    assert!(reading.quote.contains("political bargain"));
+    let related = view
+        .records
+        .iter()
+        .find(|record| record.subject_id == wall_id && record.origin == ORIGIN_RELATED)
+        .unwrap();
+    assert_eq!(related.article_id, Some(related_id));
+    assert!(related.quote.contains("announcement"));
+    assert_eq!(view.edges.len(), 1);
+    assert_eq!(view.edges[0].relation, "context");
+
+    let mut again = breakdown.clone();
+    again.topics[0].context = "Updated context from a second read.".into();
+    again.summary = "Second summary.".into();
+    db.apply_research_breakdown(
+        project_id,
+        source_id,
+        "https://desk.example/wall",
+        &related_posts,
+        &again,
+    )
+    .unwrap();
+    let view = db.load_research_project(project_id).unwrap();
+    assert_eq!(view.summary, "Second summary.");
+    let readings: Vec<_> = view
+        .records
+        .iter()
+        .filter(|record| record.subject_id == wall_id && record.origin == ORIGIN_READING)
+        .collect();
+    assert_eq!(readings.len(), 1);
+    assert_eq!(readings[0].quote, "Updated context from a second read.");
+    assert_eq!(view.edges.len(), 1);
+
+    let gate = parse_research_breakdown(
+        r#"{"summary":"Now includes the gate.","topics":[{"name":"Brandenburg Gate","kind":"topic","context":"The square in front of the gate.","related":[]}],"links":[]}"#,
+        &[],
+    )
+    .unwrap();
+    db.apply_research_breakdown(project_id, source_id, "", &[], &gate)
+        .unwrap();
+    let view = db.load_research_project(project_id).unwrap();
+    assert!(view.summary.contains("gate"));
+    assert!(view.subjects.iter().any(|subject| subject.norm == "berlin wall"));
+    assert!(view.subjects.iter().any(|subject| subject.norm == "brandenburg gate"));
+    assert_eq!(view.edges.len(), 1);
+    let gate_id = view
+        .subjects
+        .iter()
+        .find(|subject| subject.norm == "brandenburg gate")
+        .unwrap()
+        .id;
+    let gate_reading = view
+        .records
+        .iter()
+        .find(|record| record.subject_id == gate_id && record.origin == ORIGIN_READING)
+        .unwrap();
+    assert_eq!(
+        gate_reading.source_url,
+        format!("omafeeds://article/{source_id}")
+    );
+    assert_eq!(gate_reading.article_id, Some(source_id));
+
+    let prepared = db.prepare_research_prompt(project_id, source_id).unwrap();
+    assert!(prepared.prompt.contains("The Berlin Wall opened in 1989"));
+    assert!(prepared.prompt.contains("Berlin Wall"));
+    assert!(prepared.prompt.contains("Topics already in this project"));
+    assert!(db.prepare_research_prompt(project_id, 999_999).is_err());
+    assert!(db.prepare_research_prompt(999_999, source_id).is_err());
+
+    let charlie = view
+        .subjects
+        .iter()
+        .find(|subject| subject.norm == "checkpoint charlie")
+        .unwrap();
+    db.remove_project_subject(project_id, charlie.id).unwrap();
+    let view = db.load_research_project(project_id).unwrap();
+    assert!(view.subjects.iter().all(|subject| subject.norm != "checkpoint charlie"));
+    assert!(view.subjects.iter().any(|subject| subject.norm == "berlin wall"));
+    assert!(view.edges.is_empty());
+}
+
+#[test]
+fn topic_research_stores_web_context_for_known_topics_and_links() {
+    use omafeeds::research::{
+        parse_topic_research, SubjectSeed, ORIGIN_WEB, KIND_TECHNOLOGY, KIND_TOPIC,
+    };
+    use omafeeds::storage::Storage;
+
+    let topics = vec!["FDA".to_string(), "Blood test".to_string()];
+    let links = vec![("FDA".into(), "context".into(), "Blood test".into())];
+    let raw = r#"{
+        "summary": "FDA cleared a multi-cancer blood test.",
+        "findings": [
+            {
+                "topic": "FDA",
+                "context": "The agency cleared a screening test.",
+                "sources": [
+                    {"title": "FDA notice", "url": "https://www.fda.gov/news", "quote": "The agency cleared the test."},
+                    {"title": "Bad", "url": "ftp://files.example/x", "quote": "not a web page"}
+                ]
+            },
+            {
+                "topic": "Invented Lab",
+                "context": "Should be dropped.",
+                "sources": [
+                    {"title": "Nope", "url": "https://example.com/nope", "quote": "Invented."}
+                ]
+            }
+        ],
+        "links": [
+            {"from": "FDA", "relation": "context", "to": "Blood test", "note": "The clearance is about this test."},
+            {"from": "FDA", "relation": "supports", "to": "Unknown", "note": "Dropped."},
+            {"from": "FDA", "relation": "invented", "to": "Blood test", "note": "Dropped relation."}
+        ]
+    }"#;
+    let parsed = parse_topic_research(raw, &topics, &links).unwrap();
+    assert!(parsed.summary.contains("multi-cancer"));
+    assert_eq!(parsed.findings.len(), 1);
+    assert_eq!(parsed.findings[0].topic, "FDA");
+    assert_eq!(parsed.findings[0].sources.len(), 1);
+    assert_eq!(parsed.findings[0].sources[0].url, "https://www.fda.gov/news");
+    assert_eq!(parsed.links.len(), 1);
+    assert!(parsed.links[0].note.contains("clearance"));
+
+    let wrapped = parse_topic_research(
+        r#"{"structured_output":{"summary":"Wrapped.","findings":[{"topic":"FDA","context":"From the envelope.","sources":[]}],"links":[]}}"#,
+        &topics,
+        &[],
+    )
+    .unwrap();
+    assert!(wrapped.summary.contains("Wrapped."));
+    assert_eq!(wrapped.findings[0].context, "From the envelope.");
+    assert!(
+        parse_topic_research(r#"{"summary":"  ","findings":[],"links":[]}"#, &topics, &links)
+            .is_err()
+    );
+
+    let db = Storage::open_in_memory().unwrap();
+    let project_id = db
+        .create_research_project("FDA approves a blood test")
+        .unwrap();
+    db.add_research_seeds(
+        project_id,
+        None,
+        &[
+            SubjectSeed {
+                norm: "fda".into(),
+                display: "FDA".into(),
+                kind: KIND_TECHNOLOGY.into(),
+                span: "FDA".into(),
+            },
+            SubjectSeed {
+                norm: "blood test".into(),
+                display: "Blood test".into(),
+                kind: KIND_TOPIC.into(),
+                span: "Blood test".into(),
+            },
+        ],
+    )
+    .unwrap();
+    let subjects = db.list_project_subjects(project_id).unwrap();
+    let fda_id = subjects.iter().find(|subject| subject.norm == "fda").unwrap().id;
+    let blood_id = subjects
+        .iter()
+        .find(|subject| subject.norm == "blood test")
+        .unwrap()
+        .id;
+    db.add_project_edge(project_id, fda_id, blood_id, "context")
+        .unwrap();
+    db.apply_topic_research(project_id, &parsed).unwrap();
+    let view = db.load_research_project(project_id).unwrap();
+    assert_eq!(view.subjects.len(), 2);
+    let fda = view.subjects.iter().find(|subject| subject.norm == "fda").unwrap();
+    assert!(fda.note.contains("cleared"));
+    let web: Vec<_> = view
+        .records
+        .iter()
+        .filter(|record| record.origin == ORIGIN_WEB)
+        .collect();
+    assert_eq!(web.len(), 1);
+    assert_eq!(web[0].source_url, "https://www.fda.gov/news");
+    assert_eq!(web[0].quote, "The agency cleared the test.");
+    assert_eq!(view.edges.len(), 1);
+    assert!(view.edges[0].note.contains("clearance"));
+    assert!(view.summary.contains("multi-cancer"));
+
+    let again = parse_topic_research(
+        r#"{"summary":"Updated from the web.","findings":[{"topic":"FDA","context":"A later note.","sources":[{"title":"FDA notice","url":"https://www.fda.gov/news","quote":"Updated quote."}]}],"links":[{"from":"FDA","relation":"context","to":"Blood test","note":"Still about this test."}]}"#,
+        &topics,
+        &links,
+    )
+    .unwrap();
+    db.apply_topic_research(project_id, &again).unwrap();
+    let view = db.load_research_project(project_id).unwrap();
+    let web: Vec<_> = view
+        .records
+        .iter()
+        .filter(|record| record.origin == ORIGIN_WEB)
+        .collect();
+    assert_eq!(web.len(), 1);
+    assert_eq!(web[0].quote, "Updated quote.");
+    assert!(view
+        .subjects
+        .iter()
+        .find(|subject| subject.norm == "fda")
+        .unwrap()
+        .note
+        .contains("later"));
+    assert_eq!(view.subjects.len(), 2);
+    assert_eq!(view.edges.len(), 1);
+
+    let prepared = db.prepare_topic_research(project_id, Some(fda_id)).unwrap();
+    assert!(prepared.prompt.contains("web search"));
+
+    use omafeeds::models::VideoProvider;
+    use omafeeds::research::{
+        build_zine_spread, clips_in_article, zine_svg, ProjectEdge, ResearchSubject,
+    };
+    let clips = clips_in_article(
+        "Desk",
+        r#"<p>Briefing</p><iframe src="https://www.youtube.com/embed/dQw4w9WgXcQ" title="Hearing"></iframe>"#,
+        "",
+        "https://desk.example/post",
+    );
+    assert_eq!(clips.len(), 1);
+    assert!(clips[0].url.contains("watch?v=dQw4w9WgXcQ"));
+    assert_eq!(clips[0].provider, VideoProvider::YouTube);
+    assert_eq!(clips[0].title, "Hearing");
+    assert!(clips_in_article("Desk", "<p>No media.</p>", "", "https://desk.example/post").is_empty());
+
+    let spread = build_zine_spread(
+        "FDA notes",
+        "The agency cleared a test.",
+        &[
+            ResearchSubject {
+                id: fda_id,
+                norm: "fda".into(),
+                display: "FDA".into(),
+                kind: "technology".into(),
+                note: "The agency cleared a screening test.".into(),
+            },
+            ResearchSubject {
+                id: blood_id,
+                norm: "blood test".into(),
+                display: "Blood test".into(),
+                kind: "topic".into(),
+                note: String::new(),
+            },
+        ],
+        &[ProjectEdge {
+            id: 1,
+            from_subject_id: fda_id,
+            to_subject_id: blood_id,
+            relation: "context".into(),
+            from_display: "FDA".into(),
+            to_display: "Blood test".into(),
+            note: "The clearance is about this test.".into(),
+        }],
+        &[("FDA notice".into(), "The agency cleared <the> test.".into())],
+    );
+    assert_eq!(spread.topics.len(), 2);
+    assert!(spread.quote.contains("<the>"));
+    let svg = zine_svg(&spread);
+    assert!(svg.contains("FDA notes"));
+    assert!(svg.contains("FDA"));
+    assert!(svg.contains("&lt;the&gt;"));
+    assert!(svg.contains("context"));
+    assert!(prepared.topics.iter().any(|topic| topic == "FDA"));
+    assert!(prepared.topics.iter().any(|topic| topic == "Blood test"));
+    assert_eq!(prepared.links.len(), 1);
+    assert!(prepared.prompt.contains("A later note."));
+
+    let video = parse_topic_research(
+        r#"{"summary":"A hearing.","findings":[{"topic":"FDA","context":"A hearing was posted.","sources":[{"title":"Hearing","url":"https://www.youtube.com/watch?v=dQw4w9WgXcQ","quote":"The hearing is online."}]}],"links":[]}"#,
+        &topics,
+        &[],
+    )
+    .unwrap();
+    db.apply_topic_research(project_id, &video).unwrap();
+    let stored = db.list_project_clips(project_id).unwrap();
+    assert!(stored.iter().any(|clip| clip.url.contains("dQw4w9WgXcQ")));
+    assert_eq!(stored[0].context, "From the web");
+}
+
+#[test]
+fn video_player_surfaces_wayland_display_errors_even_on_zero_exit() {
+    use std::path::Path;
+    use std::thread;
+    use std::time::Duration;
+    use omafeeds::video::{LaunchOutcome, PlaybackPoll, VideoPlayer};
+
+    let mut player = VideoPlayer::new();
+    let outcome = player.spawn_command(
+        Path::new("sh"),
+        &[
+            "-c".to_string(),
+            "echo 'wp_color_manager_v1#26: error 1: CM Surface already exists' >&2; exit 0"
+                .to_string(),
+        ],
+        "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+    );
+    let playback_id = match outcome {
+        LaunchOutcome::Launched { playback_id, .. } => playback_id,
+        other => panic!("expected Launched, got {other:?}"),
+    };
+
+    let mut final_poll = PlaybackPoll::Running;
+    for _ in 0..40 {
+        final_poll = player.poll_status(playback_id);
+        if final_poll != PlaybackPoll::Running {
+            break;
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+    match final_poll {
+        PlaybackPoll::ExitedWithError(msg) => {
+            assert!(msg.contains("CM Surface already exists"), "unexpected msg: {msg}");
+        }
+        other => panic!("expected ExitedWithError, got {other:?}"),
+    }
+}
+
+#[test]
+fn responsive_layout_metrics_scale_across_compact_medium_wide_and_ultrawide() {
+    use omafeeds::ui::layout::{LayoutMetrics, SizeClass};
+
+    let compact = LayoutMetrics::from_viewport(960.0, false);
+    assert_eq!(compact.size_class, SizeClass::Compact);
+    assert!(!compact.research_split_overview());
+    assert_eq!(compact.research_topic_columns(), 1);
+    assert!(!compact.storylines_split_layout());
+    let compact_brief_w = compact.brief_content_width(false, true);
+    assert!(!compact.brief_lead_horizontal(compact_brief_w));
+    assert_eq!(compact.brief_story_columns(compact_brief_w), 1);
+
+    let medium = LayoutMetrics::from_viewport(1400.0, false);
+    assert_eq!(medium.size_class, SizeClass::Medium);
+    assert!(medium.research_topic_columns() >= 2);
+    let medium_brief_w = medium.brief_content_width(false, true);
+    assert!(medium.brief_lead_horizontal(medium_brief_w));
+    assert!(medium.brief_story_columns(medium_brief_w) >= 2);
+
+    let wide = LayoutMetrics::from_viewport(1920.0, false);
+    assert_eq!(wide.size_class, SizeClass::Wide);
+    assert!(wide.research_split_overview());
+    assert!(wide.research_split_map());
+    assert!(wide.research_topic_columns() >= 3);
+    assert!(wide.storylines_split_layout());
+    let wide_brief_w = wide.brief_content_width(false, true);
+    assert!(wide.brief_story_columns(wide_brief_w) >= 3);
+
+    let ultra = LayoutMetrics::from_viewport(2560.0, false);
+    assert_eq!(ultra.size_class, SizeClass::Ultrawide);
+    assert!(ultra.research_max_width > wide.research_max_width);
+    assert!(ultra.brief_max_width > wide.brief_max_width);
+    assert!(ultra.sidebar_width > compact.sidebar_width);
+
+    let focus = LayoutMetrics::from_viewport(1400.0, true);
+    assert_eq!(focus.sidebar_width, 0.0);
+    assert!(focus.workspace_width > medium.workspace_width);
 }

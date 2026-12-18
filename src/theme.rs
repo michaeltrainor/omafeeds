@@ -11,12 +11,50 @@ use std::time::Duration;
 use gpui::{Hsla, Pixels, px, rgb};
 use notify::{EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum CornersMode {
+    #[default]
+    Theme,
+    Sharp,
+    Rounded,
+}
+
+impl CornersMode {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Theme => "Theme",
+            Self::Sharp => "Sharp",
+            Self::Rounded => "Rounded",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum TransparencyMode {
+    #[default]
+    Opaque,
+    Transparent,
+    Glassy,
+}
+
+impl TransparencyMode {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Opaque => "Opaque",
+            Self::Transparent => "Transparent",
+            Self::Glassy => "Glassy",
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct OmarchyTheme {
     pub is_light: bool,
     pub theme_name: String,
     pub ui_font: String,
     pub mono_font: String,
+    pub corners_mode: CornersMode,
+    pub transparency_mode: TransparencyMode,
     pub rounding: f32,
     pub base_font_size: f32,
 
@@ -69,9 +107,31 @@ impl OmarchyTheme {
     }
 
     pub fn theme_name_path() -> PathBuf {
+        let home = dirs::home_dir().unwrap_or_else(|| PathBuf::from("."));
+        let state_path = home.join(".local/state/omarchy/current/theme.name");
+        if state_path.exists() {
+            state_path
+        } else {
+            home.join(".config/omarchy/current/theme.name")
+        }
+    }
+
+    pub fn hypr_toggles_dir() -> PathBuf {
         dirs::home_dir()
             .unwrap_or_else(|| PathBuf::from("."))
-            .join(".config/omarchy/current/theme.name")
+            .join(".local/state/omarchy/toggles/hypr")
+    }
+
+    pub fn theme_hyprland_path() -> PathBuf {
+        dirs::home_dir()
+            .unwrap_or_else(|| PathBuf::from("."))
+            .join(".local/state/omarchy/current/theme/hyprland.lua")
+    }
+
+    pub fn hypr_config_dir() -> PathBuf {
+        dirs::home_dir()
+            .unwrap_or_else(|| PathBuf::from("."))
+            .join(".config/hypr")
     }
 
     pub fn load_live() -> Self {
@@ -88,10 +148,20 @@ impl OmarchyTheme {
                     "Omarchy Active".into()
                 }
             });
-        let rounding = read_hyprland_rounding().unwrap_or(0.0);
+        let (corners_mode, rounding) = resolve_omarchy_rounding(
+            &Self::hypr_toggles_dir(),
+            &Self::theme_hyprland_path(),
+            read_hyprland_rounding(),
+        );
+        let transparency_mode = resolve_omarchy_transparency(
+            &Self::hypr_toggles_dir(),
+            read_omarchy_transparency_cli(),
+        );
         let base_font = read_shell_base_font_size(&Self::shell_toml_path()).unwrap_or(12.0);
         let has_colors = !colors_str.trim().is_empty();
         let mut theme = Self::from_toml_str(&colors_str, has_colors, rounding, base_font, theme_name);
+        theme.corners_mode = corners_mode;
+        theme.transparency_mode = transparency_mode;
         theme.ui_font = detect_system_font("sans-serif", "Liberation Sans");
         theme.mono_font = detect_system_font("monospace", "JetBrainsMono Nerd Font");
         theme
@@ -204,6 +274,8 @@ impl OmarchyTheme {
             theme_name,
             ui_font: "Liberation Sans".into(),
             mono_font: "monospace".into(),
+            corners_mode: CornersMode::Theme,
+            transparency_mode: TransparencyMode::Opaque,
             rounding: rounding.max(0.0),
             base_font_size: base_font_size.clamp(10.0, 22.0),
             bg,
@@ -232,14 +304,87 @@ impl OmarchyTheme {
         }
     }
 
-    /// Panel / card / button corner radius following Hyprland's `decoration:rounding`.
+    /// Panel / card / modal / hero-media corner radius following Omarchy's corners option.
     pub fn radius(&self) -> Pixels {
         px(self.rounding)
     }
 
-    /// Small controls / badges capped at min(4, rounding), following Omarchy convention.
+    /// Concentric corner radius for flush children (cover images, banners, strips, bars)
+    /// sitting directly inside a 1px-bordered `radius()` card or modal.
+    pub fn inner_radius(&self) -> Pixels {
+        px((self.rounding - 1.0).max(0.0))
+    }
+
+    /// Small controls / inputs / buttons / badges capped at min(4, rounding), following Omarchy convention.
     pub fn small_radius(&self) -> Pixels {
         px(self.rounding.min(4.0))
+    }
+
+    /// Concentric corner radius for flush images inside a 1px-bordered `small_radius()` frame.
+    pub fn inner_small_radius(&self) -> Pixels {
+        px((self.rounding.min(4.0) - 1.0).max(0.0))
+    }
+
+    /// Subtle radius for thin accent strips and indicator bars, sharp when rounding is 0.
+    pub fn micro_radius(&self) -> Pixels {
+        px(self.rounding.min(2.0))
+    }
+
+    /// Sidebar, rail, and chrome surface color adapted to Omarchy's transparency mode.
+    pub fn chrome_bg(&self) -> Hsla {
+        match self.transparency_mode {
+            TransparencyMode::Opaque => self.bg_dark,
+            TransparencyMode::Transparent => self.bg_dark.opacity(if self.is_light { 0.92 } else { 0.88 }),
+            TransparencyMode::Glassy => self.bg_dark.opacity(if self.is_light { 0.82 } else { 0.76 }),
+        }
+    }
+
+    /// Primary workspace background — stays crisp for reading while letting subtle blur breathe in Glassy mode.
+    pub fn canvas_bg(&self) -> Hsla {
+        match self.transparency_mode {
+            TransparencyMode::Opaque => self.bg,
+            TransparencyMode::Transparent => self.bg.opacity(if self.is_light { 0.96 } else { 0.94 }),
+            TransparencyMode::Glassy => self.bg.opacity(if self.is_light { 0.91 } else { 0.88 }),
+        }
+    }
+
+    /// Elevated floating surfaces (modals, Quick-Peek drawer, Triage deck, PiP overlay).
+    pub fn modal_bg(&self) -> Hsla {
+        match self.transparency_mode {
+            TransparencyMode::Opaque => self.bg,
+            TransparencyMode::Transparent => self.bg.opacity(if self.is_light { 0.96 } else { 0.95 }),
+            TransparencyMode::Glassy => self.bg.opacity(if self.is_light { 0.90 } else { 0.88 }),
+        }
+    }
+
+    /// Crisp subtle highlight border for glass/translucent elevated panels.
+    pub fn glass_border(&self) -> Hsla {
+        match self.transparency_mode {
+            TransparencyMode::Glassy => {
+                if self.is_light {
+                    self.fg.opacity(0.18)
+                } else {
+                    self.fg_bright.opacity(0.22)
+                }
+            }
+            TransparencyMode::Transparent => self.border.opacity(0.82),
+            TransparencyMode::Opaque => self.border,
+        }
+    }
+
+    /// Blends a sampled cover-image RGB hex into a theme-harmonious editorial glow color.
+    pub fn cover_glow(&self, sampled_hex: u32) -> Hsla {
+        let accent_hex = *self.raw_colors.get("accent").unwrap_or(&0x7aa2f7);
+        let mixed = mix_hex(sampled_hex, accent_hex, 0.22);
+        let mut color: Hsla = rgb(mixed).into();
+        if self.is_light {
+            color.l = color.l.clamp(0.32, 0.56);
+            color.s = color.s.clamp(0.35, 0.75);
+        } else {
+            color.l = color.l.clamp(0.50, 0.74);
+            color.s = color.s.clamp(0.35, 0.78);
+        }
+        color
     }
 
     pub fn ui_scale(&self) -> f32 {
@@ -345,6 +490,128 @@ fn mix_hex(a: u32, b: u32, t: f32) -> u32 {
     (r << 16) | (g << 8) | b_c
 }
 
+pub fn parse_transparency_mode(raw: &str) -> Option<TransparencyMode> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "opaque" => Some(TransparencyMode::Opaque),
+        "transparent" => Some(TransparencyMode::Transparent),
+        "glassy" => Some(TransparencyMode::Glassy),
+        _ => None,
+    }
+}
+
+pub fn read_omarchy_transparency_cli() -> Option<TransparencyMode> {
+    let output = Command::new("omarchy")
+        .args(["hyprland", "window", "transparency"])
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&output.stdout);
+    parse_transparency_mode(&text)
+}
+
+pub fn resolve_omarchy_transparency(
+    toggles_dir: &Path,
+    cli_mode: Option<TransparencyMode>,
+) -> TransparencyMode {
+    if let Some(mode) = cli_mode {
+        return mode;
+    }
+    if toggles_dir.join("window-glassy.lua").exists()
+        || toggles_dir.join("transparency-glassy.lua").exists()
+    {
+        TransparencyMode::Glassy
+    } else if toggles_dir.join("window-opaque.lua").exists()
+        || toggles_dir.join("transparency-opaque.lua").exists()
+    {
+        TransparencyMode::Opaque
+    } else if toggles_dir.join("window-transparent.lua").exists()
+        || toggles_dir.join("transparency-transparent.lua").exists()
+    {
+        TransparencyMode::Transparent
+    } else {
+        TransparencyMode::Opaque
+    }
+}
+
+pub fn read_omarchy_corners_mode(toggles_dir: &Path) -> CornersMode {
+    if toggles_dir.join("corners-rounded.lua").exists() {
+        CornersMode::Rounded
+    } else if toggles_dir.join("corners-sharp.lua").exists() {
+        CornersMode::Sharp
+    } else {
+        CornersMode::Theme
+    }
+}
+
+/// Parses `rounding = <number>` from an Omarchy Hyprland Lua config file,
+/// handling both multi-line and inline Lua tables while ignoring Lua comments (`--`)
+/// and keys like `rounding_power`.
+pub fn parse_lua_rounding(content: &str) -> Option<f32> {
+    let mut found = None;
+    for raw_line in content.lines() {
+        let line = raw_line.split("--").next().unwrap_or("");
+        let bytes = line.as_bytes();
+        let needle = b"rounding";
+        let mut idx = 0usize;
+        while idx + needle.len() <= bytes.len() {
+            if &bytes[idx..idx + needle.len()] == needle {
+                let prev_ok = idx == 0
+                    || !(bytes[idx - 1].is_ascii_alphanumeric() || bytes[idx - 1] == b'_');
+                let after = idx + needle.len();
+                let next_ok = after == bytes.len()
+                    || !(bytes[after].is_ascii_alphanumeric() || bytes[after] == b'_');
+                if prev_ok && next_ok {
+                    let rest = line[after..].trim_start();
+                    if let Some(after_eq) = rest.strip_prefix('=') {
+                        let num_token: String = after_eq
+                            .trim_start()
+                            .chars()
+                            .take_while(|c| c.is_ascii_digit() || *c == '.')
+                            .collect();
+                        if !num_token.is_empty()
+                            && let Ok(val) = num_token.parse::<f32>()
+                            && val.is_finite()
+                        {
+                            found = Some(val.max(0.0));
+                        }
+                    }
+                }
+                idx = after;
+            } else {
+                idx += 1;
+            }
+        }
+    }
+    found
+}
+
+/// Resolves Omarchy's active corners mode (`rounded`, `sharp`, or `theme`) and effective pixel radius.
+/// Prefers Hyprland's live `decoration:rounding` when available, falling back to Omarchy's toggle/theme files.
+pub fn resolve_omarchy_rounding(
+    toggles_dir: &Path,
+    theme_hyprland_path: &Path,
+    live_hyprland_rounding: Option<f32>,
+) -> (CornersMode, f32) {
+    let mode = read_omarchy_corners_mode(toggles_dir);
+    if let Some(live) = live_hyprland_rounding.filter(|v| v.is_finite()) {
+        return (mode, live.max(0.0));
+    }
+    let fallback = match mode {
+        CornersMode::Sharp => 0.0,
+        CornersMode::Rounded => fs::read_to_string(toggles_dir.join("corners-rounded.lua"))
+            .ok()
+            .and_then(|s| parse_lua_rounding(&s))
+            .unwrap_or(6.0),
+        CornersMode::Theme => fs::read_to_string(theme_hyprland_path)
+            .ok()
+            .and_then(|s| parse_lua_rounding(&s))
+            .unwrap_or(0.0),
+    };
+    (mode, fallback.max(0.0))
+}
+
 pub fn read_hyprland_rounding() -> Option<f32> {
     let output = Command::new("hyprctl")
         .args(["-j", "getoption", "decoration:rounding"])
@@ -414,15 +681,22 @@ pub fn spawn_theme_watcher(tx: mpsc::Sender<OmarchyTheme>) {
 
             let watch_targets = [
                 nearest_existing_ancestor(&OmarchyTheme::colors_toml_path()),
+                nearest_existing_ancestor(&OmarchyTheme::theme_name_path()),
                 nearest_existing_ancestor(&OmarchyTheme::shell_toml_path()),
+                existing_dir_or_ancestor(&OmarchyTheme::hypr_toggles_dir()),
+                existing_dir_or_ancestor(&OmarchyTheme::hypr_config_dir()),
             ];
+            let mut watched: Vec<PathBuf> = Vec::new();
             for target in watch_targets.into_iter().flatten() {
-                let _ = watcher.watch(&target, RecursiveMode::NonRecursive);
+                if !watched.contains(&target) {
+                    let _ = watcher.watch(&target, RecursiveMode::NonRecursive);
+                    watched.push(target);
+                }
             }
 
             while ev_rx.recv().is_ok() {
-                // Coalesce burst of symlink/file replacement events during a theme switch.
-                thread::sleep(Duration::from_millis(80));
+                // Coalesce burst of symlink/file replacement and Hyprland reload events.
+                thread::sleep(Duration::from_millis(120));
                 while ev_rx.try_recv().is_ok() {}
                 let _ = tx_fs.send(OmarchyTheme::load_live());
             }
@@ -453,6 +727,14 @@ pub fn spawn_theme_watcher(tx: mpsc::Sender<OmarchyTheme>) {
             }
         })
         .ok();
+}
+
+fn existing_dir_or_ancestor(path: &Path) -> Option<PathBuf> {
+    if path.is_dir() {
+        Some(path.to_path_buf())
+    } else {
+        nearest_existing_ancestor(path)
+    }
 }
 
 fn nearest_existing_ancestor(path: &Path) -> Option<PathBuf> {

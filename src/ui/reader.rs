@@ -1,21 +1,88 @@
-use gpui::{Context, MouseButton, MouseDownEvent, ObjectFit, Window, div, img, point, prelude::*, px};
+use std::time::Duration;
+
+use gpui::{
+    Animation, AnimationExt, Context, MouseButton, MouseDownEvent, ObjectFit, ScrollHandle, Window,
+    div, img, point, prelude::*, px, relative,
+};
 
 use crate::feeds::parse_content_blocks;
+use crate::images::cached_cover_accent_hex;
 use crate::models::{
     AiActionKind, BriefScope, BriefStory, BriefWindow, ContentBlock, DailyBriefEdition, NavTarget,
     PresentationMode, VideoProvider, truncate_clean,
 };
 use crate::readability::is_likely_truncated_teaser;
 use crate::signals::{filter_daily_brief_edition, matched_watchlist_topics};
+use crate::theme::OmarchyTheme;
 use crate::ui::app::OmafeedsApp;
+use crate::ui::category_mark::{category_color, category_mark, category_soft};
+use crate::ui::layout::{LayoutMetrics, balanced_grid};
+use crate::ui::site_mark::render_header_logo;
+
+pub fn reader_scroll_progress(scroll: &ScrollHandle) -> f32 {
+    let max_y = f32::from(scroll.max_offset().y);
+    if max_y <= 1.0 {
+        return 0.0;
+    }
+    let cur_y = (-f32::from(scroll.offset().y)).max(0.0);
+    (cur_y / max_y).clamp(0.0, 1.0)
+}
+
+fn render_shimmer_banner(
+    id: &'static str,
+    label: String,
+    accent: gpui::Hsla,
+    theme: &OmarchyTheme,
+) -> impl IntoElement {
+    let mut bars = div().flex().flex_col().gap_1p5().w_full();
+    for (idx, pct) in [0.92f32, 0.78, 0.56].into_iter().enumerate() {
+        bars = bars.child(
+            div()
+                .h(px(7.0))
+                .w(relative(pct))
+                .rounded(theme.micro_radius())
+                .bg(accent.opacity(0.28))
+                .with_animation(
+                    (id, idx),
+                    Animation::new(Duration::from_millis(1200))
+                        .repeat()
+                        .with_easing(move |t| {
+                            let phase = (t + idx as f32 * 0.18) % 1.0;
+                            (phase * std::f32::consts::PI).sin()
+                        }),
+                    |el, delta| el.opacity(0.25 + 0.75 * delta),
+                ),
+        );
+    }
+
+    div()
+        .px_3p5()
+        .py_3()
+        .rounded(theme.radius())
+        .bg(accent.opacity(0.10))
+        .border_1()
+        .border_color(accent.opacity(0.35))
+        .flex()
+        .flex_col()
+        .gap_2()
+        .child(
+            div()
+                .text_xs()
+                .font_weight(gpui::FontWeight::SEMIBOLD)
+                .text_color(accent)
+                .child(label),
+        )
+        .child(bars)
+}
 
 impl OmafeedsApp {
     pub fn render_article_reader_pane(
         &self,
-        _window: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let t = self.theme.clone();
+        let layout = LayoutMetrics::from_window(window, self.focus_mode);
         let Some(article) = self.selected_article().cloned() else {
             return div()
                 .flex_1()
@@ -67,6 +134,7 @@ impl OmafeedsApp {
 
         let id = article.id;
         let feed_id = article.feed_id;
+        let header_logo = self.header_logo(feed_id);
         let feed_category = article.feed_category.clone();
         let url = article.url.clone();
         let url_for_err = url.clone();
@@ -118,7 +186,7 @@ impl OmafeedsApp {
 
         let mut content_col = div().flex().flex_col().gap_3p5();
         let mut video_idx = 0usize;
-        for block in blocks {
+        for (block_idx, block) in blocks.into_iter().enumerate() {
             match block {
                 ContentBlock::Heading { level, text } => {
                     let size = match level {
@@ -136,34 +204,144 @@ impl OmafeedsApp {
                     );
                 }
                 ContentBlock::Paragraph(text) => {
+                    let can_clip = text.chars().count() >= 28;
+                    let clip_key = format!("p-{id}-{block_idx}");
+                    let already_clipped = self.clipped_block_keys.contains(&clip_key);
+                    let clip_text = text.clone();
+                    let t_clip = t.clone();
+                    let group_name = gpui::SharedString::from(format!("reader-para-{block_idx}"));
                     content_col = content_col.child(
                         div()
-                            .text_size(body_size)
-                            .line_height(body_leading)
-                            .text_color(t.fg)
-                            .child(text),
+                            .group(group_name.clone())
+                            .relative()
+                            .flex()
+                            .items_start()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w(px(0.0))
+                                    .text_size(body_size)
+                                    .line_height(body_leading)
+                                    .text_color(t.fg)
+                                    .child(text),
+                            )
+                            .when(can_clip, |el| {
+                                let key_for_click = clip_key.clone();
+                                el.child(
+                                    div()
+                                        .id(("clip-para", block_idx))
+                                        .cursor_pointer()
+                                        .flex_shrink_0()
+                                        .mt_1()
+                                        .px_1p5()
+                                        .py_0p5()
+                                        .rounded(t_clip.small_radius())
+                                        .bg(if already_clipped {
+                                            t_clip.green.opacity(0.16)
+                                        } else {
+                                            t_clip.bg_elevated
+                                        })
+                                        .border_1()
+                                        .border_color(if already_clipped {
+                                            t_clip.green.opacity(0.45)
+                                        } else {
+                                            t_clip.border_subtle
+                                        })
+                                        .text_xs()
+                                        .text_color(if already_clipped {
+                                            t_clip.green
+                                        } else {
+                                            t_clip.fg_muted
+                                        })
+                                        .opacity(if already_clipped { 1.0 } else { 0.0 })
+                                        .group_hover(group_name, |s| s.opacity(1.0))
+                                        .hover(|s| {
+                                            s.bg(t_clip.accent_soft)
+                                                .border_color(t_clip.accent)
+                                                .text_color(t_clip.accent)
+                                        })
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.clip_reader_block_to_research(
+                                                id,
+                                                clip_text.clone(),
+                                                key_for_click.clone(),
+                                                cx,
+                                            );
+                                        }))
+                                        .child(if already_clipped { "✓ Clipped" } else { "+ Clip" }),
+                                )
+                            }),
                     );
                 }
                 ContentBlock::Quote(text) => {
+                    let clip_key = format!("q-{id}-{block_idx}");
+                    let already_clipped = self.clipped_block_keys.contains(&clip_key);
+                    let clip_text = text.clone();
+                    let t_clip = t.clone();
+                    let group_name = gpui::SharedString::from(format!("reader-quote-{block_idx}"));
                     content_col = content_col.child(
                         div()
+                            .group(group_name.clone())
                             .pl_4()
+                            .pr_2()
                             .py_2()
                             .border_l_2()
                             .border_color(t.accent)
                             .bg(t.bg_dark)
-                            .rounded(t.small_radius())
-                            .text_size(body_size)
-                            .line_height(body_leading)
-                            .text_color(t.fg_muted)
-                            .child(text),
+                            .rounded_r(t.small_radius())
+                            .flex()
+                            .items_start()
+                            .justify_between()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w(px(0.0))
+                                    .text_size(body_size)
+                                    .line_height(body_leading)
+                                    .text_color(t.fg_muted)
+                                    .child(text),
+                            )
+                            .child(
+                                div()
+                                    .id(("clip-quote", block_idx))
+                                    .cursor_pointer()
+                                    .flex_shrink_0()
+                                    .px_1p5()
+                                    .py_0p5()
+                                    .rounded(t_clip.small_radius())
+                                    .bg(if already_clipped {
+                                        t_clip.green.opacity(0.16)
+                                    } else {
+                                        t_clip.bg_elevated
+                                    })
+                                    .text_xs()
+                                    .text_color(if already_clipped {
+                                        t_clip.green
+                                    } else {
+                                        t_clip.fg_muted
+                                    })
+                                    .opacity(if already_clipped { 1.0 } else { 0.0 })
+                                    .group_hover(group_name, |s| s.opacity(1.0))
+                                    .hover(|s| s.bg(t_clip.accent_soft).text_color(t_clip.accent))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.clip_reader_block_to_research(
+                                            id,
+                                            clip_text.clone(),
+                                            clip_key.clone(),
+                                            cx,
+                                        );
+                                    }))
+                                    .child(if already_clipped { "✓ Clipped" } else { "+ Clip" }),
+                            ),
                     );
                 }
                 ContentBlock::Code(text) => {
                     content_col = content_col.child(
                         div()
                             .p_3p5()
-                            .rounded(t.small_radius())
+                            .rounded(t.radius())
                             .bg(t.bg_darker)
                             .border_1()
                             .border_color(t.border_subtle)
@@ -200,12 +378,13 @@ impl OmafeedsApp {
                                     div()
                                         .w_full()
                                         .max_h(px(360.0))
-                                        .rounded(t.small_radius())
+                                        .rounded(t.radius())
                                         .overflow_hidden()
                                         .child(
                                             img(local.clone())
                                                 .w_full()
                                                 .max_h(px(360.0))
+                                                .rounded(t.radius())
                                                 .object_fit(ObjectFit::Contain),
                                         ),
                                 )
@@ -249,6 +428,14 @@ impl OmafeedsApp {
             .map(|a| a.id);
         let total_articles = self.articles.len();
 
+        let ai_bar_open = self.show_reader_ai_bar || self.ai_busy.is_some() || show_ephemeral;
+        let reader_progress = reader_scroll_progress(&self.reader_scroll);
+        let hero_glow = hero_path
+            .as_deref()
+            .and_then(cached_cover_accent_hex)
+            .map(|hex| t.cover_glow(hex));
+        let reader_accent = hero_glow.unwrap_or(t.accent);
+
         div()
             .id("reader-pane-root")
             .flex()
@@ -256,7 +443,7 @@ impl OmafeedsApp {
             .flex_1()
             .min_w(px(340.0))
             .h_full()
-            .bg(t.bg)
+            .bg(t.canvas_bg())
             .on_mouse_down(
                 MouseButton::Right,
                 cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
@@ -321,6 +508,27 @@ impl OmafeedsApp {
                                             this.select_nav(NavTarget::Storylines, cx);
                                         }))
                                         .child("← Storylines"),
+                                )
+                            })
+                            .when(self.return_to_research, |el| {
+                                el.child(
+                                    div()
+                                        .id("reader-back-to-research")
+                                        .cursor_pointer()
+                                        .px_2p5()
+                                        .py_1()
+                                        .rounded(t.small_radius())
+                                        .bg(t.accent_soft)
+                                        .border_1()
+                                        .border_color(t.accent.opacity(0.4))
+                                        .text_xs()
+                                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                                        .text_color(t.accent)
+                                        .hover(|s| s.opacity(0.88))
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.select_nav(NavTarget::Research, cx);
+                                        }))
+                                        .child("← Research"),
                                 )
                             })
                             .child(
@@ -587,6 +795,34 @@ impl OmafeedsApp {
                             )
                             .child(
                                 div()
+                                    .id("reader-ai-toggle")
+                                    .cursor_pointer()
+                                    .px_2p5()
+                                    .py_1()
+                                    .rounded(t.small_radius())
+                                    .border_1()
+                                    .border_color(if ai_bar_open {
+                                        t.magenta.opacity(0.6)
+                                    } else {
+                                        t.border_subtle
+                                    })
+                                    .bg(if ai_bar_open {
+                                        t.magenta.opacity(0.16)
+                                    } else {
+                                        t.bg_elevated
+                                    })
+                                    .text_xs()
+                                    .font_weight(gpui::FontWeight::MEDIUM)
+                                    .text_color(if ai_bar_open { t.magenta } else { t.fg })
+                                    .hover(|s| s.bg(t.surface_hover).text_color(t.magenta))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.show_reader_ai_bar = !this.show_reader_ai_bar;
+                                        cx.notify();
+                                    }))
+                                    .child("✦ AI"),
+                            )
+                            .child(
+                                div()
                                     .id("reader-open-browser")
                                     .cursor_pointer()
                                     .px_2p5()
@@ -623,117 +859,132 @@ impl OmafeedsApp {
                             }),
                     ),
             )
-            // Inline Omarchy AI Workflow Bar
+            // Collapsible Omarchy AI Workflow Bar (toggled via `✦ AI` or `I`)
+            .when(ai_bar_open, |el| {
+                el.child(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .gap_2()
+                        .px_4()
+                        .py_2()
+                        .bg(t.bg_darker)
+                        .border_b_1()
+                        .border_color(t.border_subtle)
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                .text_color(t.magenta)
+                                .child(format!("✦ {active_agent}")),
+                        )
+                        .child(
+                            div()
+                                .id("ai-summarize-btn")
+                                .cursor_pointer()
+                                .px_2p5()
+                                .py_1()
+                                .rounded(t.small_radius())
+                                .bg(t.accent_soft)
+                                .text_xs()
+                                .font_weight(gpui::FontWeight::MEDIUM)
+                                .text_color(t.accent)
+                                .hover(|s| s.opacity(0.85))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.run_ai_on_selected(AiActionKind::Summarize, cx);
+                                }))
+                                .child("Summarize"),
+                        )
+                        .child(
+                            div()
+                                .id("ai-takeaways-btn")
+                                .cursor_pointer()
+                                .px_2p5()
+                                .py_1()
+                                .rounded(t.small_radius())
+                                .bg(t.bg_elevated)
+                                .border_1()
+                                .border_color(t.border_subtle)
+                                .text_xs()
+                                .text_color(t.fg)
+                                .hover(|s| s.bg(t.surface_hover).text_color(t.fg_bright))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.run_ai_on_selected(AiActionKind::KeyTakeaways, cx);
+                                }))
+                                .child("Takeaways"),
+                        )
+                        .child(
+                            div()
+                                .id("ai-critique-btn")
+                                .cursor_pointer()
+                                .px_2p5()
+                                .py_1()
+                                .rounded(t.small_radius())
+                                .bg(t.bg_elevated)
+                                .border_1()
+                                .border_color(t.border_subtle)
+                                .text_xs()
+                                .text_color(t.fg)
+                                .hover(|s| s.bg(t.surface_hover).text_color(t.fg_bright))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.run_ai_on_selected(AiActionKind::ExplainAndCritique, cx);
+                                }))
+                                .child("Analyze"),
+                        )
+                        .child(
+                            div()
+                                .id("reader-research-btn")
+                                .cursor_pointer()
+                                .px_2p5()
+                                .py_1()
+                                .rounded(t.small_radius())
+                                .bg(t.bg_elevated)
+                                .border_1()
+                                .border_color(t.border_subtle)
+                                .text_xs()
+                                .text_color(t.fg)
+                                .hover(|s| s.bg(t.surface_hover).text_color(t.fg_bright))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.send_article_to_research(id, cx);
+                                }))
+                                .child("Research"),
+                        )
+                        .child(div().flex_1().min_w(px(180.0)).child(self.ai_ask_input.clone()))
+                        .child(
+                            div()
+                                .id("ai-ask-submit")
+                                .cursor_pointer()
+                                .px_2p5()
+                                .py_1()
+                                .rounded(t.small_radius())
+                                .bg(t.magenta.opacity(0.2))
+                                .text_xs()
+                                .font_weight(gpui::FontWeight::MEDIUM)
+                                .text_color(t.magenta)
+                                .hover(|s| s.opacity(0.85))
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    let q = this.ai_ask_input.read(cx).text().trim().to_string();
+                                    if !q.is_empty() {
+                                        this.run_ai_on_selected(AiActionKind::Ask(q), cx);
+                                        this.ai_ask_input.update(cx, |i, cx| i.clear(window, cx));
+                                    }
+                                }))
+                                .child("Ask"),
+                        ),
+                )
+            })
+            // Reading progress hairline
             .child(
                 div()
-                    .flex()
-                    .flex_wrap()
-                    .items_center()
-                    .gap_2()
-                    .px_4()
-                    .py_2()
-                    .bg(t.bg_darker)
-                    .border_b_1()
-                    .border_color(t.border_subtle)
+                    .w_full()
+                    .h(px(2.0))
+                    .bg(t.border_subtle.opacity(0.35))
                     .child(
                         div()
-                            .text_xs()
-                            .font_weight(gpui::FontWeight::SEMIBOLD)
-                            .text_color(t.magenta)
-                            .child(format!("✦ {active_agent}")),
-                    )
-                    .child(
-                        div()
-                            .id("ai-summarize-btn")
-                            .cursor_pointer()
-                            .px_2p5()
-                            .py_1()
-                            .rounded(t.small_radius())
-                            .bg(t.accent_soft)
-                            .text_xs()
-                            .font_weight(gpui::FontWeight::MEDIUM)
-                            .text_color(t.accent)
-                            .hover(|s| s.opacity(0.85))
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.run_ai_on_selected(AiActionKind::Summarize, cx);
-                            }))
-                            .child("Summarize"),
-                    )
-                    .child(
-                        div()
-                            .id("ai-takeaways-btn")
-                            .cursor_pointer()
-                            .px_2p5()
-                            .py_1()
-                            .rounded(t.small_radius())
-                            .bg(t.bg_elevated)
-                            .border_1()
-                            .border_color(t.border_subtle)
-                            .text_xs()
-                            .text_color(t.fg)
-                            .hover(|s| s.bg(t.surface_hover).text_color(t.fg_bright))
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.run_ai_on_selected(AiActionKind::KeyTakeaways, cx);
-                            }))
-                            .child("Takeaways"),
-                    )
-                    .child(
-                        div()
-                            .id("ai-critique-btn")
-                            .cursor_pointer()
-                            .px_2p5()
-                            .py_1()
-                            .rounded(t.small_radius())
-                            .bg(t.bg_elevated)
-                            .border_1()
-                            .border_color(t.border_subtle)
-                            .text_xs()
-                            .text_color(t.fg)
-                            .hover(|s| s.bg(t.surface_hover).text_color(t.fg_bright))
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.run_ai_on_selected(AiActionKind::ExplainAndCritique, cx);
-                            }))
-                            .child("Analyze"),
-                    )
-                    .child(
-                        div()
-                            .id("reader-research-btn")
-                            .cursor_pointer()
-                            .px_2p5()
-                            .py_1()
-                            .rounded(t.small_radius())
-                            .bg(t.bg_elevated)
-                            .border_1()
-                            .border_color(t.border_subtle)
-                            .text_xs()
-                            .text_color(t.fg)
-                            .hover(|s| s.bg(t.surface_hover).text_color(t.fg_bright))
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.send_article_to_research(id, cx);
-                            }))
-                            .child("Research"),
-                    )
-                    .child(div().flex_1().min_w(px(180.0)).child(self.ai_ask_input.clone()))
-                    .child(
-                        div()
-                            .id("ai-ask-submit")
-                            .cursor_pointer()
-                            .px_2p5()
-                            .py_1()
-                            .rounded(t.small_radius())
-                            .bg(t.magenta.opacity(0.2))
-                            .text_xs()
-                            .font_weight(gpui::FontWeight::MEDIUM)
-                            .text_color(t.magenta)
-                            .hover(|s| s.opacity(0.85))
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                let q = this.ai_ask_input.read(cx).text().trim().to_string();
-                                if !q.is_empty() {
-                                    this.run_ai_on_selected(AiActionKind::Ask(q), cx);
-                                    this.ai_ask_input.update(cx, |i, cx| i.clear(window, cx));
-                                }
-                            }))
-                            .child("Ask"),
+                            .h(px(2.0))
+                            .w(relative(reader_progress))
+                            .bg(reader_accent),
                     ),
             )
             // Scrollable editorial body
@@ -743,7 +994,7 @@ impl OmafeedsApp {
                     .flex_1()
                     .overflow_y_scroll()
                     .track_scroll(&self.reader_scroll)
-                    .px_8()
+                    .px(px(layout.reader_pad_x))
                     .py_6()
                     .flex()
                     .flex_col()
@@ -755,37 +1006,23 @@ impl OmafeedsApp {
                             .flex()
                             .flex_col()
                             .gap_4()
-                            // Busy AI banner
+                            // Busy AI banner with shimmer
                             .when_some(self.ai_busy.clone(), |el, msg| {
-                                el.child(
-                                    div()
-                                        .px_3p5()
-                                        .py_2p5()
-                                        .rounded(t.small_radius())
-                                        .bg(t.magenta.opacity(0.14))
-                                        .border_1()
-                                        .border_color(t.magenta.opacity(0.4))
-                                        .text_xs()
-                                        .font_weight(gpui::FontWeight::MEDIUM)
-                                        .text_color(t.magenta)
-                                        .child(format!("✦ {msg}")),
-                                )
+                                el.child(render_shimmer_banner(
+                                    "reader-ai-shimmer",
+                                    format!("✦ {msg}"),
+                                    t.magenta,
+                                    &t,
+                                ))
                             })
-                            // Full-article loading banner
+                            // Full-article loading skeleton shimmer
                             .when(is_fetching_full, |el| {
-                                el.child(
-                                    div()
-                                        .px_3p5()
-                                        .py_2p5()
-                                        .rounded(t.small_radius())
-                                        .bg(t.accent_soft)
-                                        .border_1()
-                                        .border_color(t.accent.opacity(0.4))
-                                        .text_xs()
-                                        .font_weight(gpui::FontWeight::MEDIUM)
-                                        .text_color(t.accent)
-                                        .child("◌ Fetching and extracting full article…"),
-                                )
+                                el.child(render_shimmer_banner(
+                                    "reader-fetch-shimmer",
+                                    "◌ Fetching and extracting full article…".into(),
+                                    t.accent,
+                                    &t,
+                                ))
                             })
                             // Full-article error banner
                             .when_some(full_fetch_err, |el, err_msg| {
@@ -986,25 +1223,62 @@ impl OmafeedsApp {
                                     .text_color(t.fg_muted)
                                     .child(
                                         div()
-                                            .id("reader-meta-feed-link")
-                                            .cursor_pointer()
-                                            .px_2()
-                                            .py_0p5()
-                                            .rounded(t.small_radius())
-                                            .bg(t.accent_soft)
-                                            .font_weight(gpui::FontWeight::SEMIBOLD)
-                                            .text_color(t.accent)
-                                            .hover(|s| s.opacity(0.85))
-                                            .on_click(cx.listener(move |this, _, _, cx| {
-                                                this.select_nav(NavTarget::Feed(feed_id), cx);
-                                            }))
-                                            .child(article.feed_title.clone()),
+                                            .flex()
+                                            .items_center()
+                                            .gap_2()
+                                            .when_some(header_logo.clone(), |row, logo| {
+                                                row.child(render_header_logo(&logo, &t))
+                                            })
+                                            .child(
+                                                div()
+                                                    .id("reader-meta-feed-link")
+                                                    .cursor_pointer()
+                                                    .flex()
+                                                    .items_center()
+                                                    .gap_1p5()
+                                                    .px_2()
+                                                    .py_0p5()
+                                                    .rounded(t.small_radius())
+                                                    .bg(t.accent_soft)
+                                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                                    .text_color(t.accent)
+                                                    .hover(|s| s.opacity(0.85))
+                                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                                        this.select_nav(NavTarget::Feed(feed_id), cx);
+                                                    }))
+                                                    .when(header_logo.is_none(), |chip| {
+                                                        chip.child(self.render_site_mark(
+                                                            feed_id,
+                                                            &article.feed_title,
+                                                        ))
+                                                    })
+                                                    .child(article.feed_title.clone()),
+                                            ),
                                     )
                                     .child(
                                         div()
                                             .id("reader-meta-cat-link")
                                             .cursor_pointer()
-                                            .hover(|s| s.text_color(t.fg_bright).underline())
+                                            .flex()
+                                            .items_center()
+                                            .gap_1()
+                                            .px_1p5()
+                                            .py_0p5()
+                                            .rounded(t.small_radius())
+                                            .bg(if feed_category.trim().is_empty() {
+                                                gpui::transparent_black()
+                                            } else {
+                                                category_soft(&feed_category, &t)
+                                            })
+                                            .text_color(if feed_category.trim().is_empty() {
+                                                t.fg_muted
+                                            } else {
+                                                category_color(&feed_category, &t)
+                                            })
+                                            .hover(|s| s.opacity(0.85))
+                                            .when(!feed_category.trim().is_empty(), |row| {
+                                                row.child(category_mark(&feed_category, &t))
+                                            })
                                             .on_click(cx.listener(move |this, _, _, cx| {
                                                 if !feed_category.is_empty() {
                                                     this.select_nav(
@@ -1050,7 +1324,7 @@ impl OmafeedsApp {
                                     )
                                     .child(article.title.clone()),
                             )
-                            // Lead hero image
+                            // Lead hero image with adaptive cover-color glow
                             .when_some(hero_path, |el, path| {
                                 el.child(
                                     div()
@@ -1058,17 +1332,28 @@ impl OmafeedsApp {
                                         .max_h(px(340.0))
                                         .rounded(t.radius())
                                         .overflow_hidden()
-                                        .bg(t.bg_dark)
+                                        .bg(hero_glow
+                                            .map(|c| c.opacity(0.12))
+                                            .unwrap_or(t.bg_dark))
+                                        .border_1()
+                                        .border_color(hero_glow
+                                            .map(|c| c.opacity(0.55))
+                                            .unwrap_or(t.border_subtle))
                                         .child(
                                             img(path)
                                                 .w_full()
                                                 .max_h(px(340.0))
+                                                .rounded(t.inner_radius())
                                                 .object_fit(ObjectFit::Cover),
                                         ),
                                 )
                             })
-                            // Divider
-                            .child(div().w_full().h(px(1.0)).bg(t.border_subtle))
+                            // Divider tinted by adaptive cover glow when present
+                            .child(div().w_full().h(px(if hero_glow.is_some() { 2.0 } else { 1.0 })).bg(
+                                hero_glow
+                                    .map(|c| c.opacity(0.45))
+                                    .unwrap_or(t.border_subtle),
+                            ))
                             // Article body blocks
                             .child(content_col)
                             .when_some(self.render_related_archive_strip(id, cx), |el, strip| {
@@ -1079,7 +1364,7 @@ impl OmafeedsApp {
                                     div()
                                         .mt_2()
                                         .p_3p5()
-                                        .rounded(t.small_radius())
+                                        .rounded(t.radius())
                                         .bg(t.bg_dark)
                                         .border_1()
                                         .border_color(t.border_subtle)
@@ -1284,6 +1569,7 @@ impl OmafeedsApp {
                     .relative()
                     .w_full()
                     .h(px(frame_h))
+                    .rounded_t(t.inner_radius())
                     .bg(t.bg_darker)
                     .overflow_hidden()
                     .on_click(cx.listener(move |this, _, _, cx| {
@@ -1302,6 +1588,7 @@ impl OmafeedsApp {
                         el.child(
                             img(path)
                                 .size_full()
+                                .rounded_t(t.inner_radius())
                                 .object_fit(ObjectFit::Cover),
                         )
                     })
@@ -1310,6 +1597,7 @@ impl OmafeedsApp {
                         div()
                             .absolute()
                             .inset_0()
+                            .rounded_t(t.inner_radius())
                             .bg(gpui::black().opacity(0.32))
                             .hover(|s| s.bg(gpui::black().opacity(0.20))),
                     )
@@ -1396,6 +1684,7 @@ impl OmafeedsApp {
                     .gap_3()
                     .px_3p5()
                     .py_2p5()
+                    .rounded_b(t.inner_radius())
                     .bg(t.bg_dark)
                     .border_t_1()
                     .border_color(t.border_subtle)
@@ -1418,7 +1707,11 @@ impl OmafeedsApp {
                                 div()
                                     .text_xs()
                                     .text_color(t.fg_subtle)
-                                    .child("Press P for floating PiP (mpv)"),
+                                    .child(if self.settings.video_pip_mode == crate::config::VideoPipMode::EmbeddedCorner {
+                                        "Press P for in-app corner video (or switch to window in Settings)"
+                                    } else {
+                                        "Press P for floating PiP (mpv)"
+                                    }),
                             ),
                     )
                     .child(
@@ -1484,23 +1777,27 @@ impl OmafeedsApp {
     /// Feedly Leo-style AI Daily Briefing workspace.
     pub fn render_briefing_view(
         &self,
-        _window: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let t = self.theme.clone();
+        let layout = LayoutMetrics::from_window(window, self.focus_mode);
         let active_agent = self.active_agent_label();
         let selected_digest = self
             .selected_digest_id
             .and_then(|id| self.digests.iter().find(|d| d.id == id))
             .or_else(|| self.digests.first());
+        let show_history = !self.focus_mode && self.show_digest_history && !self.digests.is_empty();
+        let show_wire = !self.focus_mode && self.show_breaking_wire;
+        let brief_content_w = layout.brief_content_width(show_history, show_wire);
 
         let mut history_col = div()
             .flex()
             .flex_col()
-            .w(px(248.0))
+            .w(px(layout.brief_history_width))
             .flex_shrink_0()
             .h_full()
-            .bg(t.bg_dark)
+            .bg(t.chrome_bg())
             .border_r_1()
             .border_color(t.border_subtle)
             .p_3()
@@ -1584,7 +1881,7 @@ impl OmafeedsApp {
             if let Some(edition) = DailyBriefEdition::from_digest_content(&digest.content) {
                 let filtered =
                     filter_daily_brief_edition(&edition, &self.settings.mute_keywords);
-                self.render_news_front_page(digest, &filtered, cx)
+                self.render_news_front_page(digest, &filtered, &layout, brief_content_w, cx)
                     .into_any_element()
             } else {
                 // Graceful fallback for legacy plain-text digests.
@@ -1628,14 +1925,15 @@ impl OmafeedsApp {
                     .h_full()
                     .overflow_y_scroll()
                     .track_scroll(&self.digest_scroll)
-                    .p_8()
+                    .px(px(layout.brief_pad_x))
+                    .py_6()
                     .flex()
                     .flex_col()
                     .items_center()
                     .child(
                         div()
                             .w_full()
-                            .max_w(px(760.0))
+                            .max_w(px(920.0))
                             .p_6()
                             .rounded(t.radius())
                             .bg(t.bg_dark)
@@ -1730,8 +2028,6 @@ impl OmafeedsApp {
                 .into_any_element()
         };
 
-        let show_history = !self.focus_mode && self.show_digest_history && !self.digests.is_empty();
-
         let mut window_switcher = div()
             .flex()
             .items_center()
@@ -1789,16 +2085,19 @@ impl OmafeedsApp {
             .child(
                 div()
                     .flex()
+                    .flex_wrap()
                     .items_center()
                     .justify_between()
+                    .gap_2p5()
                     .px_5()
-                    .py_3()
-                    .bg(t.bg_dark)
+                    .py_2p5()
+                    .bg(t.chrome_bg())
                     .border_b_1()
                     .border_color(t.border_subtle)
                     .child(
                         div()
                             .flex()
+                            .flex_wrap()
                             .items_center()
                             .gap_2p5()
                             .child(
@@ -1807,16 +2106,6 @@ impl OmafeedsApp {
                                     .font_weight(gpui::FontWeight::BOLD)
                                     .text_color(t.fg_bright)
                                     .child("✦ Omafeeds Daily"),
-                            )
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .px_2()
-                                    .py_0p5()
-                                    .rounded(t.small_radius())
-                                    .bg(t.bg_elevated)
-                                    .text_color(t.fg_muted)
-                                    .child(format!("Editor: {active_agent}")),
                             )
                             .when_some(active_category_scope, |el, cat| {
                                 el.child(
@@ -1846,6 +2135,7 @@ impl OmafeedsApp {
                     .child(
                         div()
                             .flex()
+                            .flex_wrap()
                             .items_center()
                             .gap_2()
                             .child(window_switcher)
@@ -1966,13 +2256,13 @@ impl OmafeedsApp {
                     .min_h(px(0.0))
                     .when(show_history, |el| el.child(history_col))
                     .child(content_pane)
-                    .when(!self.focus_mode && self.show_breaking_wire, |el| {
-                        el.child(self.render_breaking_wire_sidebar(cx))
+                    .when(show_wire, |el| {
+                        el.child(self.render_breaking_wire_sidebar(layout.brief_wire_width, cx))
                     }),
             )
     }
 
-    fn render_breaking_wire_sidebar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_breaking_wire_sidebar(&self, width: f32, cx: &mut Context<Self>) -> impl IntoElement {
         let t = self.theme.clone();
         let mut items_col = div().flex().flex_col();
 
@@ -2117,12 +2407,17 @@ impl OmafeedsApp {
                             el.child(badges)
                         })
                         .when(!article.feed_category.is_empty(), |el| {
+                            let category = article.feed_category.clone();
                             el.child(
                                 div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_1()
                                     .text_xs()
-                                    .text_color(t_a.fg_subtle)
+                                    .text_color(category_color(&category, &t_a))
                                     .truncate()
-                                    .child(article.feed_category.clone()),
+                                    .child(category_mark(&category, &t_a))
+                                    .child(category),
                             )
                         }),
                 );
@@ -2132,10 +2427,10 @@ impl OmafeedsApp {
         div()
             .flex()
             .flex_col()
-            .w(px(300.0))
+            .w(px(width))
             .flex_shrink_0()
             .h_full()
-            .bg(t.bg_dark)
+            .bg(t.chrome_bg())
             .border_l_1()
             .border_color(t.border_subtle)
             .child(
@@ -2152,7 +2447,28 @@ impl OmafeedsApp {
                             .flex()
                             .items_center()
                             .gap_1p5()
-                            .child(div().w(px(7.0)).h(px(7.0)).rounded(px(4.0)).bg(t.red))
+                            .child(if self.is_breaking_pulse_active() {
+                                div()
+                                    .w(px(8.0))
+                                    .h(px(8.0))
+                                    .rounded(px(99.0))
+                                    .bg(t.red)
+                                    .with_animation(
+                                        "breaking-wire-pulse",
+                                        Animation::new(Duration::from_millis(1200))
+                                            .repeat()
+                                            .with_easing(|d| (d * std::f32::consts::PI).sin()),
+                                        |dot, delta| dot.opacity(0.35 + 0.65 * delta),
+                                    )
+                                    .into_any_element()
+                            } else {
+                                div()
+                                    .w(px(7.0))
+                                    .h(px(7.0))
+                                    .rounded(px(99.0))
+                                    .bg(t.red)
+                                    .into_any_element()
+                            })
                             .child(
                                 div()
                                     .text_xs()
@@ -2197,44 +2513,59 @@ impl OmafeedsApp {
         &self,
         digest: &crate::models::DigestRecord,
         edition: &DailyBriefEdition,
+        layout: &LayoutMetrics,
+        content_w: f32,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let t = self.theme.clone();
         let active_agent = self.active_agent_label();
+        let story_cols = layout.brief_story_columns(content_w);
+        let lead_horizontal = layout.brief_lead_horizontal(content_w);
+        let lead_img_w = layout.brief_lead_image_width(content_w);
         let date_label = digest
             .created_at
             .with_timezone(&chrono::Local)
             .format("%A, %B %d, %Y · %H:%M")
             .to_string();
         let connections_button = self.render_find_connections_button(edition.window, cx);
-        let sense_bands = self.render_cross_feed_bands(edition.window, cx);
+        let sense_bands = self.render_cross_feed_bands(edition.window, content_w, cx);
 
         let mut page = div()
             .w_full()
-            .max_w(px(1080.0))
+            .max_w(px(layout.brief_max_width))
             .flex()
             .flex_col()
             .gap_6()
-            // Live refreshing banner if regenerating in the background
+            // Live refreshing shimmer if regenerating in the background
             .when(self.digest_busy, |el| {
-                el.child(
-                    div()
-                        .px_4()
-                        .py_2p5()
-                        .rounded(t.small_radius())
-                        .bg(t.magenta.opacity(0.14))
-                        .border_1()
-                        .border_color(t.magenta.opacity(0.4))
-                        .text_xs()
-                        .font_weight(gpui::FontWeight::MEDIUM)
-                        .text_color(t.magenta)
-                        .child(format!(
-                            "✦ Filtering duplicate stories and building a fresh front page with {active_agent}…"
-                        )),
-                )
+                el.child(render_shimmer_banner(
+                    "brief-digest-shimmer",
+                    format!(
+                        "✦ Filtering duplicate stories and building a fresh front page with {active_agent}…"
+                    ),
+                    t.magenta,
+                    &t,
+                ))
             })
-            // Newspaper Masthead
-            .child(
+            // Quiet Newspaper Masthead
+            .child({
+                let mut dateline_parts = vec![
+                    format!("{} · {}", edition.scope.label(), edition.window.label()),
+                ];
+                if edition.total_articles_considered > 0 {
+                    dateline_parts.push(format!("{} scanned", edition.total_articles_considered));
+                }
+                if edition.duplicates_filtered > 0 {
+                    dateline_parts.push(format!(
+                        "{} merged",
+                        edition.duplicates_filtered
+                    ));
+                }
+                if !digest.agent_name.trim().is_empty() {
+                    dateline_parts.push(format!("✦ {}", digest.agent_name));
+                }
+                let dateline = dateline_parts.join("  ·  ");
+
                 div()
                     .flex()
                     .flex_col()
@@ -2245,10 +2576,10 @@ impl OmafeedsApp {
                     .child(
                         div()
                             .flex()
-                            .items_center()
+                            .items_end()
                             .justify_between()
                             .flex_wrap()
-                            .gap_2()
+                            .gap_3()
                             .child(
                                 div()
                                     .flex()
@@ -2271,77 +2602,15 @@ impl OmafeedsApp {
                                             } else {
                                                 edition.masthead.clone()
                                             }),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(t.fg_subtle)
+                                            .child(dateline),
                                     ),
                             )
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .flex_wrap()
-                                    .gap_1p5()
-                                    .child(
-                                        div()
-                                            .text_xs()
-                                            .px_2p5()
-                                            .py_1()
-                                            .rounded(t.small_radius())
-                                            .bg(t.accent_soft)
-                                            .text_color(t.accent)
-                                            .font_weight(gpui::FontWeight::SEMIBOLD)
-                                            .child(format!(
-                                                "{} · {}",
-                                                edition.scope.label(),
-                                                edition.window.label()
-                                            )),
-                                    )
-                                    .when(edition.duplicates_filtered > 0, |d| {
-                                        d.child(
-                                            div()
-                                                .text_xs()
-                                                .px_2p5()
-                                                .py_1()
-                                                .rounded(t.small_radius())
-                                                .bg(t.green.opacity(0.15))
-                                                .text_color(t.green)
-                                                .font_weight(gpui::FontWeight::SEMIBOLD)
-                                                .child(format!(
-                                                    "✓ {} duplicate{} merged",
-                                                    edition.duplicates_filtered,
-                                                    if edition.duplicates_filtered == 1 {
-                                                        ""
-                                                    } else {
-                                                        "s"
-                                                    }
-                                                )),
-                                        )
-                                    })
-                                    .when(edition.total_articles_considered > 0, |d| {
-                                        d.child(
-                                            div()
-                                                .text_xs()
-                                                .px_2p5()
-                                                .py_1()
-                                                .rounded(t.small_radius())
-                                                .bg(t.bg_elevated)
-                                                .text_color(t.fg_muted)
-                                                .child(format!(
-                                                    "{} feed items scanned",
-                                                    edition.total_articles_considered
-                                                )),
-                                        )
-                                    })
-                                    .child(
-                                        div()
-                                            .text_xs()
-                                            .px_2p5()
-                                            .py_1()
-                                            .rounded(t.small_radius())
-                                            .bg(t.magenta.opacity(0.15))
-                                            .text_color(t.magenta)
-                                            .child(format!("✦ {}", digest.agent_name)),
-                                    )
-                                    .child(connections_button),
-                            ),
+                            .child(connections_button),
                     )
                     .when(!edition.edition_summary.is_empty(), |el| {
                         el.child(
@@ -2351,25 +2620,26 @@ impl OmafeedsApp {
                                 .text_color(t.fg_muted)
                                 .child(edition.edition_summary.clone()),
                         )
-                    }),
-            );
+                    })
+            });
 
         // Hero Lead Story
         if let Some(lead) = &edition.lead_story {
-            page = page.child(self.render_brief_lead_story(lead, cx));
+            page = page.child(self.render_brief_lead_story(lead, lead_horizontal, lead_img_w, cx));
         }
 
         // Top Stories Grid
         if !edition.top_stories.is_empty() {
-            let mut grid = div().flex().flex_wrap().gap_4().w_full();
-            for (idx, story) in edition.top_stories.iter().enumerate() {
-                grid = grid.child(self.render_brief_story_card(
-                    story,
-                    format!("top-{idx}"),
-                    true,
-                    cx,
-                ));
-            }
+            let cards: Vec<gpui::AnyElement> = edition
+                .top_stories
+                .iter()
+                .enumerate()
+                .map(|(idx, story)| {
+                    self.render_brief_story_card(story, format!("top-{idx}"), true, cx)
+                        .into_any_element()
+                })
+                .collect();
+            let grid = balanced_grid(cards, story_cols, 16.0);
             page = page.child(
                 div()
                     .flex()
@@ -2395,15 +2665,16 @@ impl OmafeedsApp {
 
         // Thematic News Desks / Sections
         for (s_idx, section) in edition.sections.iter().enumerate() {
-            let mut sec_grid = div().flex().flex_wrap().gap_3p5().w_full();
-            for (idx, story) in section.stories.iter().enumerate() {
-                sec_grid = sec_grid.child(self.render_brief_story_card(
-                    story,
-                    format!("sec-{s_idx}-{idx}"),
-                    false,
-                    cx,
-                ));
-            }
+            let cards: Vec<gpui::AnyElement> = section
+                .stories
+                .iter()
+                .enumerate()
+                .map(|(idx, story)| {
+                    self.render_brief_story_card(story, format!("sec-{s_idx}-{idx}"), false, cx)
+                        .into_any_element()
+                })
+                .collect();
+            let sec_grid = balanced_grid(cards, story_cols, 14.0);
             page = page.child(
                 div()
                     .flex()
@@ -2419,7 +2690,7 @@ impl OmafeedsApp {
                                 div()
                                     .w(px(3.0))
                                     .h(px(14.0))
-                                    .rounded(px(2.0))
+                                    .rounded(t.micro_radius())
                                     .bg(t.accent),
                             )
                             .child(
@@ -2441,15 +2712,16 @@ impl OmafeedsApp {
 
         // Worth a Deep Read Strip
         if !edition.deep_reads.is_empty() {
-            let mut deep_grid = div().flex().flex_wrap().gap_3p5().w_full();
-            for (idx, story) in edition.deep_reads.iter().enumerate() {
-                deep_grid = deep_grid.child(self.render_brief_story_card(
-                    story,
-                    format!("deep-{idx}"),
-                    false,
-                    cx,
-                ));
-            }
+            let cards: Vec<gpui::AnyElement> = edition
+                .deep_reads
+                .iter()
+                .enumerate()
+                .map(|(idx, story)| {
+                    self.render_brief_story_card(story, format!("deep-{idx}"), false, cx)
+                        .into_any_element()
+                })
+                .collect();
+            let deep_grid = balanced_grid(cards, story_cols, 14.0);
             page = page.child(
                 div()
                     .flex()
@@ -2485,7 +2757,7 @@ impl OmafeedsApp {
             .h_full()
             .overflow_y_scroll()
             .track_scroll(&self.digest_scroll)
-            .px_6()
+            .px(px(layout.brief_pad_x))
             .py_6()
             .flex()
             .flex_col()
@@ -2496,6 +2768,8 @@ impl OmafeedsApp {
     fn render_brief_lead_story(
         &self,
         story: &BriefStory,
+        horizontal: bool,
+        hero_img_w: f32,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let t = self.theme.clone();
@@ -2514,6 +2788,11 @@ impl OmafeedsApp {
         };
 
         let coverage_row = self.render_brief_coverage_chips(story, "lead", cx);
+        let lead_glow = hero_path
+            .as_deref()
+            .and_then(cached_cover_accent_hex)
+            .map(|hex| t.cover_glow(hex));
+        let lead_accent = lead_glow.unwrap_or(t.accent);
 
         div()
             .id(("brief-lead", art_id as usize))
@@ -2522,9 +2801,9 @@ impl OmafeedsApp {
             .rounded(t.radius())
             .bg(t.bg_dark)
             .border_1()
-            .border_color(t.border_subtle)
+            .border_color(lead_glow.map(|c| c.opacity(0.45)).unwrap_or(t.border_subtle))
             .overflow_hidden()
-            .hover(|s| s.border_color(t.accent))
+            .hover(move |s| s.border_color(lead_accent))
             .on_click(cx.listener(move |this, _, _, cx| {
                 this.open_article_in_reader(art_id, cx);
             }))
@@ -2542,13 +2821,21 @@ impl OmafeedsApp {
                     this.middle_click_open_article(art_id, &url_mid, cx);
                 }),
             )
-            .child(div().w_full().h(px(3.0)).bg(t.accent))
+            .child(
+                div()
+                    .w_full()
+                    .h(px(3.0))
+                    .rounded_t(t.inner_radius())
+                    .bg(lead_accent),
+            )
             .child(
                 div()
                     .flex()
-                    .flex_row()
-                    .gap_6()
-                    .p_6()
+                    .when_some(lead_glow, |el, glow| {
+                        el.bg(glow.opacity(if t.is_light { 0.06 } else { 0.08 }))
+                    })
+                    .when(horizontal, |el| el.flex_row().gap_6().p_6())
+                    .when(!horizontal, |el| el.flex_col().gap_4().p_5())
                     .child(
                         div()
                             .flex_1()
@@ -2559,6 +2846,7 @@ impl OmafeedsApp {
                             .child(
                                 div()
                                     .flex()
+                                    .flex_wrap()
                                     .items_center()
                                     .gap_2()
                                     .child(
@@ -2573,12 +2861,17 @@ impl OmafeedsApp {
                                             .child("LEAD STORY"),
                                     )
                                     .when(!story.category.is_empty(), |el| {
+                                        let category = story.category.clone();
                                         el.child(
                                             div()
+                                                .flex()
+                                                .items_center()
+                                                .gap_1()
                                                 .text_xs()
                                                 .font_weight(gpui::FontWeight::SEMIBOLD)
-                                                .text_color(t.accent)
-                                                .child(story.category.to_uppercase()),
+                                                .text_color(category_color(&category, &t))
+                                                .child(category_mark(&category, &t))
+                                                .child(category.to_uppercase()),
                                         )
                                     })
                                     .child(
@@ -2635,6 +2928,25 @@ impl OmafeedsApp {
                                             .text_color(t.accent)
                                             .child("Read in Omafeeds →"),
                                     )
+                                    .child(
+                                        div()
+                                            .id(("brief-lead-peek", art_id as usize))
+                                            .cursor_pointer()
+                                            .px_2()
+                                            .py_0p5()
+                                            .rounded(t.small_radius())
+                                            .bg(t.bg_elevated)
+                                            .text_xs()
+                                            .text_color(t.fg_muted)
+                                            .hover(|s| {
+                                                s.bg(t.accent_soft).text_color(t.accent)
+                                            })
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                cx.stop_propagation();
+                                                this.open_quick_peek(art_id, cx);
+                                            }))
+                                            .child("Peek"),
+                                    )
                                     .when(!url_open.is_empty(), |el| {
                                         let u = url_open.clone();
                                         el.child(
@@ -2660,18 +2972,26 @@ impl OmafeedsApp {
                             ),
                     )
                     .when_some(hero_path, |el, path| {
+                        let hero_h = if horizontal {
+                            (hero_img_w * 0.66).clamp(190.0, 260.0).round()
+                        } else {
+                            210.0
+                        };
                         el.child(
                             div()
-                                .w(px(340.0))
-                                .h(px(230.0))
-                                .flex_shrink_0()
-                                .rounded(t.small_radius())
+                                .when(horizontal, |img_wrap| {
+                                    img_wrap.w(px(hero_img_w)).flex_shrink_0()
+                                })
+                                .when(!horizontal, |img_wrap| img_wrap.w_full())
+                                .h(px(hero_h))
+                                .rounded(t.radius())
                                 .overflow_hidden()
                                 .bg(t.bg_elevated)
                                 .child(
                                     img(path)
-                                        .w(px(340.0))
-                                        .h(px(230.0))
+                                        .w_full()
+                                        .h(px(hero_h))
+                                        .rounded(t.radius())
                                         .object_fit(ObjectFit::Cover),
                                 ),
                         )
@@ -2702,14 +3022,17 @@ impl OmafeedsApp {
         };
         let coverage_row = self.render_brief_coverage_chips(story, &key_prefix, cx);
 
+        let card_group = gpui::SharedString::from(format!("brief-card-grp-{key_prefix}-{art_id}"));
+
         div()
             .id(gpui::SharedString::from(format!("brief-card-{key_prefix}-{art_id}")))
+            .group(card_group.clone())
             .cursor_pointer()
             .flex()
             .flex_col()
             .justify_between()
-            .flex_1()
-            .min_w(px(290.0))
+            .w_full()
+            .h_full()
             .rounded(t.radius())
             .bg(t.bg_dark)
             .border_1()
@@ -2742,12 +3065,14 @@ impl OmafeedsApp {
                             div()
                                 .w_full()
                                 .h(px(144.0))
+                                .rounded_t(t.inner_radius())
                                 .bg(t.bg_elevated)
                                 .overflow_hidden()
                                 .child(
                                     img(path)
                                         .w_full()
                                         .h(px(144.0))
+                                        .rounded_t(t.inner_radius())
                                         .object_fit(ObjectFit::Cover),
                                 ),
                         )
@@ -2824,33 +3149,69 @@ impl OmafeedsApp {
                             .border_color(t.border_subtle)
                             .child(
                                 div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_1()
+                                    .min_w(px(0.0))
                                     .text_xs()
-                                    .text_color(t.fg_subtle)
+                                    .text_color(category_color(&story.category, &t))
                                     .truncate()
+                                    .when(!story.category.trim().is_empty(), |row| {
+                                        row.child(category_mark(&story.category, &t))
+                                    })
                                     .child(story.category.clone()),
                             )
-                            .when(!url_open.is_empty(), |el| {
-                                let u = url_open.clone();
-                                el.child(
-                                    div()
-                                        .id(gpui::SharedString::from(format!(
-                                            "brief-ext-{key_prefix}-{art_id}"
-                                        )))
-                                        .cursor_pointer()
-                                        .px_2()
-                                        .py_0p5()
-                                        .rounded(t.small_radius())
-                                        .bg(t.bg_elevated)
-                                        .text_xs()
-                                        .text_color(t.fg_muted)
-                                        .hover(|s| s.bg(t.surface_hover).text_color(t.fg_bright))
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            cx.stop_propagation();
-                                            this.open_article_in_browser(&u, cx);
-                                        }))
-                                        .child("↗"),
-                                )
-                            }),
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_1p5()
+                                    .opacity(0.0)
+                                    .group_hover(card_group, |s| s.opacity(1.0))
+                                    .child(
+                                        div()
+                                            .id(gpui::SharedString::from(format!(
+                                                "brief-peek-{key_prefix}-{art_id}"
+                                            )))
+                                            .cursor_pointer()
+                                            .px_2()
+                                            .py_0p5()
+                                            .rounded(t.small_radius())
+                                            .bg(t.bg_elevated)
+                                            .text_xs()
+                                            .text_color(t.fg_muted)
+                                            .hover(|s| s.bg(t.accent_soft).text_color(t.accent))
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                cx.stop_propagation();
+                                                this.open_quick_peek(art_id, cx);
+                                            }))
+                                            .child("Peek"),
+                                    )
+                                    .when(!url_open.is_empty(), |el| {
+                                        let u = url_open.clone();
+                                        el.child(
+                                            div()
+                                                .id(gpui::SharedString::from(format!(
+                                                    "brief-ext-{key_prefix}-{art_id}"
+                                                )))
+                                                .cursor_pointer()
+                                                .px_2()
+                                                .py_0p5()
+                                                .rounded(t.small_radius())
+                                                .bg(t.bg_elevated)
+                                                .text_xs()
+                                                .text_color(t.fg_muted)
+                                                .hover(|s| {
+                                                    s.bg(t.surface_hover).text_color(t.fg_bright)
+                                                })
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    cx.stop_propagation();
+                                                    this.open_article_in_browser(&u, cx);
+                                                }))
+                                                .child("↗"),
+                                        )
+                                    }),
+                            ),
                     ),
             )
     }

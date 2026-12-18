@@ -1,3 +1,4 @@
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow};
@@ -5,6 +6,7 @@ use chrono::{DateTime, Utc};
 use scraper::{ElementRef, Html, Node, Selector};
 use url::Url;
 
+use crate::images::inspect_transparent_png;
 use crate::models::{ContentBlock, truncate_clean};
 use crate::video::{
     append_unique_video, extract_entry_video_tag, extract_html5_video, extract_iframe_video,
@@ -62,6 +64,373 @@ pub fn http_client() -> Result<reqwest::blocking::Client> {
         .user_agent("Omafeeds/0.1 (+https://omarchy.org; RSS/Atom Reader)")
         .build()
         .context("creating HTTP client")
+}
+
+/// An HTTP icon the reader can draw. Anything else falls back to the site initial.
+pub fn usable_site_icon_url(icon_url: Option<&str>) -> Option<&str> {
+    let url = icon_url?.trim();
+    if url.starts_with("https://") || url.starts_with("http://") {
+        Some(url)
+    } else {
+        None
+    }
+}
+
+/// First letter of a site name, used when no logo is stored yet.
+pub fn site_initial(title: &str) -> String {
+    title
+        .chars()
+        .find(|ch| ch.is_alphanumeric())
+        .map(|ch| ch.to_uppercase().to_string())
+        .unwrap_or_else(|| "•".into())
+}
+
+/// Stable palette slot so one site keeps the same mark color.
+pub fn site_mark_slot(title: &str, slots: usize) -> usize {
+    if slots == 0 {
+        return 0;
+    }
+    let mut hash: u32 = 2_166_136_261;
+    for byte in title.trim().bytes() {
+        hash ^= u32::from(byte);
+        hash = hash.wrapping_mul(16_777_619);
+    }
+    (hash as usize) % slots
+}
+
+/// Picks the best site icon declared in a page's `<link rel>` tags.
+pub fn choose_site_icon_from_html(html: &str, base_url: &str) -> Option<String> {
+    let base = Url::parse(base_url).ok()?;
+    let document = Html::parse_document(html);
+    let selector = Selector::parse("link[href]").ok()?;
+    let mut best_score = 0i32;
+    let mut best: Option<String> = None;
+    for element in document.select(&selector) {
+        let rel = element.attr("rel").unwrap_or("").to_ascii_lowercase();
+        if !rel.split_whitespace().any(|token| token.contains("icon")) {
+            continue;
+        }
+        let href = element.attr("href").unwrap_or("").trim();
+        if href.is_empty() || href.starts_with("data:") {
+            continue;
+        }
+        let Ok(absolute) = base.join(href) else {
+            continue;
+        };
+        if absolute.scheme() != "http" && absolute.scheme() != "https" {
+            continue;
+        }
+        let score = icon_link_score(
+            &rel,
+            element.attr("type").unwrap_or(""),
+            absolute.as_str(),
+            element.attr("sizes").unwrap_or(""),
+        );
+        if score > best_score {
+            best_score = score;
+            best = Some(absolute.to_string());
+        }
+    }
+    best
+}
+
+fn icon_link_score(rel: &str, mime: &str, url: &str, sizes: &str) -> i32 {
+    let mime = mime.to_ascii_lowercase();
+    let path = url.split(['?', '#']).next().unwrap_or(url).to_ascii_lowercase();
+    let mut score = 10;
+    if rel.contains("apple-touch-icon") {
+        score += 40;
+    } else if rel.split_whitespace().any(|token| token == "icon") {
+        score += 30;
+    }
+    if mime.contains("png") || path.ends_with(".png") {
+        score += 30;
+    } else if mime.contains("webp") || path.ends_with(".webp") {
+        score += 24;
+    } else if mime.contains("jpeg") || path.ends_with(".jpg") || path.ends_with(".jpeg") {
+        score += 22;
+    } else if mime.contains("gif") || path.ends_with(".gif") {
+        score += 18;
+    } else if mime.contains("svg") || path.ends_with(".svg") {
+        score += 8;
+    } else if mime.contains("icon") || path.ends_with(".ico") {
+        score += 4;
+    }
+    if rel.contains("mask-icon") {
+        score -= 20;
+    }
+    if let Some(px) = sizes
+        .split(['x', 'X'])
+        .next()
+        .and_then(|value| value.trim().parse::<i32>().ok())
+        && (16..=256).contains(&px)
+    {
+        score += px.min(128) / 16;
+    }
+    score
+}
+
+/// PNG icon URLs from a page, best header-logo candidate first. Apple touch icons are last
+/// because they are usually opaque squares.
+pub fn png_logo_candidates(html: &str, base_url: &str) -> Vec<String> {
+    let Ok(base) = Url::parse(base_url) else {
+        return Vec::new();
+    };
+    let document = Html::parse_document(html);
+    let Ok(selector) = Selector::parse("link[href]") else {
+        return Vec::new();
+    };
+    let mut ranked: Vec<(i32, String)> = Vec::new();
+    for element in document.select(&selector) {
+        let rel = element.attr("rel").unwrap_or("").to_ascii_lowercase();
+        if !rel.split_whitespace().any(|token| token.contains("icon")) {
+            continue;
+        }
+        let href = element.attr("href").unwrap_or("").trim();
+        if href.is_empty() || href.starts_with("data:") {
+            continue;
+        }
+        let Ok(absolute) = base.join(href) else {
+            continue;
+        };
+        if absolute.scheme() != "http" && absolute.scheme() != "https" {
+            continue;
+        }
+        let mime = element.attr("type").unwrap_or("").to_ascii_lowercase();
+        let path = absolute
+            .path()
+            .rsplit('/')
+            .next()
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        let looks_png = mime.contains("png") || path.ends_with(".png");
+        if !looks_png || rel.contains("mask-icon") {
+            continue;
+        }
+        let mut score = 20;
+        if rel.split_whitespace().any(|token| token == "icon") {
+            score += 30;
+        }
+        if rel.contains("apple-touch-icon") {
+            score -= 25;
+        }
+        if let Some(px) = element
+            .attr("sizes")
+            .unwrap_or("")
+            .split(['x', 'X'])
+            .next()
+            .and_then(|value| value.trim().parse::<i32>().ok())
+            && (32..=512).contains(&px)
+        {
+            score += 8;
+        }
+        let url = absolute.to_string();
+        if ranked.iter().any(|(_, existing)| existing == &url) {
+            continue;
+        }
+        ranked.push((score, url));
+    }
+    ranked.sort_by(|a, b| b.0.cmp(&a.0));
+    ranked.into_iter().map(|(_, url)| url).take(4).collect()
+}
+
+fn fetch_image_bytes(url: &str) -> Option<Vec<u8>> {
+    if !(url.starts_with("http://") || url.starts_with("https://")) {
+        return None;
+    }
+    let client = reqwest::blocking::Client::builder()
+        .timeout(Duration::from_secs(4))
+        .connect_timeout(Duration::from_secs(3))
+        .redirect(reqwest::redirect::Policy::limited(4))
+        .user_agent("Omafeeds/0.1 (+https://omarchy.org; RSS/Atom Reader)")
+        .build()
+        .ok()?;
+    let resp = client.get(url).send().ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    let content_type = resp
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if content_type.contains("jpeg") || content_type.contains("gif") || content_type.contains("svg") {
+        return None;
+    }
+    let bytes = read_limited_body(resp, url).ok()?;
+    if bytes.len() > 1024 * 1024 {
+        return None;
+    }
+    Some(bytes)
+}
+
+fn page_html(page_url: &str) -> Option<(String, String)> {
+    let origin = Url::parse(page_url).ok().and_then(|url| {
+        let host = url.host_str()?;
+        Some(format!("{}://{host}/", url.scheme()))
+    })?;
+    let client = reqwest::blocking::Client::builder()
+        .timeout(Duration::from_secs(4))
+        .connect_timeout(Duration::from_secs(3))
+        .redirect(reqwest::redirect::Policy::limited(4))
+        .user_agent("Omafeeds/0.1 (+https://omarchy.org; RSS/Atom Reader)")
+        .build()
+        .ok()?;
+    let resp = client.get(&origin).send().ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    let final_url = resp.url().to_string();
+    let bytes = read_limited_body(resp, &final_url).ok()?;
+    Some((String::from_utf8_lossy(&bytes).into_owned(), final_url))
+}
+
+/// Picks a transparent PNG logo for one source. `known_icon` is checked first.
+pub fn discover_transparent_logo(page_url: &str, known_icon: Option<&str>) -> Option<String> {
+    let mut candidates = Vec::new();
+    if let Some(icon) = usable_site_icon_url(known_icon) {
+        let path = icon.split(['?', '#']).next().unwrap_or(icon).to_ascii_lowercase();
+        if !path.ends_with(".jpg")
+            && !path.ends_with(".jpeg")
+            && !path.ends_with(".gif")
+            && !path.ends_with(".svg")
+            && !path.ends_with(".ico")
+        {
+            candidates.push(icon.to_string());
+        }
+    }
+    if let Some((html, final_url)) = page_html(page_url) {
+        for url in png_logo_candidates(&html, &final_url) {
+            if !candidates.iter().any(|existing| existing == &url) {
+                candidates.push(url);
+            }
+        }
+    }
+    let mut best: Option<(String, u32)> = None;
+    for url in candidates.into_iter().take(4) {
+        let Some(bytes) = fetch_image_bytes(&url) else {
+            continue;
+        };
+        let Some(logo) = inspect_transparent_png(&bytes) else {
+            continue;
+        };
+        let short_side = logo.width.min(logo.height);
+        if best.as_ref().is_none_or(|(_, size)| short_side > *size) {
+            best = Some((url, short_side));
+        }
+    }
+    best.map(|(url, _)| url)
+}
+
+/// Resolves transparent header logos. Each job is `(feed_id, page_url, known_icon)`.
+pub fn discover_transparent_logos(jobs: Vec<(i64, String, Option<String>)>) -> Vec<(i64, String)> {
+    if jobs.is_empty() {
+        return Vec::new();
+    }
+    let worker_count = jobs.len().min(4);
+    let next = AtomicUsize::new(0);
+    let mut found = Vec::new();
+    std::thread::scope(|scope| {
+        let mut handles = Vec::with_capacity(worker_count);
+        for _ in 0..worker_count {
+            let jobs_ref = &jobs;
+            let next_ref = &next;
+            handles.push(scope.spawn(move || {
+                let mut local = Vec::new();
+                loop {
+                    let index = next_ref.fetch_add(1, Ordering::Relaxed);
+                    if index >= jobs_ref.len() {
+                        break;
+                    }
+                    let (id, ref page, ref icon) = jobs_ref[index];
+                    if let Some(logo) = discover_transparent_logo(page, icon.as_deref()) {
+                        local.push((id, logo));
+                    }
+                }
+                local
+            }));
+        }
+        for handle in handles {
+            if let Ok(batch) = handle.join() {
+                found.extend(batch);
+            }
+        }
+    });
+    found
+}
+
+/// Looks up a raster or SVG site icon from the site's front page. No network when the URL is not http(s).
+pub fn discover_site_icon(page_url: &str) -> Option<String> {
+    let page_url = page_url.trim();
+    if !(page_url.starts_with("http://") || page_url.starts_with("https://")) {
+        return None;
+    }
+    let origin = Url::parse(page_url).ok().and_then(|url| {
+        let host = url.host_str()?;
+        Some(format!("{}://{host}/", url.scheme()))
+    })?;
+    let client = reqwest::blocking::Client::builder()
+        .timeout(Duration::from_secs(4))
+        .connect_timeout(Duration::from_secs(3))
+        .redirect(reqwest::redirect::Policy::limited(4))
+        .user_agent("Omafeeds/0.1 (+https://omarchy.org; RSS/Atom Reader)")
+        .build()
+        .ok()?;
+    let resp = client.get(&origin).send().ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    let final_url = resp.url().clone();
+    let content_type = resp
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if content_type.starts_with("image/") {
+        return Some(final_url.to_string());
+    }
+    let bytes = read_limited_body(resp, final_url.as_str()).ok()?;
+    let html = String::from_utf8_lossy(&bytes);
+    choose_site_icon_from_html(&html, final_url.as_str())
+}
+
+/// Resolves missing site icons for a batch of feeds. Each job is `(feed_id, page_url)`.
+pub fn discover_site_icons(jobs: Vec<(i64, String)>) -> Vec<(i64, String)> {
+    if jobs.is_empty() {
+        return Vec::new();
+    }
+    let worker_count = jobs.len().min(4);
+    let next = AtomicUsize::new(0);
+    let mut found = Vec::new();
+    std::thread::scope(|scope| {
+        let mut handles = Vec::with_capacity(worker_count);
+        for _ in 0..worker_count {
+            let jobs_ref = &jobs;
+            let next_ref = &next;
+            handles.push(scope.spawn(move || {
+                let mut local = Vec::new();
+                loop {
+                    let index = next_ref.fetch_add(1, Ordering::Relaxed);
+                    if index >= jobs_ref.len() {
+                        break;
+                    }
+                    let (id, ref page) = jobs_ref[index];
+                    if let Some(icon) = discover_site_icon(page) {
+                        local.push((id, icon));
+                    }
+                }
+                local
+            }));
+        }
+        for handle in handles {
+            if let Ok(batch) = handle.join() {
+                found.extend(batch);
+            }
+        }
+    });
+    found
 }
 
 pub fn normalize_input_url(raw: &str) -> Result<String> {

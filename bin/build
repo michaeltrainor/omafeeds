@@ -4,3 +4,31 @@ set -euo pipefail
 root="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$root"
 cargo build --release "$@"
+
+if [[ -z "${HOME:-}" ]]; then
+  echo "HOME is unset, so the Apps launcher was left unchanged." >&2
+  exit 1
+fi
+
+bindir="${HOME}/.local/bin"
+datadir="${XDG_DATA_HOME:-${HOME}/.local/share}"
+install -d -m 0755 \
+  "$bindir" \
+  "${datadir}/applications" \
+  "${datadir}/icons/hicolor/scalable/apps"
+
+# Move into place so a running Omafeeds keeps its old inode until the next launch.
+stage="$(mktemp "${bindir}/omafeeds.XXXXXX")"
+cleanup() { rm -f "$stage"; }
+trap cleanup EXIT
+install -m 0755 target/release/omafeeds "$stage"
+mv -f "$stage" "${bindir}/omafeeds"
+trap - EXIT
+
+install -m 0644 share/omafeeds.desktop "${datadir}/applications/omafeeds.desktop"
+install -m 0644 share/omafeeds.svg "${datadir}/icons/hicolor/scalable/apps/omafeeds.svg"
+if command -v update-desktop-database >/dev/null 2>&1; then
+  update-desktop-database "${datadir}/applications" >/dev/null 2>&1 || true
+fi
+
+echo "Installed ${bindir}/omafeeds for the Apps launcher"
