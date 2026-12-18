@@ -70,10 +70,12 @@ pub enum ContextMenuAction {
     ToggleRead(i64),
     ToggleStar(i64),
     ToggleReadLater(i64),
+    QuickPeekArticle(i64),
+    SendToResearch(i64),
     FetchFullArticle { article_id: i64, force_refetch: bool },
     AiSummarizeArticle(i64),
-    CompareStoryCoverage(BriefStory),
-    SubscribeCatalog(CatalogEntry),
+    CompareStoryCoverage(Box<BriefStory>),
+    SubscribeCatalog(Box<CatalogEntry>),
 }
 
 #[derive(Debug, Clone)]
@@ -253,7 +255,23 @@ pub fn build_context_menu_entries(target: &ContextMenuTarget) -> Vec<ContextMenu
                     danger: false,
                     action: ContextMenuAction::OpenArticleInReader(*article_id),
                 });
+                items.push(ContextMenuEntry::Item {
+                    id: "ctx-art-quick-peek",
+                    icon: "◧",
+                    label: "Quick Peek".into(),
+                    shortcut: Some("Space"),
+                    danger: false,
+                    action: ContextMenuAction::QuickPeekArticle(*article_id),
+                });
             }
+            items.push(ContextMenuEntry::Item {
+                id: "ctx-art-research",
+                icon: "✶",
+                label: "Investigate / Research".into(),
+                shortcut: None,
+                danger: false,
+                action: ContextMenuAction::SendToResearch(*article_id),
+            });
             if !url.trim().is_empty() {
                 items.push(ContextMenuEntry::Item {
                     id: "ctx-art-open-browser",
@@ -388,7 +406,7 @@ pub fn build_context_menu_entries(target: &ContextMenuTarget) -> Vec<ContextMenu
                     label: format!("Compare {} Sources", story.source_count()),
                     shortcut: None,
                     danger: false,
-                    action: ContextMenuAction::CompareStoryCoverage(story.clone()),
+                    action: ContextMenuAction::CompareStoryCoverage(Box::new(story.clone())),
                 });
             }
             items.push(ContextMenuEntry::Separator);
@@ -456,7 +474,7 @@ pub fn build_context_menu_entries(target: &ContextMenuTarget) -> Vec<ContextMenu
                     label: "Follow Feed".into(),
                     shortcut: None,
                     danger: false,
-                    action: ContextMenuAction::SubscribeCatalog(entry.clone()),
+                    action: ContextMenuAction::SubscribeCatalog(Box::new(entry.clone())),
                 });
             }
             let browser_url = if !entry.site_url.trim().is_empty() {
@@ -638,6 +656,12 @@ impl OmafeedsApp {
             ContextMenuAction::ToggleReadLater(article_id) => {
                 self.toggle_read_later_for(article_id, cx);
             }
+            ContextMenuAction::QuickPeekArticle(article_id) => {
+                self.open_quick_peek(article_id, cx);
+            }
+            ContextMenuAction::SendToResearch(article_id) => {
+                self.send_article_to_research(article_id, cx);
+            }
             ContextMenuAction::FetchFullArticle {
                 article_id,
                 force_refetch,
@@ -650,10 +674,10 @@ impl OmafeedsApp {
                 }
             }
             ContextMenuAction::CompareStoryCoverage(story) => {
-                self.compare_story_coverage(story, false, cx);
+                self.compare_story_coverage(*story, false, cx);
             }
             ContextMenuAction::SubscribeCatalog(entry) => {
-                self.subscribe_catalog_entry(entry, cx);
+                self.subscribe_catalog_entry(*entry, cx);
             }
         }
         self.focus_handle.focus(window, cx);
@@ -684,9 +708,9 @@ impl OmafeedsApp {
             .py_1()
             .px_1()
             .rounded(t.radius())
-            .bg(t.bg_elevated)
+            .bg(t.modal_bg())
             .border_1()
-            .border_color(t.border)
+            .border_color(t.glass_border())
             .shadow_lg()
             .flex()
             .flex_col()

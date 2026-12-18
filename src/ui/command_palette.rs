@@ -84,6 +84,12 @@ pub enum PaletteAction {
     AiSummarizeCurrent,
     AiKeyTakeawaysCurrent,
     AiDeepAnalysisCurrent,
+    FetchFullCurrent,
+    QuickPeekCurrent,
+    SendCurrentToResearch,
+    ToggleFocusMode,
+    FindConnections,
+    RefreshStorylines,
     OpenCurrentInBrowser,
     QuitApp,
 }
@@ -435,8 +441,70 @@ pub fn build_palette_items(ctx: &PaletteContext<'_>) -> Vec<PaletteItem> {
         });
     }
 
+    // Global reading & sense-making actions
+    items.push(PaletteItem {
+        id: "act-toggle-focus".into(),
+        kind: PaletteKind::Action,
+        title: "Toggle Focus Reading Mode".into(),
+        subtitle: "Hide the sidebar and article list for distraction-free reading".into(),
+        keywords: "focus zen reading fullscreen distraction free".into(),
+        shortcut: Some("Z"),
+        badge: None,
+        action: PaletteAction::ToggleFocusMode,
+    });
+    items.push(PaletteItem {
+        id: "act-find-connections".into(),
+        kind: PaletteKind::Action,
+        title: "Find Cross-Feed Connections & Tensions".into(),
+        subtitle: "Synthesize hidden bridges and opposing angles across categories".into(),
+        keywords: "bridges tensions connections sense making ai".into(),
+        shortcut: None,
+        badge: Some("AI".into()),
+        action: PaletteAction::FindConnections,
+    });
+    items.push(PaletteItem {
+        id: "act-refresh-storylines".into(),
+        kind: PaletteKind::Action,
+        title: "Update Living Storylines".into(),
+        subtitle: "Refresh multi-day narrative arcs from recent feeds".into(),
+        keywords: "storylines threads arcs update refresh ai".into(),
+        shortcut: None,
+        badge: Some("AI".into()),
+        action: PaletteAction::RefreshStorylines,
+    });
+
     // Current-article AI & browser actions
     if ctx.has_selected_article {
+        items.push(PaletteItem {
+            id: "act-quick-peek".into(),
+            kind: PaletteKind::Action,
+            title: "Quick Peek Current Article".into(),
+            subtitle: "Open the slide-over preview drawer for the selected story".into(),
+            keywords: "peek preview drawer glance".into(),
+            shortcut: Some("Space"),
+            badge: None,
+            action: PaletteAction::QuickPeekCurrent,
+        });
+        items.push(PaletteItem {
+            id: "act-fetch-full".into(),
+            kind: PaletteKind::Action,
+            title: "Fetch Full Article Content".into(),
+            subtitle: "Extract the full readable web page for the selected story".into(),
+            keywords: "readability full article extract text".into(),
+            shortcut: Some("F"),
+            badge: None,
+            action: PaletteAction::FetchFullCurrent,
+        });
+        items.push(PaletteItem {
+            id: "act-send-research".into(),
+            kind: PaletteKind::Action,
+            title: "Investigate / Research Current Article".into(),
+            subtitle: "Open in the Investigation Desk for claim auditing and lateral reading".into(),
+            keywords: "investigate research fact check claims lateral reading".into(),
+            shortcut: None,
+            badge: Some("AI".into()),
+            action: PaletteAction::SendCurrentToResearch,
+        });
         items.push(PaletteItem {
             id: "act-ai-summarize".into(),
             kind: PaletteKind::Action,
@@ -592,10 +660,19 @@ pub fn build_palette_items(ctx: &PaletteContext<'_>) -> Vec<PaletteItem> {
             NavTarget::Discover,
         ),
         (
+            "nav-storylines",
+            "Go to Living Storylines",
+            "Track multi-day narrative arcs across news, tech, and essays",
+            "storylines threads arcs timeline evolving",
+            Some("G L"),
+            None,
+            NavTarget::Storylines,
+        ),
+        (
             "nav-research",
-            "Go to Research",
-            "Link subjects, keep sources, and draft a note",
-            "research project graph facts subjects",
+            "Go to Research & Investigation Desk",
+            "Audit claims, check writer/publisher provenance, and map topics",
+            "research investigation dossier project graph facts subjects",
             Some("G R"),
             None,
             NavTarget::Research,
@@ -706,14 +783,16 @@ pub fn build_palette_items(ctx: &PaletteContext<'_>) -> Vec<PaletteItem> {
         });
     }
 
-    // 6. Catalog Feeds
+    // 6. Catalog Feeds (O(1) feed lookup by normalized URL)
+    let feed_id_by_url: std::collections::HashMap<String, i64> = ctx
+        .feeds
+        .iter()
+        .map(|f| (f.url.trim_end_matches('/').to_lowercase(), f.id))
+        .collect();
     for entry in ctx.catalog {
         let norm_url = entry.url.trim_end_matches('/').to_lowercase();
         let existing_feed_id = if ctx.subscribed_urls.contains(&norm_url) {
-            ctx.feeds
-                .iter()
-                .find(|f| f.url.trim_end_matches('/').to_lowercase() == norm_url)
-                .map(|f| f.id)
+            feed_id_by_url.get(&norm_url).copied()
         } else {
             None
         };
@@ -1038,6 +1117,20 @@ impl OmafeedsApp {
                 self.export_opml_to_downloads(cx);
             }
             PaletteAction::SwitchAgent { id, name } => {
+                if id != "default"
+                    && id != "custom"
+                    && self
+                        .agents
+                        .iter()
+                        .find(|a| a.id == id)
+                        .is_some_and(|a| !a.available)
+                {
+                    self.error_message = Some(format!(
+                        "{name} is not installed on PATH — pick an installed agent instead"
+                    ));
+                    cx.notify();
+                    return;
+                }
                 self.settings.preferred_agent = id;
                 let _ = self.settings.save();
                 self.status_message = Some(format!("Switched Omarchy agent to {name}"));
@@ -1069,6 +1162,33 @@ impl OmafeedsApp {
             }
             PaletteAction::AiDeepAnalysisCurrent => {
                 self.run_ai_on_selected(AiActionKind::ExplainAndCritique, cx);
+            }
+            PaletteAction::FetchFullCurrent => {
+                if let Some(id) = self.selected_article_id {
+                    self.fetch_full_article_for(id, false, cx);
+                }
+            }
+            PaletteAction::QuickPeekCurrent => {
+                if let Some(id) = self.selected_article_id {
+                    self.open_quick_peek(id, cx);
+                }
+            }
+            PaletteAction::SendCurrentToResearch => {
+                if let Some(id) = self.selected_article_id {
+                    self.send_article_to_research(id, cx);
+                }
+            }
+            PaletteAction::ToggleFocusMode => {
+                self.toggle_focus_mode(cx);
+            }
+            PaletteAction::FindConnections => {
+                self.select_nav(NavTarget::AiBriefing, cx);
+                let win = self.brief_window;
+                self.find_connections(win, false, cx);
+            }
+            PaletteAction::RefreshStorylines => {
+                self.select_nav(NavTarget::Storylines, cx);
+                self.refresh_storylines(cx);
             }
             PaletteAction::OpenCurrentInBrowser => {
                 if let Some(url) = self.selected_article().map(|a| a.url.clone()) {
@@ -1199,22 +1319,13 @@ impl OmafeedsApp {
                                         .flex_col()
                                         .flex_1()
                                         .min_w(px(0.0))
-                                        .child(
-                                            div()
-                                                .text_sm()
-                                                .font_weight(if selected {
-                                                    gpui::FontWeight::SEMIBOLD
-                                                } else {
-                                                    gpui::FontWeight::MEDIUM
-                                                })
-                                                .text_color(if selected {
-                                                    t_r.fg_bright
-                                                } else {
-                                                    t_r.fg
-                                                })
-                                                .truncate()
-                                                .child(item.title.clone()),
-                                        )
+                                        .child(render_highlighted_title(
+                                            &item.title,
+                                            &matched.title_match_indices,
+                                            if selected { t_r.fg_bright } else { t_r.fg },
+                                            t_r.accent,
+                                            selected,
+                                        ))
                                         .when(!item.subtitle.is_empty(), |el| {
                                             el.child(
                                                 div()
@@ -1371,4 +1482,71 @@ impl OmafeedsApp {
                     .child("> actions · @ feeds · + catalog"),
             )
     }
+}
+
+fn render_highlighted_title(
+    title: &str,
+    match_indices: &[usize],
+    base_color: gpui::Hsla,
+    accent_color: gpui::Hsla,
+    selected: bool,
+) -> impl IntoElement {
+    let base_weight = if selected {
+        gpui::FontWeight::SEMIBOLD
+    } else {
+        gpui::FontWeight::MEDIUM
+    };
+    if match_indices.is_empty() {
+        return div()
+            .text_sm()
+            .font_weight(base_weight)
+            .text_color(base_color)
+            .truncate()
+            .child(title.to_string())
+            .into_any_element();
+    }
+
+    let match_set: HashSet<usize> = match_indices.iter().copied().collect();
+    let mut row = div()
+        .flex()
+        .items_center()
+        .min_w(px(0.0))
+        .overflow_hidden()
+        .text_sm();
+
+    let mut cur_buf = String::new();
+    let mut cur_hit = false;
+    for (idx, ch) in title.chars().enumerate() {
+        let is_hit = match_set.contains(&idx);
+        if idx > 0 && is_hit != cur_hit {
+            let chunk = std::mem::take(&mut cur_buf);
+            row = row.child(
+                div()
+                    .whitespace_nowrap()
+                    .font_weight(if cur_hit {
+                        gpui::FontWeight::BOLD
+                    } else {
+                        base_weight
+                    })
+                    .text_color(if cur_hit { accent_color } else { base_color })
+                    .child(chunk),
+            );
+        }
+        cur_hit = is_hit;
+        cur_buf.push(ch);
+    }
+    if !cur_buf.is_empty() {
+        row = row.child(
+            div()
+                .whitespace_nowrap()
+                .font_weight(if cur_hit {
+                    gpui::FontWeight::BOLD
+                } else {
+                    base_weight
+                })
+                .text_color(if cur_hit { accent_color } else { base_color })
+                .child(cur_buf),
+        );
+    }
+    row.into_any_element()
 }

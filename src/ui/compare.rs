@@ -56,7 +56,7 @@ impl OmafeedsApp {
             let t_s = t.clone();
             sources_row = sources_row.child(
                 div()
-                    .id(("cmp-src", art_id as usize))
+                    .id(("cmp-src", idx))
                     .cursor_pointer()
                     .flex()
                     .items_center()
@@ -106,7 +106,7 @@ impl OmafeedsApp {
                         let u = url.clone();
                         el.child(
                             div()
-                                .id(("cmp-src-ext", art_id as usize))
+                                .id(("cmp-src-ext", idx))
                                 .cursor_pointer()
                                 .px_1()
                                 .rounded(t_s.small_radius())
@@ -242,14 +242,14 @@ impl OmafeedsApp {
         div()
             .id("compare-coverage-dialog")
             .on_click(|_, _, cx| cx.stop_propagation())
-            .w(px(880.0))
-            .max_w(px(940.0))
-            .max_h(px(760.0))
+            .w_full()
+            .max_w(px(880.0))
+            .max_h_full()
             .p_6()
             .rounded(t.radius())
-            .bg(t.bg)
+            .bg(t.modal_bg())
             .border_1()
-            .border_color(t.border)
+            .border_color(t.glass_border())
             .shadow_lg()
             .flex()
             .flex_col()

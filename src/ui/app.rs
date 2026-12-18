@@ -996,18 +996,19 @@ impl OmafeedsApp {
     fn start_auto_refresh_loop(&self, cx: &mut Context<Self>) {
         cx.spawn(async move |this, cx| {
             loop {
-                let mins = this
-                    .read_with(cx, |app, _| app.settings.refresh_interval_minutes)
-                    .unwrap_or(0);
+                let Ok(mins) = this.read_with(cx, |app, _| app.settings.refresh_interval_minutes)
+                else {
+                    break;
+                };
                 let sleep_secs = if mins == 0 { 60 } else { u64::from(mins) * 60 };
                 cx.background_executor()
                     .timer(Duration::from_secs(sleep_secs))
                     .await;
-                let should_refresh = this
-                    .read_with(cx, |app, _| {
-                        app.settings.refresh_interval_minutes > 0 && !app.refreshing
-                    })
-                    .unwrap_or(false);
+                let Ok(should_refresh) = this.read_with(cx, |app, _| {
+                    app.settings.refresh_interval_minutes > 0 && !app.refreshing
+                }) else {
+                    break;
+                };
                 if should_refresh {
                     let _ = this.update(cx, |app, cx| {
                         app.refresh_all_feeds(cx);
@@ -1329,6 +1330,9 @@ impl OmafeedsApp {
     fn apply_nav_entry(&mut self, entry: NavEntry, cx: &mut Context<Self>) {
         self.context_menu = None;
         self.error_message = None;
+        self.return_to_briefing = false;
+        self.return_to_storylines = false;
+        self.return_to_research = false;
         self.nav = entry.nav;
         self.unread_only = entry.unread_only;
         self.brief_scope = entry.brief_scope;
@@ -1344,13 +1348,15 @@ impl OmafeedsApp {
         self.selected_article_id = entry.selected_article_id;
         self.reload_articles(cx);
         if let Some(article_id) = entry.selected_article_id {
-            if !self.articles.iter().any(|a| a.id == article_id)
+            let mut exists = self.articles.iter().any(|a| a.id == article_id);
+            if !exists
                 && let Ok(db) = self.storage.lock()
                 && let Ok(Some(article)) = db.get_article_by_id(article_id)
             {
                 self.articles.insert(0, article);
+                exists = true;
             }
-            self.selected_article_id = Some(article_id);
+            self.selected_article_id = exists.then_some(article_id);
         }
         if self.nav == NavTarget::Discover {
             self.reload_catalog(cx);
@@ -2527,6 +2533,8 @@ impl OmafeedsApp {
         self.nav = NavTarget::AllArticles;
         self.unread_only = false;
         self.search_query.clear();
+        self.search_input
+            .update(cx, |inp, cx| inp.set_text(String::new(), cx));
         self.article_page_limit = ARTICLE_PAGE_SIZE;
         if self.view_mode == PresentationMode::Post {
             self.view_mode = PresentationMode::Magazine;

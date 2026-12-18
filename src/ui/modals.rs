@@ -217,6 +217,7 @@ impl OmafeedsApp {
                 })
                 .on_click(cx.listener(move |this, _, _, cx| {
                     this.settings_tab = tab;
+                    this.settings_scroll.set_offset(gpui::point(px(0.0), px(0.0)));
                     if tab == SettingsTab::Feeds {
                         this.reload_feed_health(cx);
                     } else if tab == SettingsTab::Omarchy {
@@ -393,6 +394,7 @@ impl OmafeedsApp {
             let avail = agent.available;
             let t_a = t.clone();
 
+            let agent_name_err = agent.name.clone();
             agent_list = agent_list.child(
                 div()
                     .id(gpui::SharedString::from(format!("agent-opt-{aid}")))
@@ -405,6 +407,13 @@ impl OmafeedsApp {
                     .bg(if is_sel { t_a.accent_soft } else { t_a.bg_dark })
                     .opacity(if avail { 1.0 } else { 0.55 })
                     .on_click(cx.listener(move |this, _, _, cx| {
+                        if !avail {
+                            this.error_message = Some(format!(
+                                "{agent_name_err} is not installed on PATH — pick an installed agent"
+                            ));
+                            cx.notify();
+                            return;
+                        }
                         this.settings.preferred_agent = aid.clone();
                         let _ = this.settings.save();
                         cx.notify();
@@ -845,6 +854,110 @@ impl OmafeedsApp {
                                 cx.notify();
                             }))
                             .child(if self.settings.auto_fetch_full_articles {
+                                "On"
+                            } else {
+                                "Off"
+                            }),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .text_color(t.fg_bright)
+                                    .child("Reader Column Width"),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(t.fg_muted)
+                                    .child("Maximum editorial measure for article text."),
+                            ),
+                    )
+                    .child({
+                        let mut width_row = div().flex().gap_1p5();
+                        for (w_px, label) in [(660.0f32, "Compact"), (760.0, "Editorial"), (880.0, "Wide"), (1020.0, "Full")] {
+                            let active = (self.settings.reader_max_width - w_px).abs() < 30.0;
+                            let t_w = t.clone();
+                            width_row = width_row.child(
+                                div()
+                                    .id(gpui::SharedString::from(format!("reader-width-{label}")))
+                                    .cursor_pointer()
+                                    .px_2p5()
+                                    .py_1()
+                                    .rounded(t_w.small_radius())
+                                    .bg(if active { t_w.accent } else { t_w.bg_elevated })
+                                    .text_xs()
+                                    .text_color(if active { t_w.accent_fg } else { t_w.fg })
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.settings.reader_max_width = w_px;
+                                        let _ = this.settings.save();
+                                        cx.notify();
+                                    }))
+                                    .child(label),
+                            );
+                        }
+                        width_row
+                    }),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .text_color(t.fg_bright)
+                                    .child("Default to Unread Only"),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(t.fg_muted)
+                                    .child("Filter feed views to unread items when Omafeeds launches."),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .id("toggle-unread-only-default")
+                            .cursor_pointer()
+                            .px_3()
+                            .py_1()
+                            .rounded(t.small_radius())
+                            .bg(if self.settings.unread_only_default {
+                                t.accent
+                            } else {
+                                t.bg_elevated
+                            })
+                            .text_xs()
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .text_color(if self.settings.unread_only_default {
+                                t.accent_fg
+                            } else {
+                                t.fg_muted
+                            })
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.settings.unread_only_default =
+                                    !this.settings.unread_only_default;
+                                let _ = this.settings.save();
+                                cx.notify();
+                            }))
+                            .child(if self.settings.unread_only_default {
                                 "On"
                             } else {
                                 "Off"
@@ -1493,7 +1606,9 @@ impl OmafeedsApp {
         div()
             .id("shortcuts-dialog")
             .on_click(|_, _, cx| cx.stop_propagation())
-            .w(px(460.0))
+            .w_full()
+            .max_w(px(500.0))
+            .max_h_full()
             .p_6()
             .rounded(t.radius())
             .bg(t.modal_bg())
@@ -1533,6 +1648,14 @@ impl OmafeedsApp {
                             .child("✕"),
                     ),
             )
-            .child(list)
+            .child(
+                div()
+                    .id("shortcuts-scroll")
+                    .flex_1()
+                    .min_h(px(0.0))
+                    .overflow_y_scroll()
+                    .pr_1()
+                    .child(list),
+            )
     }
 }

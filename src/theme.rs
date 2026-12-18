@@ -655,55 +655,14 @@ fn detect_system_font(pattern: &str, fallback: &str) -> String {
 }
 
 /// Starts event-driven watchers for Omarchy theme files and Hyprland's `configreloaded` socket.
-/// Sends a fresh `OmarchyTheme` on `tx` whenever the desktop theme or rounding changes.
+/// Sends a fresh `OmarchyTheme` on `tx` whenever the desktop theme, transparency, or rounding changes.
 pub fn spawn_theme_watcher(tx: mpsc::Sender<OmarchyTheme>) {
-    // 1. Filesystem watcher on Omarchy theme & shell config directories.
-    let tx_fs = tx.clone();
-    thread::Builder::new()
-        .name("omarchy-theme-watch".into())
-        .spawn(move || {
-            let (ev_tx, ev_rx) = mpsc::channel();
-            let Ok(mut watcher) = RecommendedWatcher::new(
-                move |res: notify::Result<notify::Event>| {
-                    if let Ok(ev) = res
-                        && matches!(
-                            ev.kind,
-                            EventKind::Modify(_) | EventKind::Create(_) | EventKind::Remove(_)
-                        )
-                    {
-                        let _ = ev_tx.send(());
-                    }
-                },
-                notify::Config::default(),
-            ) else {
-                return;
-            };
+    // Coalesce both filesystem and Hyprland socket reload events through one debounced channel
+    // so switching an Omarchy theme only runs `OmarchyTheme::load_live()` once.
+    let (signal_tx, signal_rx) = mpsc::channel::<()>();
 
-            let watch_targets = [
-                nearest_existing_ancestor(&OmarchyTheme::colors_toml_path()),
-                nearest_existing_ancestor(&OmarchyTheme::theme_name_path()),
-                nearest_existing_ancestor(&OmarchyTheme::shell_toml_path()),
-                existing_dir_or_ancestor(&OmarchyTheme::hypr_toggles_dir()),
-                existing_dir_or_ancestor(&OmarchyTheme::hypr_config_dir()),
-            ];
-            let mut watched: Vec<PathBuf> = Vec::new();
-            for target in watch_targets.into_iter().flatten() {
-                if !watched.contains(&target) {
-                    let _ = watcher.watch(&target, RecursiveMode::NonRecursive);
-                    watched.push(target);
-                }
-            }
-
-            while ev_rx.recv().is_ok() {
-                // Coalesce burst of symlink/file replacement and Hyprland reload events.
-                thread::sleep(Duration::from_millis(120));
-                while ev_rx.try_recv().is_ok() {}
-                let _ = tx_fs.send(OmarchyTheme::load_live());
-            }
-        })
-        .ok();
-
-    // 2. Hyprland event socket watcher for live `decoration:rounding` updates.
+    // 1. Hyprland event socket watcher for live `decoration:rounding` / config reload updates.
+    let signal_hypr = signal_tx.clone();
     thread::Builder::new()
         .name("hyprland-event-watch".into())
         .spawn(move || {
@@ -715,8 +674,9 @@ pub fn spawn_theme_watcher(tx: mpsc::Sender<OmarchyTheme>) {
                     Ok(stream) => {
                         let reader = BufReader::new(stream);
                         for line in reader.lines().map_while(Result::ok) {
-                            if line.starts_with("configreloaded>>") {
-                                let _ = tx.send(OmarchyTheme::load_live());
+                            if line.starts_with("configreloaded>>") && signal_hypr.send(()).is_err()
+                            {
+                                return;
                             }
                         }
                     }
@@ -725,6 +685,67 @@ pub fn spawn_theme_watcher(tx: mpsc::Sender<OmarchyTheme>) {
                     }
                 }
             }
+        })
+        .ok();
+
+    // 2. Filesystem watcher + debouncer in one thread (drops watcher cleanly when `tx` closes).
+    let signal_fs = signal_tx;
+    thread::Builder::new()
+        .name("omarchy-theme-watch".into())
+        .spawn(move || {
+            let watcher = RecommendedWatcher::new(
+                move |res: notify::Result<notify::Event>| {
+                    if let Ok(ev) = res
+                        && matches!(
+                            ev.kind,
+                            EventKind::Modify(_) | EventKind::Create(_) | EventKind::Remove(_)
+                        )
+                    {
+                        let _ = signal_fs.send(());
+                    }
+                },
+                notify::Config::default(),
+            )
+            .ok()
+            .map(|mut w| {
+                // Watch the parent directory of the `theme` symlink (not just the resolved target)
+                // plus recursive toggles so symlink swaps and newly created toggles are always seen.
+                let state_current = dirs::state_dir()
+                    .or_else(|| dirs::home_dir().map(|h| h.join(".local/state")))
+                    .map(|d| d.join("omarchy/current"));
+                let config_current = dirs::config_dir().map(|d| d.join("omarchy/current"));
+
+                let non_recursive_targets = [
+                    state_current.as_deref().and_then(existing_dir_or_ancestor),
+                    config_current.as_deref().and_then(existing_dir_or_ancestor),
+                    nearest_existing_ancestor(&OmarchyTheme::colors_toml_path()),
+                    nearest_existing_ancestor(&OmarchyTheme::theme_name_path()),
+                    nearest_existing_ancestor(&OmarchyTheme::shell_toml_path()),
+                    existing_dir_or_ancestor(&OmarchyTheme::hypr_config_dir()),
+                ];
+                let mut watched: Vec<PathBuf> = Vec::new();
+                for target in non_recursive_targets.into_iter().flatten() {
+                    if !watched.contains(&target) {
+                        let _ = w.watch(&target, RecursiveMode::NonRecursive);
+                        watched.push(target);
+                    }
+                }
+                if let Some(toggles_dir) =
+                    existing_dir_or_ancestor(&OmarchyTheme::hypr_toggles_dir())
+                {
+                    let _ = w.watch(&toggles_dir, RecursiveMode::Recursive);
+                }
+                w
+            });
+
+            while signal_rx.recv().is_ok() {
+                thread::sleep(Duration::from_millis(140));
+                while signal_rx.try_recv().is_ok() {}
+                if tx.send(OmarchyTheme::load_live()).is_err() {
+                    break;
+                }
+            }
+            drop(watcher);
         })
         .ok();
 }

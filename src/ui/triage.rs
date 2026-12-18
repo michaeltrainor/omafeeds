@@ -170,6 +170,10 @@ impl OmafeedsApp {
                     })
                     .child(
                         div()
+                            .id("triage-card-body-scroll")
+                            .flex_1()
+                            .min_h(px(0.0))
+                            .overflow_y_scroll()
                             .flex()
                             .flex_col()
                             .gap_3()
@@ -243,6 +247,21 @@ impl OmafeedsApp {
                                     .text_color(t.fg_bright)
                                     .child(article.title.clone()),
                             )
+                            .when_some(self.ai_busy.clone(), |el, msg| {
+                                el.child(
+                                    div()
+                                        .px_3()
+                                        .py_2()
+                                        .rounded(t.small_radius())
+                                        .bg(t.magenta.opacity(0.14))
+                                        .border_1()
+                                        .border_color(t.magenta.opacity(0.35))
+                                        .text_xs()
+                                        .font_weight(gpui::FontWeight::MEDIUM)
+                                        .text_color(t.magenta)
+                                        .child(format!("✦ {msg}")),
+                                )
+                            })
                             .when_some(article.ai_summary.clone(), |el, summary| {
                                 el.child(
                                     div()

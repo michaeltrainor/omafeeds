@@ -4,7 +4,7 @@ use crate::feeds::parse_content_blocks_cached;
 use crate::images::peek_cached_cover_accent_hex;
 use crate::models::{AiActionKind, Article, ContentBlock, NavTarget, PresentationMode};
 use crate::signals::matched_watchlist_topics;
-use crate::ui::app::{ActiveModal, OmafeedsApp, SettingsTab};
+use crate::ui::app::{OmafeedsApp, SettingsTab};
 use crate::ui::category_mark::{category_color, category_mark};
 use crate::ui::site_mark::render_header_logo;
 use crate::ui::layout::{LayoutMetrics, balanced_grid};
@@ -289,9 +289,7 @@ impl OmafeedsApp {
                                 .text_color(t.red)
                                 .hover(|s| s.opacity(0.85))
                                 .on_click(cx.listener(|this, _, _, cx| {
-                                    this.settings_tab = SettingsTab::Feeds;
-                                    this.active_modal = Some(ActiveModal::Settings);
-                                    cx.notify();
+                                    this.open_settings_modal(Some(SettingsTab::Feeds), cx);
                                 }))
                                 .child(format!("⊘ {count} muted")),
                         )

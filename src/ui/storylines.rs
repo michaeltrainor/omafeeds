@@ -160,13 +160,10 @@ impl OmafeedsApp {
                             "Updated {count} Living Storylines via {agent_id}"
                         ));
                         app.error_message = None;
-                        app.reload_storylines(cx);
-                        if app.selected_storyline_id.is_none()
-                            && let Some(fid) = first_id
-                        {
+                        if let Some(fid) = first_id {
                             app.selected_storyline_id = Some(fid);
-                            cx.notify();
                         }
+                        app.reload_storylines(cx);
                     }
                     Err(err) => {
                         app.error_message = Some(format!("Storylines update failed: {err}"));
@@ -940,7 +937,11 @@ impl OmafeedsApp {
                                         .text_xs()
                                         .font_weight(gpui::FontWeight::BOLD)
                                         .text_color(t.accent)
-                                        .child("✦ WHAT CHANGED SINCE LAST WEEK"),
+                                        .child(match self.storylines_window_days {
+                                            7 => "✦ WHAT CHANGED OVER THE PAST 7 DAYS",
+                                            30 => "✦ WHAT CHANGED OVER THE PAST 30 DAYS",
+                                            _ => "✦ WHAT CHANGED OVER THE PAST 14 DAYS",
+                                        }),
                                 )
                                 .when(!storyline.agent_name.is_empty(), |d| {
                                     d.child(
