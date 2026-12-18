@@ -252,6 +252,77 @@ pub fn run_research_prompt_with_schema(
 const GROK_BLOCKED_TOOLS: &str = "run_terminal_cmd,web_search,web_fetch,write,search_replace,CallMcpTool,GenerateImage,GenerateVideo,Shell,StrReplace,Delete,Execute,Agent";
 const GROK_RESEARCH_BLOCKED_TOOLS: &str = "run_terminal_cmd,write,search_replace,CallMcpTool,GenerateImage,GenerateVideo,Shell,StrReplace,Delete,Execute,Agent";
 
+/// Whether the given Omarchy CLI agent supports live web search during research passes.
+pub fn agent_supports_web_search(agent_id: &str) -> bool {
+    !matches!(agent_id, "pi" | "ollama")
+}
+
+fn run_command_with_timeout(
+    mut cmd: Command,
+    timeout: std::time::Duration,
+    agent_id: &str,
+    bin: &str,
+) -> Result<std::process::Output> {
+    use std::io::Read as _;
+    use std::time::{Duration, Instant};
+
+    cmd.stdout(std::process::Stdio::piped());
+    cmd.stderr(std::process::Stdio::piped());
+    let mut child = cmd
+        .spawn()
+        .with_context(|| format!("launching Omarchy agent '{agent_id}' ({bin})"))?;
+
+    let mut stdout_pipe = child.stdout.take();
+    let mut stderr_pipe = child.stderr.take();
+    let stdout_handle = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(ref mut pipe) = stdout_pipe {
+            let _ = pipe.read_to_end(&mut buf);
+        }
+        buf
+    });
+    let stderr_handle = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(ref mut pipe) = stderr_pipe {
+            let _ = pipe.read_to_end(&mut buf);
+        }
+        buf
+    });
+
+    let start = Instant::now();
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) => {
+                if start.elapsed() >= timeout {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    let _ = stdout_handle.join();
+                    let _ = stderr_handle.join();
+                    return Err(anyhow!(
+                        "Agent '{agent_id}' timed out after {}s",
+                        timeout.as_secs()
+                    ));
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            Err(err) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(anyhow!("waiting for Omarchy agent '{agent_id}': {err}"));
+            }
+        }
+    };
+
+    let stdout = stdout_handle.join().unwrap_or_default();
+    let stderr = stderr_handle.join().unwrap_or_default();
+    Ok(std::process::Output {
+        status,
+        stdout,
+        stderr,
+    })
+}
+
 fn write_agent_prompt_file(prompt: &str) -> Result<PathBuf> {
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -404,21 +475,25 @@ fn invoke_agent_binary(
     // Run in a temporary directory so coding agents never scan or modify the user's repo.
     cmd.current_dir(std::env::temp_dir());
     cmd.stdin(std::process::Stdio::null());
-    let output = cmd.output();
+    let timeout = std::time::Duration::from_secs(if allow_web { 210 } else { 120 });
+    let output = run_command_with_timeout(cmd, timeout, agent_id, bin);
     if let Some(path) = prompt_file.as_ref() {
         let _ = std::fs::remove_file(path);
     }
-    let output = output
-        .with_context(|| format!("launching Omarchy agent '{agent_id}' ({bin})"))?;
+    let output = output?;
 
     let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
     let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
 
-    if !output.status.success() && stdout.is_empty() {
-        return Err(anyhow!(
-            "Agent '{agent_id}' exited with {}: {}",
-            output.status,
+    if !output.status.success() {
+        let detail = if !stderr.is_empty() {
             agent_error_summary(&stderr)
+        } else {
+            agent_error_summary(&stdout)
+        };
+        return Err(anyhow!(
+            "Agent '{agent_id}' exited with {}: {detail}",
+            output.status
         ));
     }
 
@@ -555,15 +630,46 @@ struct RawBriefStory {
     duplicate_article_ids: Vec<i64>,
 }
 
+/// Selects up to `limit` articles while preventing any single high-volume feed
+/// from monopolizing the Daily Brief prompt budget.
+pub fn select_diverse_brief_sample(articles: &[Article], limit: usize) -> Vec<Article> {
+    if articles.len() <= limit {
+        return articles.to_vec();
+    }
+    let per_feed_cap = (limit / 10).clamp(3, 6);
+    let mut feed_counts: HashMap<i64, usize> = HashMap::new();
+    let mut picked = Vec::with_capacity(limit);
+    let mut overflow = Vec::new();
+    for a in articles {
+        let count = feed_counts.entry(a.feed_id).or_insert(0);
+        if *count < per_feed_cap {
+            *count += 1;
+            picked.push(a.clone());
+            if picked.len() >= limit {
+                return picked;
+            }
+        } else {
+            overflow.push(a);
+        }
+    }
+    for a in overflow {
+        if picked.len() >= limit {
+            break;
+        }
+        picked.push(a.clone());
+    }
+    picked
+}
+
 /// Builds the editor prompt for a Daily Brief scoped to `scope` and `window`.
 pub fn build_daily_brief_prompt(
     articles: &[Article],
     scope: &BriefScope,
     window: BriefWindow,
 ) -> String {
-    let sample: &[Article] = &articles[..articles.len().min(window.sample_limit())];
+    let sample = select_diverse_brief_sample(articles, window.sample_limit());
     let mut items_text = String::new();
-    for a in sample {
+    for a in &sample {
         items_text.push_str(&format!(
             "[id={}] [{} | {} | {}] {} — {}\n",
             a.id,
@@ -571,7 +677,7 @@ pub fn build_daily_brief_prompt(
             a.feed_category,
             a.relative_time(),
             a.title,
-            a.excerpt(160)
+            a.excerpt(260)
         ));
     }
 
@@ -639,13 +745,13 @@ pub fn run_scoped_daily_digest(
         return Err(anyhow!("No articles available to build a digest."));
     }
 
-    let sample: &[Article] = &articles[..articles.len().min(window.sample_limit())];
-    let prompt = build_daily_brief_prompt(sample, scope, window);
+    let sample = select_diverse_brief_sample(articles, window.sample_limit());
+    let prompt = build_daily_brief_prompt(&sample, scope, window);
 
     let (agent_id, raw) =
         run_agent_prompt_with_schema(settings, &prompt, Some(DAILY_BRIEF_JSON_SCHEMA))?;
 
-    match parse_daily_brief_json_with_meta(&raw, sample, scope.clone(), window) {
+    match parse_daily_brief_json_with_meta(&raw, &sample, scope.clone(), window) {
         Ok(edition) => {
             let serialized = serde_json::to_string_pretty(&edition)
                 .context("serializing structured daily brief")?;
@@ -906,8 +1012,9 @@ pub fn run_coverage_comparison(
     let sample: &[Article] = &articles[..articles.len().min(8)];
     let mut sources_text = String::new();
     for (idx, a) in sample.iter().enumerate() {
-        let raw_body = if !a.content_text.trim().is_empty() {
-            a.content_text.trim()
+        let effective = a.effective_content_text();
+        let raw_body = if !effective.trim().is_empty() {
+            effective.trim()
         } else {
             a.summary.trim()
         };

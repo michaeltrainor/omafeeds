@@ -115,6 +115,12 @@ impl Storage {
             CREATE INDEX IF NOT EXISTS idx_articles_feed_id ON articles(feed_id);
             CREATE INDEX IF NOT EXISTS idx_articles_published ON articles(published_at DESC);
             CREATE INDEX IF NOT EXISTS idx_articles_flags ON articles(is_read, is_starred, is_read_later);
+            CREATE INDEX IF NOT EXISTS idx_articles_feed_read ON articles(feed_id, is_read);
+            CREATE INDEX IF NOT EXISTS idx_articles_read_published ON articles(is_read, published_at DESC);
+            CREATE INDEX IF NOT EXISTS idx_articles_read_fetched ON articles(is_read, fetched_at);
+            CREATE INDEX IF NOT EXISTS idx_articles_starred_pub ON articles(is_starred, published_at DESC);
+            CREATE INDEX IF NOT EXISTS idx_articles_later_pub ON articles(is_read_later, published_at DESC);
+            CREATE INDEX IF NOT EXISTS idx_feeds_category ON feeds(category);
 
             CREATE TABLE IF NOT EXISTS catalog_feeds (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -1177,7 +1183,7 @@ impl Storage {
                 a.full_content_html, a.full_content_text, a.full_image_url, a.full_fetched_at
              FROM articles a
              JOIN feeds f ON f.id = a.feed_id
-             WHERE datetime(a.published_at) >= datetime(?)",
+             WHERE a.published_at >= ?",
         );
 
         let mut dyn_params: Vec<rusqlite::types::Value> =
@@ -2073,7 +2079,10 @@ impl Storage {
     }
 
     pub fn save_cross_feed_sense(&self, sense: &CrossFeedSense) -> Result<()> {
-        let tx = self.conn.unchecked_transaction()?;
+        let tx = rusqlite::Transaction::new_unchecked(
+            &self.conn,
+            rusqlite::TransactionBehavior::Immediate,
+        )?;
         tx.execute(
             "DELETE FROM story_bridges WHERE cache_key = ?1",
             params![sense.cache_key],

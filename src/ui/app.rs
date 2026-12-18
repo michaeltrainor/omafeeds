@@ -791,6 +791,11 @@ impl OmafeedsApp {
         app.start_theme_watcher(cx);
         app.start_ipc_listener(window, cx);
         app.start_auto_refresh_loop(cx);
+        cx.background_executor()
+            .spawn(async {
+                let _ = crate::images::prune_image_cache_if_needed(250 * 1024 * 1024);
+            })
+            .detach();
 
         if let Some(article_id) = opts.initial_article_id {
             app.open_article_deep_link(article_id, window, cx);

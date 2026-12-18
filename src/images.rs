@@ -30,8 +30,90 @@ pub fn cached_path_for(url: &str) -> Option<PathBuf> {
     None
 }
 
+fn image_http_client() -> Option<reqwest::blocking::Client> {
+    static CLIENT: OnceLock<Option<reqwest::blocking::Client>> = OnceLock::new();
+    CLIENT
+        .get_or_init(|| {
+            reqwest::blocking::Client::builder()
+                .timeout(Duration::from_secs(10))
+                .connect_timeout(Duration::from_secs(5))
+                .redirect(crate::feeds::safe_redirect_policy(5))
+                .user_agent("Omafeeds/0.1 (+https://omarchy.org)")
+                .build()
+                .ok()
+        })
+        .clone()
+}
+
+fn looks_like_image_bytes(bytes: &[u8], ext: &str) -> bool {
+    if bytes.len() < 4 {
+        return false;
+    }
+    // PNG, JPEG, GIF, WebP, ICO, BMP, AVIF/HEIF
+    let is_raster = bytes.starts_with(b"\x89PNG")
+        || bytes.starts_with(&[0xFF, 0xD8, 0xFF])
+        || bytes.starts_with(b"GIF8")
+        || (bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP")
+        || bytes.starts_with(&[0x00, 0x00, 0x01, 0x00])
+        || bytes.starts_with(b"BM")
+        || (bytes.len() >= 12 && &bytes[4..8] == b"ftyp");
+    if is_raster {
+        return true;
+    }
+    if ext == "svg" {
+        let head = String::from_utf8_lossy(&bytes[..bytes.len().min(512)]).to_ascii_lowercase();
+        return head.contains("<svg");
+    }
+    false
+}
+
+/// Prunes the oldest cached images if `~/.cache/omafeeds/images` exceeds `max_bytes`.
+pub fn prune_image_cache_if_needed(max_bytes: u64) -> usize {
+    let dir = cache_dir();
+    let Ok(entries) = fs::read_dir(&dir) else {
+        return 0;
+    };
+    let mut files: Vec<(PathBuf, u64, std::time::SystemTime)> = Vec::new();
+    let mut total: u64 = 0;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Ok(meta) = entry.metadata() else {
+            continue;
+        };
+        if !meta.is_file() {
+            continue;
+        }
+        let size = meta.len();
+        let modified = meta
+            .modified()
+            .unwrap_or(std::time::SystemTime::UNIX_EPOCH);
+        total = total.saturating_add(size);
+        files.push((path, size, modified));
+    }
+    if total <= max_bytes {
+        return 0;
+    }
+    // Evict oldest files first until cache is back under 80% of budget.
+    let target = (max_bytes * 4) / 5;
+    files.sort_by_key(|(_, _, mtime)| *mtime);
+    let mut removed = 0usize;
+    for (path, size, _) in files {
+        if total <= target {
+            break;
+        }
+        if fs::remove_file(&path).is_ok() {
+            total = total.saturating_sub(size);
+            removed += 1;
+        }
+    }
+    removed
+}
+
 pub fn fetch_image_cached(url: &str) -> Option<PathBuf> {
-    if !url.starts_with("http://") && !url.starts_with("https://") {
+    use std::io::Read as _;
+
+    let parsed = url::Url::parse(url.trim()).ok()?;
+    if !crate::feeds::is_safe_public_url(&parsed) {
         return None;
     }
     if let Some(existing) = cached_path_for(url) {
@@ -41,13 +123,8 @@ pub fn fetch_image_cached(url: &str) -> Option<PathBuf> {
     let dir = cache_dir();
     fs::create_dir_all(&dir).ok()?;
 
-    let client = reqwest::blocking::Client::builder()
-        .timeout(Duration::from_secs(10))
-        .user_agent("Omafeeds/0.1 (+https://omarchy.org)")
-        .build()
-        .ok()?;
-
-    let resp = client.get(url).send().ok()?;
+    let client = image_http_client()?;
+    let mut resp = client.get(url).send().ok()?;
     if !resp.status().is_success() {
         return None;
     }
@@ -98,14 +175,28 @@ pub fn fetch_image_cached(url: &str) -> Option<PathBuf> {
         return None;
     };
 
-    let bytes = resp.bytes().ok()?;
-    if bytes.is_empty() || bytes.len() > MAX_IMAGE_BYTES {
+    if let Some(len) = resp.content_length()
+        && len as usize > MAX_IMAGE_BYTES
+    {
+        return None;
+    }
+
+    let mut bytes = Vec::new();
+    (&mut resp)
+        .take(MAX_IMAGE_BYTES as u64 + 1)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    if bytes.is_empty() || bytes.len() > MAX_IMAGE_BYTES || !looks_like_image_bytes(&bytes, ext) {
         return None;
     }
 
     let hash = url_hash(url);
     let final_path = dir.join(format!("{hash}.{ext}"));
-    let tmp_path = dir.join(format!("{hash}.{ext}.tmp"));
+    let nonce = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let tmp_path = dir.join(format!(".{hash}.{}.{nonce}.tmp", std::process::id()));
     fs::write(&tmp_path, &bytes).ok()?;
     fs::rename(&tmp_path, &final_path).ok()?;
     Some(final_path)

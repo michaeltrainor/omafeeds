@@ -200,6 +200,8 @@ impl Storage {
 
             CREATE INDEX IF NOT EXISTS idx_storyline_articles_storyline
                 ON storyline_articles(storyline_id, added_at ASC);
+            CREATE INDEX IF NOT EXISTS idx_storyline_articles_aid
+                ON storyline_articles(article_id);
             ",
         )?;
         Ok(())
@@ -296,8 +298,76 @@ impl Storage {
     }
 
     pub fn get_storyline(&self, storyline_id: i64) -> Result<Option<Storyline>> {
-        let all = self.list_storylines()?;
-        Ok(all.into_iter().find(|s| s.id == storyline_id))
+        let storyline = self
+            .conn
+            .query_row(
+                "SELECT id, slug, title, topic_summary, delta_summary, is_pinned,
+                        first_seen_at, last_updated_at, agent_name
+                 FROM storylines WHERE id = ?1",
+                params![storyline_id],
+                |row| {
+                    let first_raw: String = row.get(6)?;
+                    let last_raw: String = row.get(7)?;
+                    let first_seen_at = DateTime::parse_from_rfc3339(&first_raw)
+                        .map(|d| d.with_timezone(&Utc))
+                        .unwrap_or_else(|_| Utc::now());
+                    let last_updated_at = DateTime::parse_from_rfc3339(&last_raw)
+                        .map(|d| d.with_timezone(&Utc))
+                        .unwrap_or_else(|_| Utc::now());
+                    Ok(Storyline {
+                        id: row.get(0)?,
+                        slug: row.get(1)?,
+                        title: row.get(2)?,
+                        topic_summary: row.get(3)?,
+                        delta_summary: row.get(4)?,
+                        is_pinned: row.get::<_, i64>(5)? != 0,
+                        first_seen_at,
+                        last_updated_at,
+                        agent_name: row.get(8)?,
+                        articles: Vec::new(),
+                    })
+                },
+            )
+            .optional()?;
+        let Some(mut s) = storyline else {
+            return Ok(None);
+        };
+        let mut art_stmt = self.conn.prepare(
+            "SELECT sa.storyline_id, sa.article_id, f.title, a.title, a.url,
+                    a.published_at, a.is_read, sa.stage, sa.milestone_note, sa.added_at
+             FROM storyline_articles sa
+             JOIN articles a ON a.id = sa.article_id
+             JOIN feeds f ON f.id = a.feed_id
+             WHERE sa.storyline_id = ?1
+             ORDER BY a.published_at ASC, a.id ASC",
+        )?;
+        let rows = art_stmt.query_map(params![storyline_id], |row| {
+            let pub_raw: String = row.get(5)?;
+            let added_raw: String = row.get(9)?;
+            let stage_raw: String = row.get(7)?;
+            let published_at = DateTime::parse_from_rfc3339(&pub_raw)
+                .map(|d| d.with_timezone(&Utc))
+                .unwrap_or_else(|_| Utc::now());
+            let added_at = DateTime::parse_from_rfc3339(&added_raw)
+                .map(|d| d.with_timezone(&Utc))
+                .unwrap_or_else(|_| Utc::now());
+            Ok(StorylineArticle {
+                storyline_id: row.get(0)?,
+                article_id: row.get(1)?,
+                feed_title: row.get(2)?,
+                title: row.get(3)?,
+                url: row.get(4)?,
+                published_at,
+                is_read: row.get::<_, i64>(6)? != 0,
+                stage: StorylineStage::from_db_str(&stage_raw),
+                milestone_note: row.get(8)?,
+                added_at,
+            })
+        })?;
+        for r in rows {
+            s.articles.push(r?);
+        }
+        Ok(Some(s))
     }
 
     pub fn set_storyline_pinned(&self, storyline_id: i64, pinned: bool) -> Result<bool> {
@@ -438,18 +508,38 @@ impl Storage {
             });
 
             let storyline_id = if let Some(id) = existing_id {
+                let mut added_new_link = false;
+                for link in &update.articles {
+                    let already: i64 = tx.query_row(
+                        "SELECT COUNT(*) FROM storyline_articles WHERE storyline_id = ?1 AND article_id = ?2",
+                        params![id, link.article_id],
+                        |r| r.get(0),
+                    )?;
+                    if already == 0 {
+                        let exists: i64 = tx.query_row(
+                            "SELECT COUNT(*) FROM articles WHERE id = ?1",
+                            params![link.article_id],
+                            |r| r.get(0),
+                        )?;
+                        if exists > 0 {
+                            added_new_link = true;
+                            break;
+                        }
+                    }
+                }
                 tx.execute(
                     "UPDATE storylines SET
                         title = ?1,
                         topic_summary = CASE WHEN ?2 != '' THEN ?2 ELSE topic_summary END,
                         delta_summary = CASE WHEN ?3 != '' THEN ?3 ELSE delta_summary END,
-                        last_updated_at = ?4,
-                        agent_name = ?5
-                     WHERE id = ?6",
+                        last_updated_at = CASE WHEN ?4 != 0 THEN ?5 ELSE last_updated_at END,
+                        agent_name = ?6
+                     WHERE id = ?7",
                     params![
                         title,
                         update.topic_summary.trim(),
                         update.delta_summary.trim(),
+                        i64::from(added_new_link || !update.delta_summary.trim().is_empty()),
                         now,
                         agent_name,
                         id

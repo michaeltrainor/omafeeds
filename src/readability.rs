@@ -82,22 +82,36 @@ const POSITIVE_PATTERNS: &[&str] = &[
     "content-body",
 ];
 
+fn readability_http_client() -> Result<reqwest::blocking::Client> {
+    static CLIENT: std::sync::OnceLock<Result<reqwest::blocking::Client, String>> =
+        std::sync::OnceLock::new();
+    CLIENT
+        .get_or_init(|| {
+            reqwest::blocking::Client::builder()
+                .timeout(Duration::from_secs(15))
+                .connect_timeout(Duration::from_secs(8))
+                .redirect(crate::feeds::safe_redirect_policy(6))
+                .user_agent("Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Omafeeds/0.1 Chrome/126.0 Safari/537.36")
+                .build()
+                .map_err(|e| format!("creating HTTP client for full-article fetch: {e}"))
+        })
+        .clone()
+        .map_err(|e| anyhow!(e))
+}
+
 /// Fetches a web page over HTTP(S) and extracts its readable main article content.
 pub fn fetch_full_article(url: &str) -> Result<ExtractedArticle> {
+    use std::io::Read as _;
+
     let trimmed = url.trim();
-    if !trimmed.starts_with("http://") && !trimmed.starts_with("https://") {
-        return Err(anyhow!("Article URL must start with http:// or https://"));
+    let parsed = Url::parse(trimmed).map_err(|_| anyhow!("Article URL must start with http:// or https://"))?;
+    if !crate::feeds::is_safe_public_url(&parsed) {
+        return Err(anyhow!("Blocked full-article fetch to private or local address"));
     }
 
-    let client = reqwest::blocking::Client::builder()
-        .timeout(Duration::from_secs(15))
-        .connect_timeout(Duration::from_secs(8))
-        .redirect(reqwest::redirect::Policy::limited(6))
-        .user_agent("Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Omafeeds/0.1 Chrome/126.0 Safari/537.36")
-        .build()
-        .context("creating HTTP client for full-article fetch")?;
+    let client = readability_http_client()?;
 
-    let resp = client
+    let mut resp = client
         .get(trimmed)
         .header(
             reqwest::header::ACCEPT,
@@ -131,8 +145,10 @@ pub fn fetch_full_article(url: &str) -> Result<ExtractedArticle> {
     }
 
     let final_url = resp.url().to_string();
-    let bytes = resp
-        .bytes()
+    let mut bytes = Vec::new();
+    (&mut resp)
+        .take(MAX_HTML_BYTES as u64 + 1)
+        .read_to_end(&mut bytes)
         .with_context(|| format!("reading response body from {final_url}"))?;
     if bytes.len() > MAX_HTML_BYTES {
         return Err(anyhow!("Article page exceeded maximum size limit"));

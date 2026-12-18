@@ -484,6 +484,17 @@ impl OmafeedsApp {
                     .when(disputed > 0, |row| {
                         row.child(stat_pill(format!("✕ {disputed} disputed"), t.red, &t))
                     })
+                    .when(
+                        !d.agent_name.is_empty()
+                            && !crate::agent::agent_supports_web_search(&d.agent_name),
+                        |row| {
+                            row.child(stat_pill(
+                                "Model-only · no live web check".into(),
+                                t.yellow,
+                                &t,
+                            ))
+                        },
+                    )
                     .when(missing > 0, |row| {
                         row.child(stat_pill(format!("⚠ {missing} missing context"), t.orange, &t))
                     })

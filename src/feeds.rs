@@ -56,14 +56,100 @@ fn read_limited_body(resp: reqwest::blocking::Response, what: &str) -> Result<Ve
     Ok(buf)
 }
 
+/// Blocks loopback, RFC1918, link-local, metadata, and local-domain URLs so untrusted
+/// RSS feeds or HTML redirects cannot trigger SSRF requests against local services.
+pub fn is_safe_public_url(url: &Url) -> bool {
+    if !matches!(url.scheme(), "http" | "https") {
+        return false;
+    }
+    let Some(host) = url.host() else {
+        return false;
+    };
+    match host {
+        url::Host::Domain(domain) => {
+            let lower = domain.trim_end_matches('.').to_ascii_lowercase();
+            if lower.is_empty()
+                || lower == "localhost"
+                || lower.ends_with(".localhost")
+                || lower.ends_with(".local")
+                || lower.ends_with(".internal")
+            {
+                return false;
+            }
+            true
+        }
+        url::Host::Ipv4(ip) => {
+            !(ip.is_loopback()
+                || ip.is_private()
+                || ip.is_link_local()
+                || ip.is_broadcast()
+                || ip.is_unspecified()
+                || ip.is_multicast()
+                || (ip.octets()[0] == 100 && (ip.octets()[1] & 0b1100_0000) == 64))
+        }
+        url::Host::Ipv6(ip) => {
+            if let Some(v4) = ip.to_ipv4_mapped() {
+                return !(v4.is_loopback()
+                    || v4.is_private()
+                    || v4.is_link_local()
+                    || v4.is_broadcast()
+                    || v4.is_unspecified());
+            }
+            let seg0 = ip.segments()[0];
+            let is_unique_local = (seg0 & 0xfe00) == 0xfc00;
+            let is_link_local = (seg0 & 0xffc0) == 0xfe80;
+            !(ip.is_loopback()
+                || ip.is_unspecified()
+                || ip.is_multicast()
+                || is_unique_local
+                || is_link_local)
+        }
+    }
+}
+
+pub(crate) fn safe_redirect_policy(max_hops: usize) -> reqwest::redirect::Policy {
+    reqwest::redirect::Policy::custom(move |attempt| {
+        if attempt.previous().len() >= max_hops {
+            attempt.error("too many redirects")
+        } else if !is_safe_public_url(attempt.url()) {
+            attempt.error("blocked redirect to private or local address")
+        } else {
+            attempt.follow()
+        }
+    })
+}
+
 pub fn http_client() -> Result<reqwest::blocking::Client> {
-    reqwest::blocking::Client::builder()
-        .timeout(Duration::from_secs(12))
-        .connect_timeout(Duration::from_secs(6))
-        .redirect(reqwest::redirect::Policy::limited(6))
-        .user_agent("Omafeeds/0.1 (+https://omarchy.org; RSS/Atom Reader)")
-        .build()
-        .context("creating HTTP client")
+    static CLIENT: std::sync::OnceLock<Result<reqwest::blocking::Client, String>> =
+        std::sync::OnceLock::new();
+    CLIENT
+        .get_or_init(|| {
+            reqwest::blocking::Client::builder()
+                .timeout(Duration::from_secs(12))
+                .connect_timeout(Duration::from_secs(6))
+                .redirect(safe_redirect_policy(6))
+                .user_agent("Omafeeds/0.1 (+https://omarchy.org; RSS/Atom Reader)")
+                .build()
+                .map_err(|e| format!("creating HTTP client: {e}"))
+        })
+        .clone()
+        .map_err(|e| anyhow!(e))
+}
+
+fn fast_http_client() -> Option<reqwest::blocking::Client> {
+    static CLIENT: std::sync::OnceLock<Option<reqwest::blocking::Client>> =
+        std::sync::OnceLock::new();
+    CLIENT
+        .get_or_init(|| {
+            reqwest::blocking::Client::builder()
+                .timeout(Duration::from_secs(4))
+                .connect_timeout(Duration::from_secs(3))
+                .redirect(safe_redirect_policy(4))
+                .user_agent("Omafeeds/0.1 (+https://omarchy.org; RSS/Atom Reader)")
+                .build()
+                .ok()
+        })
+        .clone()
 }
 
 /// An HTTP icon the reader can draw. Anything else falls back to the site initial.
@@ -230,21 +316,16 @@ pub fn png_logo_candidates(html: &str, base_url: &str) -> Vec<String> {
         }
         ranked.push((score, url));
     }
-    ranked.sort_by(|a, b| b.0.cmp(&a.0));
+    ranked.sort_by_key(|a| std::cmp::Reverse(a.0));
     ranked.into_iter().map(|(_, url)| url).take(4).collect()
 }
 
 fn fetch_image_bytes(url: &str) -> Option<Vec<u8>> {
-    if !(url.starts_with("http://") || url.starts_with("https://")) {
+    let parsed = Url::parse(url).ok()?;
+    if !is_safe_public_url(&parsed) {
         return None;
     }
-    let client = reqwest::blocking::Client::builder()
-        .timeout(Duration::from_secs(4))
-        .connect_timeout(Duration::from_secs(3))
-        .redirect(reqwest::redirect::Policy::limited(4))
-        .user_agent("Omafeeds/0.1 (+https://omarchy.org; RSS/Atom Reader)")
-        .build()
-        .ok()?;
+    let client = fast_http_client()?;
     let resp = client.get(url).send().ok()?;
     if !resp.status().is_success() {
         return None;
@@ -267,7 +348,7 @@ fn fetch_image_bytes(url: &str) -> Option<Vec<u8>> {
 
 fn origin_url_for(page_url: &str) -> Option<String> {
     let url = Url::parse(page_url.trim()).ok()?;
-    if !matches!(url.scheme(), "http" | "https") {
+    if !is_safe_public_url(&url) {
         return None;
     }
     let host = url.host_str()?;
@@ -279,13 +360,7 @@ fn origin_url_for(page_url: &str) -> Option<String> {
 
 fn page_html(page_url: &str) -> Option<(String, String)> {
     let origin = origin_url_for(page_url)?;
-    let client = reqwest::blocking::Client::builder()
-        .timeout(Duration::from_secs(4))
-        .connect_timeout(Duration::from_secs(3))
-        .redirect(reqwest::redirect::Policy::limited(4))
-        .user_agent("Omafeeds/0.1 (+https://omarchy.org; RSS/Atom Reader)")
-        .build()
-        .ok()?;
+    let client = fast_http_client()?;
     let resp = client.get(&origin).send().ok()?;
     if !resp.status().is_success() {
         return None;
@@ -372,13 +447,7 @@ pub fn discover_transparent_logos(jobs: Vec<(i64, String, Option<String>)>) -> V
 /// Looks up a raster or SVG site icon from the site's front page. No network when the URL is not http(s).
 pub fn discover_site_icon(page_url: &str) -> Option<String> {
     let origin = origin_url_for(page_url)?;
-    let client = reqwest::blocking::Client::builder()
-        .timeout(Duration::from_secs(4))
-        .connect_timeout(Duration::from_secs(3))
-        .redirect(reqwest::redirect::Policy::limited(4))
-        .user_agent("Omafeeds/0.1 (+https://omarchy.org; RSS/Atom Reader)")
-        .build()
-        .ok()?;
+    let client = fast_http_client()?;
     let resp = client.get(&origin).send().ok()?;
     if !resp.status().is_success() {
         return None;
@@ -452,6 +521,12 @@ pub fn normalize_input_url(raw: &str) -> Result<String> {
 
 pub fn fetch_and_parse_feed(url: &str) -> Result<FetchedFeed> {
     let normalized = normalize_input_url(url)?;
+    let parsed = Url::parse(&normalized).with_context(|| format!("invalid URL: {normalized}"))?;
+    if !is_safe_public_url(&parsed) {
+        return Err(anyhow!(
+            "Blocked fetch to private or local address: {normalized}"
+        ));
+    }
     let client = http_client()?;
     let resp = client
         .get(&normalized)
