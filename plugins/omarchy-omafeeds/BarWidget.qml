@@ -39,6 +39,7 @@ Panel {
   readonly property var storyRepeaterItem: panel.loadedContent ? panel.loadedContent.storyRepeater : null
 
   function applyRawStatus(raw) {
+    var prevUpdatedAt = root.updatedAtIso
     var parsed = Model.parseStatusJson(raw)
     root.unreadCount = parsed.unreadCount
     root.breakingCount = parsed.breakingCount
@@ -48,6 +49,9 @@ Panel {
     root.highlightBreaking = parsed.display.highlightBreaking
     root.showSummaries = parsed.display.showSummaries
     root.stories = parsed.stories
+    if (parsed.updatedAt !== "" && parsed.updatedAt !== prevUpdatedAt) {
+      root.syncError = ""
+    }
     if (root.selectedIndex >= root.stories.length) {
       root.selectedIndex = Math.max(0, root.stories.length - 1)
     }
@@ -203,7 +207,7 @@ Panel {
     anchors.fill: parent
     bar: root.bar
     text: root.barBadgeLabel
-    active: false
+    active: root.effectiveBreaking
     dimmed: false
     tooltipText: root.safeTooltip
 
@@ -230,6 +234,7 @@ Panel {
       id: keyCatcher
       property alias panelFlick: panelFlick
       property alias storyColumn: storyColumn
+      property alias storyRepeater: storyRepeater
       implicitHeight: column.implicitHeight
       anchors.fill: parent
 
@@ -317,7 +322,7 @@ Panel {
 
               Button {
                 iconText: root.syncing ? "\u{F0453}" : "\u{F0450}"
-                tooltipText: root.syncing ? "Syncing feeds…" : strings.t("action.sync")
+                tooltipText: root.syncing ? strings.t("action.syncing") : strings.t("action.sync")
                 foreground: root.syncing ? Commons.Color.accent : Commons.Color.popups.text
                 horizontalPadding: Style.space(8)
                 verticalPadding: Style.space(5)
@@ -458,6 +463,7 @@ Panel {
                         color: root.dimText
                         font.pixelSize: Style.font.caption
                         elide: Text.ElideRight
+                        width: Math.min(implicitWidth, Math.max(Style.space(48), parent.width * 0.35))
                         anchors.verticalCenter: parent.verticalCenter
                       }
                     }
@@ -537,9 +543,12 @@ Panel {
             PlainText {
               id: footerTime
               anchors.left: parent.left
+              anchors.right: fullBriefBtn.left
+              anchors.rightMargin: Style.space(8)
               anchors.verticalCenter: parent.verticalCenter
+              elide: Text.ElideRight
               text: root.syncError.length > 0 ? root.syncError : root.formattedUpdatedTime
-              color: root.syncError.length > 0 ? Commons.Color.accent : root.dimText
+              color: root.syncError.length > 0 ? Commons.Color.urgent : root.dimText
               font.pixelSize: Style.font.caption
             }
 

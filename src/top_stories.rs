@@ -8,8 +8,8 @@ use chrono::{DateTime, Duration, Utc};
 use serde::{Deserialize, Serialize};
 
 use crate::config::UserSettings;
-use crate::models::{DailyBriefEdition, NavTarget, SortOrder, truncate_clean};
-use crate::signals::matches_keyword;
+use crate::models::{BriefScope, DailyBriefEdition, NavTarget, SortOrder, truncate_clean};
+use crate::signals::{is_article_muted, is_brief_story_muted, matches_keyword};
 use crate::storage::Storage;
 
 pub const DEFAULT_TOP_STORIES_LIMIT: usize = 5;
@@ -161,7 +161,7 @@ pub fn default_bar_status_path() -> PathBuf {
 /// Builds a top-stories snapshot (up to `limit` cards, default 5) from the latest
 /// structured Daily Brief edition, falling back to recent unread/latest articles.
 pub fn build_top_stories_snapshot(db: &Storage, limit: usize) -> Result<TopStoriesSnapshot> {
-    build_top_stories_snapshot_with_prefs(db, limit, BarPluginDisplayPrefs::default(), &[])
+    build_top_stories_snapshot_with_prefs(db, limit, BarPluginDisplayPrefs::default(), &[], &[])
 }
 
 /// Builds a top-stories snapshot using the user's configured story count and display preferences.
@@ -175,6 +175,7 @@ pub fn build_top_stories_snapshot_with_settings(
         limit,
         BarPluginDisplayPrefs::from(settings),
         &settings.watchlist_topics,
+        &settings.mute_keywords,
     )
 }
 
@@ -189,6 +190,7 @@ pub fn build_top_stories_snapshot_with_settings_and_limit(
         limit,
         BarPluginDisplayPrefs::from(settings),
         &settings.watchlist_topics,
+        &settings.mute_keywords,
     )
 }
 
@@ -224,35 +226,59 @@ fn build_top_stories_snapshot_with_prefs(
     limit: usize,
     display: BarPluginDisplayPrefs,
     watchlist: &[String],
+    mute_keywords: &[String],
 ) -> Result<TopStoriesSnapshot> {
     let limit = limit.clamp(1, 10);
     let now = Utc::now();
 
-    let attention_unread = db.attention_unread_count().unwrap_or(0);
+    let attention_unread = db
+        .attention_unread_count_filtered(mute_keywords)
+        .unwrap_or(0);
 
-    let latest_digest = db.list_digests(1).unwrap_or_default().into_iter().next();
+    // Prefer the latest global (AllFeeds) structured brief created within 36 hours
+    // so stale or single-category digests don't hijack the top bar.
+    let latest_global_brief = db
+        .list_digests(6)
+        .unwrap_or_default()
+        .into_iter()
+        .find_map(|digest| {
+            let fresh = digest.created_at >= now - Duration::hours(36);
+            let edition = DailyBriefEdition::from_digest_content(&digest.content)?;
+            if fresh && matches!(edition.scope, BriefScope::AllFeeds) {
+                Some((digest.created_at, edition))
+            } else {
+                None
+            }
+        });
+
     let mut brief_generated_at: Option<DateTime<Utc>> = None;
     let mut stories: Vec<TopStoryCard> = Vec::new();
     let mut seen_ids: HashSet<i64> = HashSet::new();
 
-    if let Some(digest) = latest_digest
-        && let Some(edition) = DailyBriefEdition::from_digest_content(&digest.content)
-    {
-        brief_generated_at = Some(digest.created_at);
+    if let Some((created_at, edition)) = latest_global_brief {
+        brief_generated_at = Some(created_at);
         let candidates = edition
             .lead_story
             .into_iter()
-            .chain(edition.top_stories.into_iter())
+            .chain(edition.top_stories)
             .chain(edition.sections.into_iter().flat_map(|s| s.stories));
 
+        let mut unread_cards = Vec::new();
+        let mut read_cards = Vec::new();
+
         for story in candidates {
-            if stories.len() >= limit {
-                break;
-            }
             if story.article_id <= 0 || !seen_ids.insert(story.article_id) {
                 continue;
             }
+            if is_brief_story_muted(&story, mute_keywords) {
+                continue;
+            }
             let db_article = db.get_article_by_id(story.article_id).ok().flatten();
+            if let Some(article) = &db_article
+                && is_article_muted(article, mute_keywords)
+            {
+                continue;
+            }
             let is_unread = db_article.as_ref().is_none_or(|a| !a.is_read);
             let extra_sources = story.also_covered_by.len();
             let merged_count = 1 + extra_sources;
@@ -291,7 +317,7 @@ fn build_top_stories_snapshot_with_prefs(
                 .filter(|label| !label.is_empty())
                 .unwrap_or_else(|| story.published_label.trim().to_string());
 
-            stories.push(TopStoryCard {
+            let card = TopStoryCard {
                 article_id: story.article_id,
                 source_name: truncate_clean(&source_name, 48),
                 headline: truncate_clean(&story.headline, 160),
@@ -301,21 +327,41 @@ fn build_top_stories_snapshot_with_prefs(
                 published_label,
                 is_unread,
                 is_breaking,
-            });
+            };
+            if is_unread {
+                unread_cards.push(card);
+            } else {
+                read_cards.push(card);
+            }
+        }
+
+        for card in unread_cards.into_iter().chain(read_cards) {
+            if stories.len() >= limit {
+                break;
+            }
+            stories.push(card);
         }
     }
 
     // Fill any remaining slots from newest unread articles, then newest overall.
     if stories.len() < limit {
         let mut fallback = db
-            .query_articles(&NavTarget::Unread, true, "", SortOrder::NewestFirst, limit * 2)
+            .query_articles_filtered(
+                &NavTarget::Unread,
+                true,
+                "",
+                mute_keywords,
+                SortOrder::NewestFirst,
+                limit * 2,
+            )
             .unwrap_or_default();
         if fallback.len() < limit {
             let all_recent = db
-                .query_articles(
+                .query_articles_filtered(
                     &NavTarget::AllArticles,
                     false,
                     "",
+                    mute_keywords,
                     SortOrder::NewestFirst,
                     limit * 2,
                 )
@@ -380,7 +426,15 @@ pub fn write_snapshot_atomic(snapshot: &TopStoriesSnapshot, path: &Path) -> Resu
             .with_context(|| format!("creating bar status directory {}", parent.display()))?;
     }
     let body = serde_json::to_string_pretty(snapshot).context("serializing top stories snapshot")?;
-    let tmp_path = path.with_extension("json.tmp");
+    let nonce = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let file_name = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("bar-status.json");
+    let tmp_path = path.with_file_name(format!(".{file_name}.{}.{nonce}.tmp", std::process::id()));
     fs::write(&tmp_path, body)
         .with_context(|| format!("writing temp bar status to {}", tmp_path.display()))?;
     fs::rename(&tmp_path, path)

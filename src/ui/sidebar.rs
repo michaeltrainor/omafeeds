@@ -1,16 +1,60 @@
 use std::collections::BTreeMap;
 
-use gpui::{Context, Focusable, MouseButton, MouseDownEvent, Window, div, prelude::*, px};
+use gpui::{Context, MouseButton, MouseDownEvent, Window, div, prelude::*, px};
 
-use crate::agent::discover_agents;
 use crate::models::{Feed, NavTarget};
+use crate::theme::OmarchyTheme;
 use crate::ui::app::{ActiveModal, OmafeedsApp};
+use crate::ui::category_mark::{category_color, category_mark, category_soft};
 use crate::ui::context_menu::ContextMenuTarget;
+use crate::ui::layout::LayoutMetrics;
+
+/// Compact 7-day cadence sparkline rendered with crisp theme-aware mini-bars.
+fn render_beat_sparkline(
+    counts: &[usize],
+    accent: gpui::Hsla,
+    theme: &OmarchyTheme,
+) -> Option<gpui::AnyElement> {
+    let max_val = counts.iter().copied().max().unwrap_or(0);
+    if max_val == 0 || counts.is_empty() {
+        return None;
+    }
+    let mut row = div()
+        .flex()
+        .items_end()
+        .gap(px(1.5))
+        .h(px(10.0))
+        .flex_shrink_0();
+    for (idx, &count) in counts.iter().enumerate() {
+        let ratio = count as f32 / max_val as f32;
+        let bar_h = if count == 0 {
+            1.5
+        } else {
+            (2.5 + ratio * 7.5).clamp(2.5, 10.0)
+        };
+        let is_latest = idx + 1 == counts.len();
+        let color = if count == 0 {
+            theme.border_subtle.opacity(0.45)
+        } else if is_latest || ratio >= 0.75 {
+            accent
+        } else {
+            accent.opacity(0.5)
+        };
+        row = row.child(
+            div()
+                .w(px(2.0))
+                .h(px(bar_h))
+                .rounded(theme.micro_radius())
+                .bg(color),
+        );
+    }
+    Some(row.into_any_element())
+}
 
 impl OmafeedsApp {
-    pub fn render_sidebar(&self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    pub fn render_sidebar(&self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t = self.theme.clone();
-        let active_agent = self.active_agent_label();
+        let layout = LayoutMetrics::from_window(window, self.focus_mode);
 
         // Group feeds by category in deterministic order.
         let mut categories: BTreeMap<String, Vec<Feed>> = BTreeMap::new();
@@ -114,6 +158,14 @@ impl OmafeedsApp {
         let mut feed_tree = div().flex().flex_col().gap_1();
         for (category, cat_feeds) in categories {
             let cat_unread: usize = cat_feeds.iter().map(|f| f.unread_count).sum();
+            let mut cat_spark = vec![0usize; 7];
+            for f in &cat_feeds {
+                if let Some(series) = self.feed_sparklines.get(&f.id) {
+                    for (slot, val) in cat_spark.iter_mut().zip(series.iter()) {
+                        *slot += *val;
+                    }
+                }
+            }
             let collapsed = self.collapsed_categories.contains(&category);
             let cat_active = self.nav == NavTarget::Category(category.clone());
             let cat_for_toggle = category.clone();
@@ -121,6 +173,9 @@ impl OmafeedsApp {
             let cat_for_brief = category.clone();
             let cat_for_ctx = category.clone();
             let t_cat = t.clone();
+            let cat_color = category_color(&category, &t_cat);
+            let cat_soft = category_soft(&category, &t_cat);
+            let cat_hover = t_cat.surface_hover;
 
             let header = div()
                 .id(gpui::SharedString::from(format!("cat-header-{category}")))
@@ -131,16 +186,12 @@ impl OmafeedsApp {
                 .py_1()
                 .rounded(t_cat.small_radius())
                 .bg(if cat_active {
-                    t_cat.accent_soft
+                    cat_soft
                 } else {
                     gpui::transparent_black()
                 })
-                .hover(|s| {
-                    s.bg(if cat_active {
-                        t_cat.accent_soft
-                    } else {
-                        t_cat.surface_hover
-                    })
+                .hover(move |s| {
+                    s.bg(if cat_active { cat_soft } else { cat_hover })
                 })
                 .on_mouse_down(
                     MouseButton::Right,
@@ -178,6 +229,7 @@ impl OmafeedsApp {
                                 }))
                                 .child(if collapsed { "▸" } else { "▾" }),
                         )
+                        .child(category_mark(&category, &t_cat))
                         .child(
                             div()
                                 .id(gpui::SharedString::from(format!("cat-select-{category}")))
@@ -187,7 +239,7 @@ impl OmafeedsApp {
                                 .text_xs()
                                 .font_weight(gpui::FontWeight::SEMIBOLD)
                                 .text_color(if cat_active {
-                                    t_cat.accent
+                                    cat_color
                                 } else {
                                     t_cat.fg_muted
                                 })
@@ -203,6 +255,10 @@ impl OmafeedsApp {
                         .flex()
                         .items_center()
                         .gap_1()
+                        .when_some(
+                            render_beat_sparkline(&cat_spark, cat_color, &t_cat),
+                            |el, spark| el.child(spark),
+                        )
                         .when(cat_unread > 0, |el| {
                             el.child(
                                 div()
@@ -248,13 +304,8 @@ impl OmafeedsApp {
                     } else {
                         feed.url.clone()
                     };
-                    let initial = feed
-                        .title
-                        .chars()
-                        .next()
-                        .unwrap_or('•')
-                        .to_uppercase()
-                        .to_string();
+                    let show_error_mark = has_err && self.cached_site_icon(feed_id).is_none();
+                    let confirming_delete = self.pending_delete_feed_id == Some(feed_id);
 
                     feed_tree = feed_tree.child(
                         div()
@@ -313,32 +364,46 @@ impl OmafeedsApp {
                                     .gap_2()
                                     .flex_1()
                                     .min_w(px(0.0))
-                                    .child(
+                                    .child(if show_error_mark {
                                         div()
                                             .flex()
                                             .items_center()
                                             .justify_center()
                                             .w(px(18.0))
                                             .h(px(18.0))
+                                            .flex_shrink_0()
                                             .rounded(t_f.small_radius())
-                                            .bg(if has_err {
-                                                t_f.red.opacity(0.2)
-                                            } else if feed_active {
-                                                t_f.accent
-                                            } else {
-                                                t_f.bg_elevated
-                                            })
-                                            .text_color(if has_err {
-                                                t_f.red
-                                            } else if feed_active {
-                                                t_f.accent_fg
-                                            } else {
-                                                t_f.fg_muted
-                                            })
+                                            .border_1()
+                                            .border_color(t_f.red.opacity(0.45))
+                                            .bg(t_f.red.opacity(0.2))
+                                            .text_color(t_f.red)
                                             .text_xs()
                                             .font_weight(gpui::FontWeight::BOLD)
-                                            .child(if has_err { "!".to_string() } else { initial }),
-                                    )
+                                            .child("!")
+                                            .into_any_element()
+                                    } else if has_err {
+                                        // Show a subtle red error indicator badge even when the site icon is cached.
+                                        div()
+                                            .relative()
+                                            .flex_shrink_0()
+                                            .child(self.render_site_mark(feed_id, &feed.title))
+                                            .child(
+                                                div()
+                                                    .absolute()
+                                                    .top(px(-2.0))
+                                                    .right(px(-2.0))
+                                                    .w(px(7.0))
+                                                    .h(px(7.0))
+                                                    .rounded_full()
+                                                    .bg(t_f.red)
+                                                    .border_1()
+                                                    .border_color(t_f.chrome_bg()),
+                                            )
+                                            .into_any_element()
+                                    } else {
+                                        self.render_site_mark(feed_id, &feed.title)
+                                            .into_any_element()
+                                    })
                                     .child(
                                         div()
                                             .text_sm()
@@ -359,6 +424,19 @@ impl OmafeedsApp {
                                     .flex()
                                     .items_center()
                                     .gap_1()
+                                    .when_some(
+                                        self.feed_sparklines.get(&feed_id).and_then(|series| {
+                                            render_beat_sparkline(series, cat_color, &t_f)
+                                        }),
+                                        |el, spark| {
+                                            el.child(
+                                                div()
+                                                    .opacity(0.0)
+                                                    .group_hover("feed-item", |s| s.opacity(1.0))
+                                                    .child(spark),
+                                            )
+                                        },
+                                    )
                                     .when(feed.unread_count > 0, |el| {
                                         el.child(
                                             div()
@@ -371,7 +449,27 @@ impl OmafeedsApp {
                                                 .child(format!("{}", feed.unread_count)),
                                         )
                                     })
-                                    .child(
+                                    .child(if confirming_delete {
+                                        div()
+                                            .id(("feed-del-confirm", feed_id as usize))
+                                            .cursor_pointer()
+                                            .px_1p5()
+                                            .py_0p5()
+                                            .rounded(t_f.small_radius())
+                                            .bg(t_f.red.opacity(0.2))
+                                            .border_1()
+                                            .border_color(t_f.red.opacity(0.5))
+                                            .text_xs()
+                                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                                            .text_color(t_f.red)
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                cx.stop_propagation();
+                                                this.pending_delete_feed_id = None;
+                                                this.delete_feed(feed_id, cx);
+                                            }))
+                                            .child("Remove?")
+                                            .into_any_element()
+                                    } else {
                                         div()
                                             .id(("feed-del", feed_id as usize))
                                             .cursor_pointer()
@@ -379,13 +477,17 @@ impl OmafeedsApp {
                                             .rounded(t_f.small_radius())
                                             .text_xs()
                                             .text_color(t_f.fg_subtle)
+                                            .opacity(0.0)
+                                            .group_hover("feed-item", |s| s.opacity(1.0))
                                             .hover(|s| s.text_color(t_f.red).bg(t_f.red.opacity(0.14)))
                                             .on_click(cx.listener(move |this, _, _, cx| {
                                                 cx.stop_propagation();
-                                                this.delete_feed(feed_id, cx);
+                                                this.pending_delete_feed_id = Some(feed_id);
+                                                cx.notify();
                                             }))
-                                            .child("×"),
-                                    ),
+                                            .child("×")
+                                            .into_any_element()
+                                    }),
                             ),
                     );
                 }
@@ -395,10 +497,10 @@ impl OmafeedsApp {
         div()
             .flex()
             .flex_col()
-            .w(px(260.0))
+            .w(px(layout.sidebar_width))
             .flex_shrink_0()
             .h_full()
-            .bg(t.bg_dark)
+            .bg(t.chrome_bg())
             .border_r_1()
             .border_color(t.border_subtle)
             // Brand header
@@ -432,21 +534,10 @@ impl OmafeedsApp {
                             )
                             .child(
                                 div()
-                                    .flex()
-                                    .flex_col()
-                                    .child(
-                                        div()
-                                            .text_sm()
-                                            .font_weight(gpui::FontWeight::BOLD)
-                                            .text_color(t.fg_bright)
-                                            .child("Omafeeds"),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_xs()
-                                            .text_color(t.fg_muted)
-                                            .child(format!("✦ {active_agent}")),
-                                    ),
+                                    .text_sm()
+                                    .font_weight(gpui::FontWeight::BOLD)
+                                    .text_color(t.fg_bright)
+                                    .child("Omafeeds"),
                             ),
                     )
                     .child(
@@ -533,11 +624,7 @@ impl OmafeedsApp {
                                     .text_color(t.accent_fg)
                                     .hover(|s| s.opacity(0.9))
                                     .on_click(cx.listener(|this, _, window, cx| {
-                                        this.active_modal = Some(ActiveModal::AddFeed);
-                                        this.add_feed_url_input.update(cx, |i, cx| i.clear(window, cx));
-                                        let h = this.add_feed_url_input.read(cx).focus_handle(cx);
-                                        h.focus(window, cx);
-                                        cx.notify();
+                                        this.open_add_feed_modal(window, cx);
                                     }))
                                     .child("+"),
                             ),
@@ -596,7 +683,63 @@ impl OmafeedsApp {
                                 false,
                                 NavTarget::ReadLater,
                                 cx,
-                            )),
+                            ))
+                            .child(
+                                div()
+                                    .id("nav-morning-triage")
+                                    .cursor_pointer()
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .px_2p5()
+                                    .py_1p5()
+                                    .rounded(t.small_radius())
+                                    .bg(if self.triage.is_some() {
+                                        t.accent_soft
+                                    } else {
+                                        gpui::transparent_black()
+                                    })
+                                    .text_color(if self.triage.is_some() {
+                                        t.fg_bright
+                                    } else {
+                                        t.fg
+                                    })
+                                    .hover(|s| s.bg(t.surface_hover))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.open_triage_deck(cx);
+                                    }))
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap_2()
+                                            .min_w(px(0.0))
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .w(px(16.0))
+                                                    .text_color(t.yellow)
+                                                    .child("⚡"),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_sm()
+                                                    .truncate()
+                                                    .child("Morning Triage"),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .px_1p5()
+                                            .py_0p5()
+                                            .rounded(t.small_radius())
+                                            .bg(t.bg_elevated)
+                                            .font_family(t.mono_font.clone())
+                                            .text_color(t.fg_subtle)
+                                            .child("T"),
+                                    ),
+                            ),
                     )
                     // Intelligence & Discovery
                     .child(
@@ -635,7 +778,11 @@ impl OmafeedsApp {
                                 "nav-discover",
                                 "◎",
                                 "Discover & Catalog",
-                                Some(self.catalog_entries.len()),
+                                Some(if self.catalog_total_count > 0 {
+                                    self.catalog_total_count
+                                } else {
+                                    self.catalog_entries.len()
+                                }),
                                 false,
                                 NavTarget::Discover,
                                 cx,
@@ -781,9 +928,7 @@ impl OmafeedsApp {
                             .text_color(t.fg_muted)
                             .hover(|s| s.bg(t.surface_hover).text_color(t.fg_bright))
                             .on_click(cx.listener(|this, _, _, cx| {
-                                this.agents = discover_agents();
-                                this.active_modal = Some(ActiveModal::Settings);
-                                cx.notify();
+                                this.open_settings_modal(None, cx);
                             }))
                             .child("⚙ Settings"),
                     )

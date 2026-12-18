@@ -10,17 +10,25 @@ if [ -d "$legacy_dir" ]; then
   rm -rf "$legacy_dir"
 fi
 
-rm -rf "$target_dir"
-mkdir -p "$target_dir/i18n"
+mkdir -p "$plugins_dir"
+stage_dir="$(mktemp -d "${plugins_dir}/.mtd3v.omafeeds.XXXXXX")"
+cleanup() { rm -rf "$stage_dir"; }
+trap cleanup EXIT
 
-cp "$src_dir/manifest.json" "$target_dir/"
-cp "$src_dir/BarWidget.qml" "$target_dir/"
-cp "$src_dir/BriefModel.js" "$target_dir/"
-cp "$src_dir/PlainText.qml" "$target_dir/"
-cp "$src_dir/i18n/"*.json "$target_dir/i18n/"
+mkdir -p "$stage_dir/i18n"
+cp "$src_dir/manifest.json" "$stage_dir/"
+cp "$src_dir/BarWidget.qml" "$stage_dir/"
+cp "$src_dir/BriefModel.js" "$stage_dir/"
+cp "$src_dir/PlainText.qml" "$stage_dir/"
+cp "$src_dir/i18n/"*.json "$stage_dir/i18n/"
+
+rm -rf "$target_dir"
+mv "$stage_dir" "$target_dir"
+trap - EXIT
 
 echo "Installed plugin to $target_dir"
 if command -v omarchy >/dev/null 2>&1; then
   omarchy plugin validate "$target_dir"
-  echo "Validated! Add to bar with: omarchy bar put mtd3v.omafeeds --section right"
+  echo "Validated! Enable and add to bar with:"
+  echo "  omarchy plugin enable mtd3v.omafeeds && omarchy bar put mtd3v.omafeeds --section right"
 fi

@@ -104,6 +104,9 @@ pub struct Feed {
     pub category: String,
     pub description: String,
     pub icon_url: Option<String>,
+    /// Transparent PNG suitable for the reading header. Opaque logos stay out of this field.
+    #[serde(default)]
+    pub logo_url: Option<String>,
     pub last_fetched_at: Option<DateTime<Utc>>,
     pub last_error: Option<String>,
     pub unread_count: usize,
@@ -212,7 +215,7 @@ pub fn truncate_clean(s: &str, max_chars: usize) -> String {
         out.push(ch);
     }
     if let Some(pos) = out.rfind(' ')
-        && pos > max_chars / 2
+        && out[..pos].chars().count() > max_chars / 2
     {
         out.truncate(pos);
     }
@@ -740,6 +743,7 @@ pub struct FeedHealthReport {
 }
 
 /// Classifies a feed's health status deterministically for a given reference timestamp `now`.
+#[allow(clippy::too_many_arguments)]
 pub fn classify_feed_health(
     last_fetched_at: Option<DateTime<Utc>>,
     last_error: Option<&str>,

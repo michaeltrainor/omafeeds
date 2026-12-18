@@ -4,6 +4,8 @@ use crate::bridges::{BridgeRelationship, CrossFeedSense};
 use crate::models::BriefWindow;
 use crate::theme::OmarchyTheme;
 use crate::ui::app::OmafeedsApp;
+use crate::ui::category_mark::{category_color, category_mark};
+use crate::ui::layout::balanced_grid;
 
 impl OmafeedsApp {
     fn sense_window_prefix(window: BriefWindow) -> String {
@@ -96,6 +98,7 @@ impl OmafeedsApp {
     pub fn render_cross_feed_bands(
         &self,
         window: BriefWindow,
+        content_w: f32,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
         let sense = self.cached_sense(window).cloned();
@@ -105,6 +108,9 @@ impl OmafeedsApp {
         if error.is_none() && !has_bridges && !has_tensions {
             return None;
         }
+
+        let bridge_cols = if content_w >= 920.0 { 2 } else { 1 };
+        let tension_cols = if content_w >= 1240.0 { 2 } else { 1 };
 
         let t = self.theme.clone();
         let mut column = div().flex().flex_col().gap_4().w_full();
@@ -123,10 +129,10 @@ impl OmafeedsApp {
             );
         }
         if let Some(sense) = sense.as_ref().filter(|item| !item.bridges.is_empty()) {
-            column = column.child(self.render_hidden_connections(window, sense, cx));
+            column = column.child(self.render_hidden_connections(window, sense, bridge_cols, cx));
         }
         if let Some(sense) = sense.as_ref().filter(|item| !item.tensions.is_empty()) {
-            column = column.child(self.render_tension_band(sense, cx));
+            column = column.child(self.render_tension_band(sense, tension_cols, cx));
         }
         Some(column.into_any_element())
     }
@@ -135,10 +141,11 @@ impl OmafeedsApp {
         &self,
         window: BriefWindow,
         sense: &CrossFeedSense,
+        columns: usize,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let t = self.theme.clone();
-        let mut cards = div().flex().flex_col().gap_3().w_full();
+        let mut card_items: Vec<AnyElement> = Vec::with_capacity(sense.bridges.len());
         for (index, bridge) in sense.bridges.iter().enumerate() {
             let color = relationship_color(bridge.relationship, &t);
             let mut chips = div().flex().flex_wrap().gap_2().w_full();
@@ -168,10 +175,22 @@ impl OmafeedsApp {
                         }))
                         .child(
                             div()
+                                .flex()
+                                .items_center()
+                                .gap_1()
                                 .text_xs()
                                 .text_color(t_chip.fg_subtle)
                                 .truncate()
-                                .child(format!("{} · {}", article.category, article.source_name)),
+                                .when(!article.category.trim().is_empty(), |row| {
+                                    row.child(category_mark(&article.category, &t_chip))
+                                        .child(
+                                            div()
+                                                .text_color(category_color(&article.category, &t_chip))
+                                                .child(article.category.clone()),
+                                        )
+                                        .child("·")
+                                })
+                                .child(article.source_name.clone()),
                         )
                         .child(
                             div()
@@ -183,11 +202,13 @@ impl OmafeedsApp {
                 );
             }
 
-            cards = cards.child(
+            card_items.push(
                 div()
                     .flex()
                     .flex_col()
                     .gap_2p5()
+                    .w_full()
+                    .h_full()
                     .p_3p5()
                     .rounded(t.small_radius())
                     .bg(t.bg)
@@ -213,9 +234,11 @@ impl OmafeedsApp {
                             .text_color(t.fg)
                             .child(bridge.insight.clone()),
                     )
-                    .child(chips),
+                    .child(chips)
+                    .into_any_element(),
             );
         }
+        let cards = balanced_grid(card_items, columns, 12.0);
 
         div()
             .flex()
@@ -239,18 +262,21 @@ impl OmafeedsApp {
     fn render_tension_band(
         &self,
         sense: &CrossFeedSense,
+        columns: usize,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let t = self.theme.clone();
-        let mut cards = div().flex().flex_col().gap_3().w_full();
+        let mut card_items: Vec<AnyElement> = Vec::with_capacity(sense.tensions.len());
         for (index, tension) in sense.tensions.iter().enumerate() {
             let thesis_id = tension.thesis_article_id;
             let counter_id = tension.counter_article_id;
-            cards = cards.child(
+            card_items.push(
                 div()
                     .flex()
                     .flex_col()
                     .gap_2p5()
+                    .w_full()
+                    .h_full()
                     .p_3p5()
                     .rounded(t.small_radius())
                     .bg(t.bg)
@@ -290,9 +316,11 @@ impl OmafeedsApp {
                                 t.red,
                                 cx,
                             )),
-                    ),
+                    )
+                    .into_any_element(),
             );
         }
+        let cards = balanced_grid(card_items, columns, 12.0);
 
         div()
             .flex()
@@ -313,6 +341,7 @@ impl OmafeedsApp {
             .child(cards)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn tension_column(
         &self,
         id: String,
@@ -341,6 +370,7 @@ impl OmafeedsApp {
             .py_1()
             .border_l_2()
             .border_color(color)
+            .rounded_r(t.small_radius())
             .hover(|style| style.bg(t.surface_hover))
             .on_click(cx.listener(move |this, _, _, cx| {
                 this.open_article_in_reader(article_id, cx);

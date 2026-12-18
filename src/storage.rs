@@ -115,6 +115,12 @@ impl Storage {
             CREATE INDEX IF NOT EXISTS idx_articles_feed_id ON articles(feed_id);
             CREATE INDEX IF NOT EXISTS idx_articles_published ON articles(published_at DESC);
             CREATE INDEX IF NOT EXISTS idx_articles_flags ON articles(is_read, is_starred, is_read_later);
+            CREATE INDEX IF NOT EXISTS idx_articles_feed_read ON articles(feed_id, is_read);
+            CREATE INDEX IF NOT EXISTS idx_articles_read_published ON articles(is_read, published_at DESC);
+            CREATE INDEX IF NOT EXISTS idx_articles_read_fetched ON articles(is_read, fetched_at);
+            CREATE INDEX IF NOT EXISTS idx_articles_starred_pub ON articles(is_starred, published_at DESC);
+            CREATE INDEX IF NOT EXISTS idx_articles_later_pub ON articles(is_read_later, published_at DESC);
+            CREATE INDEX IF NOT EXISTS idx_feeds_category ON feeds(category);
 
             CREATE TABLE IF NOT EXISTS catalog_feeds (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -199,6 +205,7 @@ impl Storage {
         self.init_storylines_schema()?;
         crate::graph::ensure_schema(&self.conn)?;
         crate::research::ensure_schema(&self.conn)?;
+        crate::investigation::ensure_schema(&self.conn)?;
         if let Err(err) = crate::graph::backfill_unindexed(&self.conn, 500) {
             log::warn!("concept backfill failed: {err:#}");
         }
@@ -250,11 +257,13 @@ impl Storage {
     fn ensure_feed_health_columns(&self) -> Result<()> {
         let mut stmt = self.conn.prepare("PRAGMA table_info(feeds)")?;
         let mut has_consecutive_failures = false;
+        let mut has_logo_url = false;
         let rows = stmt.query_map([], |row| row.get::<_, String>(1))?;
         for col in rows {
-            if col? == "consecutive_failures" {
-                has_consecutive_failures = true;
-                break;
+            match col?.as_str() {
+                "consecutive_failures" => has_consecutive_failures = true,
+                "logo_url" => has_logo_url = true,
+                _ => {}
             }
         }
         if !has_consecutive_failures {
@@ -262,6 +271,10 @@ impl Storage {
                 "ALTER TABLE feeds ADD COLUMN consecutive_failures INTEGER NOT NULL DEFAULT 0",
                 [],
             )?;
+        }
+        if !has_logo_url {
+            self.conn
+                .execute("ALTER TABLE feeds ADD COLUMN logo_url TEXT", [])?;
         }
         Ok(())
     }
@@ -445,6 +458,34 @@ impl Storage {
         Ok(())
     }
 
+    /// Stores a discovered site icon without touching fetch time or an icon already saved.
+    pub fn set_feed_icon_if_empty(&self, feed_id: i64, icon_url: &str) -> Result<bool> {
+        let icon_url = icon_url.trim();
+        if icon_url.is_empty() {
+            return Ok(false);
+        }
+        let changed = self.conn.execute(
+            "UPDATE feeds SET icon_url = ?1
+             WHERE id = ?2 AND (icon_url IS NULL OR trim(icon_url) = '')",
+            params![icon_url, feed_id],
+        )?;
+        Ok(changed > 0)
+    }
+
+    /// Stores a transparent header logo without replacing one already saved.
+    pub fn set_feed_logo_if_empty(&self, feed_id: i64, logo_url: &str) -> Result<bool> {
+        let logo_url = logo_url.trim();
+        if logo_url.is_empty() {
+            return Ok(false);
+        }
+        let changed = self.conn.execute(
+            "UPDATE feeds SET logo_url = ?1
+             WHERE id = ?2 AND (logo_url IS NULL OR trim(logo_url) = '')",
+            params![logo_url, feed_id],
+        )?;
+        Ok(changed > 0)
+    }
+
     pub fn record_feed_fetch_error(&self, feed_id: i64, error: &str) -> Result<()> {
         let now = Utc::now().to_rfc3339();
         self.conn.execute(
@@ -462,7 +503,7 @@ impl Storage {
         let mut stmt = self.conn.prepare(
             "SELECT
                 f.id, f.title, f.url, f.site_url, f.category, f.description,
-                f.icon_url, f.last_fetched_at, f.last_error,
+                f.icon_url, f.logo_url, f.last_fetched_at, f.last_error,
                 COALESCE(SUM(CASE WHEN a.is_read = 0 THEN 1 ELSE 0 END), 0) AS unread_count,
                 COUNT(a.id) AS total_count
              FROM feeds f
@@ -472,7 +513,7 @@ impl Storage {
         )?;
 
         let rows = stmt.query_map([], |row| {
-            let last_fetched_raw: Option<String> = row.get(7)?;
+            let last_fetched_raw: Option<String> = row.get(8)?;
             let last_fetched_at = last_fetched_raw
                 .and_then(|s| DateTime::parse_from_rfc3339(&s).ok())
                 .map(|dt| dt.with_timezone(&Utc));
@@ -484,10 +525,11 @@ impl Storage {
                 category: row.get(4)?,
                 description: row.get(5)?,
                 icon_url: row.get(6)?,
+                logo_url: row.get(7)?,
                 last_fetched_at,
-                last_error: row.get(8)?,
-                unread_count: row.get::<_, i64>(9)? as usize,
-                total_count: row.get::<_, i64>(10)? as usize,
+                last_error: row.get(9)?,
+                unread_count: row.get::<_, i64>(10)? as usize,
+                total_count: row.get::<_, i64>(11)? as usize,
             })
         })?;
 
@@ -1141,7 +1183,7 @@ impl Storage {
                 a.full_content_html, a.full_content_text, a.full_image_url, a.full_fetched_at
              FROM articles a
              JOIN feeds f ON f.id = a.feed_id
-             WHERE datetime(a.published_at) >= datetime(?)",
+             WHERE a.published_at >= ?",
         );
 
         let mut dyn_params: Vec<rusqlite::types::Value> =
@@ -1280,6 +1322,46 @@ impl Storage {
         Ok(count as usize)
     }
 
+    /// Returns per-feed daily article counts for the last `days` calendar days (oldest -> newest).
+    pub fn feed_activity_sparklines(&self, days: usize) -> Result<std::collections::HashMap<i64, Vec<usize>>> {
+        self.feed_activity_sparklines_at(days, Utc::now())
+    }
+
+    pub fn feed_activity_sparklines_at(
+        &self,
+        days: usize,
+        now: DateTime<Utc>,
+    ) -> Result<std::collections::HashMap<i64, Vec<usize>>> {
+        let days = days.clamp(1, 30);
+        let today = now.date_naive();
+        let start_date = today - chrono::Duration::days((days - 1) as i64);
+        let since_iso = format!("{}T00:00:00", start_date.format("%Y-%m-%d"));
+
+        let mut stmt = self.conn.prepare(
+            "SELECT feed_id, substr(published_at, 1, 10) AS day_str, COUNT(*)
+             FROM articles
+             WHERE published_at >= ?1
+             GROUP BY feed_id, day_str",
+        )?;
+        let rows = stmt.query_map(params![since_iso], |r| {
+            Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?, r.get::<_, i64>(2)?))
+        })?;
+
+        let mut out: std::collections::HashMap<i64, Vec<usize>> = std::collections::HashMap::new();
+        for row in rows {
+            let (feed_id, day_str, count) = row?;
+            let Ok(date) = chrono::NaiveDate::parse_from_str(&day_str, "%Y-%m-%d") else {
+                continue;
+            };
+            let delta = date.signed_duration_since(start_date).num_days();
+            if delta >= 0 && (delta as usize) < days {
+                let entry = out.entry(feed_id).or_insert_with(|| vec![0; days]);
+                entry[delta as usize] += count.max(0) as usize;
+            }
+        }
+        Ok(out)
+    }
+
     pub fn get_meta(&self, key: &str) -> Result<Option<String>> {
         let value = self
             .conn
@@ -1322,6 +1404,45 @@ impl Storage {
 
     pub fn attention_unread_count(&self) -> Result<usize> {
         self.count_arrived_unread_since(self.attention_since()?)
+    }
+
+    /// Unread articles arrived since `attention_since`, excluding articles matching `mute_keywords`.
+    pub fn attention_unread_count_filtered(&self, mute_keywords: &[String]) -> Result<usize> {
+        if mute_keywords.is_empty() {
+            return self.attention_unread_count();
+        }
+        let since = self.attention_since()?.to_rfc3339();
+        let mut stmt = self.conn.prepare(
+            "SELECT a.title, a.summary, a.author, f.title, f.category
+             FROM articles a
+             JOIN feeds f ON f.id = a.feed_id
+             WHERE a.is_read = 0 AND a.fetched_at >= ?1",
+        )?;
+        let rows = stmt.query_map(params![since], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, Option<String>>(2)?,
+                r.get::<_, String>(3)?,
+                r.get::<_, String>(4)?,
+            ))
+        })?;
+        let mut count = 0usize;
+        for row in rows {
+            let (title, summary, author, feed_title, feed_category) = row?;
+            let author_s = author.as_deref().unwrap_or("");
+            let muted = mute_keywords.iter().any(|kw| {
+                crate::signals::matches_keyword(&title, kw)
+                    || crate::signals::matches_keyword(&summary, kw)
+                    || crate::signals::matches_keyword(&feed_title, kw)
+                    || crate::signals::matches_keyword(&feed_category, kw)
+                    || crate::signals::matches_keyword(author_s, kw)
+            });
+            if !muted {
+                count += 1;
+            }
+        }
+        Ok(count)
     }
 
     /// Marks unread articles published before `cutoff` as read, leaving `keep_ids` unread.
@@ -1378,6 +1499,22 @@ impl Storage {
         self.conn.execute(
             "UPDATE articles SET is_read = ?1 WHERE id = ?2",
             params![i64::from(is_read), article_id],
+        )?;
+        Ok(())
+    }
+
+    pub fn set_article_starred(&self, article_id: i64, is_starred: bool) -> Result<()> {
+        self.conn.execute(
+            "UPDATE articles SET is_starred = ?1 WHERE id = ?2",
+            params![i64::from(is_starred), article_id],
+        )?;
+        Ok(())
+    }
+
+    pub fn set_article_read_later(&self, article_id: i64, is_read_later: bool) -> Result<()> {
+        self.conn.execute(
+            "UPDATE articles SET is_read_later = ?1 WHERE id = ?2",
+            params![i64::from(is_read_later), article_id],
         )?;
         Ok(())
     }
@@ -1981,7 +2118,10 @@ impl Storage {
     }
 
     pub fn save_cross_feed_sense(&self, sense: &CrossFeedSense) -> Result<()> {
-        let tx = self.conn.unchecked_transaction()?;
+        let tx = rusqlite::Transaction::new_unchecked(
+            &self.conn,
+            rusqlite::TransactionBehavior::Immediate,
+        )?;
         tx.execute(
             "DELETE FROM story_bridges WHERE cache_key = ?1",
             params![sense.cache_key],
@@ -2134,13 +2274,22 @@ impl Storage {
     pub fn import_opml(&self, xml: &str) -> Result<usize> {
         let mut reader = Reader::from_str(xml);
         let mut category_stack: Vec<String> = Vec::new();
+        // Track whether each open `<outline>` element pushed a folder onto `category_stack`
+        // so non-self-closing feed `<outline xmlUrl="..."></outline>` tags never pop a parent folder.
+        let mut outline_pushed_folder: Vec<bool> = Vec::new();
         let mut count = 0usize;
+
+        let tx = rusqlite::Transaction::new_unchecked(
+            &self.conn,
+            rusqlite::TransactionBehavior::Immediate,
+        )?;
 
         loop {
             match reader.read_event() {
                 Ok(Event::Start(ref e)) if e.name().as_ref().eq_ignore_ascii_case(b"outline") => {
                     let (xml_url, html_url, title, text) = extract_outline_attrs(e);
                     if let Some(feed_url) = xml_url {
+                        outline_pushed_folder.push(false);
                         let cat = category_stack
                             .last()
                             .cloned()
@@ -2159,6 +2308,7 @@ impl Storage {
                         )?;
                         count += 1;
                     } else {
+                        outline_pushed_folder.push(true);
                         let folder = title
                             .or(text)
                             .filter(|s| !s.is_empty())
@@ -2189,13 +2339,16 @@ impl Storage {
                     }
                 }
                 Ok(Event::End(ref e)) if e.name().as_ref().eq_ignore_ascii_case(b"outline") => {
-                    category_stack.pop();
+                    if outline_pushed_folder.pop() == Some(true) {
+                        category_stack.pop();
+                    }
                 }
                 Ok(Event::Eof) => break,
                 Err(e) => return Err(anyhow::anyhow!("invalid OPML XML: {e}")),
                 _ => {}
             }
         }
+        tx.commit()?;
         Ok(count)
     }
 }

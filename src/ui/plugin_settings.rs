@@ -132,7 +132,9 @@ impl OmafeedsApp {
             "Reinstall Plugin"
         };
 
-        let add_to_bar = !status.installed || !status.active_on_bar;
+        // Only add to the bar on first install or when explicitly clicking "Add to Top Bar".
+        // Updating an installed plugin that the user intentionally removed from the bar leaves it off the bar.
+        let add_to_bar = !status.installed || (status.up_to_date && !status.active_on_bar);
 
         let mut story_count_row = div().flex().gap_1p5();
         for count in [3usize, 5, 8, 10] {
@@ -155,29 +157,6 @@ impl OmafeedsApp {
                         cx.notify();
                     }))
                     .child(format!("{count}")),
-            );
-        }
-
-        let mut refresh_row = div().flex().gap_1p5();
-        for (mins, label) in [(0u32, "Manual"), (5, "5m"), (15, "15m"), (30, "30m"), (60, "60m")] {
-            let active = self.settings.refresh_interval_minutes == mins;
-            let t_r = t.clone();
-            refresh_row = refresh_row.child(
-                div()
-                    .id(gpui::SharedString::from(format!("bar-refresh-{label}")))
-                    .cursor_pointer()
-                    .px_2p5()
-                    .py_1()
-                    .rounded(t_r.small_radius())
-                    .bg(if active { t_r.accent } else { t_r.bg_elevated })
-                    .text_xs()
-                    .text_color(if active { t_r.accent_fg } else { t_r.fg })
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.settings.refresh_interval_minutes = mins;
-                        let _ = this.settings.save();
-                        cx.notify();
-                    }))
-                    .child(label),
             );
         }
 
@@ -297,7 +276,7 @@ impl OmafeedsApp {
             .child(
                 div()
                     .p_3p5()
-                    .rounded(t.small_radius())
+                    .rounded(t.radius())
                     .bg(t.bg_dark)
                     .border_1()
                     .border_color(t.border_subtle)
@@ -367,32 +346,6 @@ impl OmafeedsApp {
                             ),
                     )
                     .child(story_count_row),
-            )
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap_0p5()
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .font_weight(gpui::FontWeight::SEMIBOLD)
-                                    .text_color(t.fg_bright)
-                                    .child("Auto-Refresh Interval"),
-                            )
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(t.fg_subtle)
-                                    .child("Shared feed sync cadence that updates the bar status"),
-                            ),
-                    )
-                    .child(refresh_row),
             )
             .child(toggle_row(
                 "bar-toggle-unread",

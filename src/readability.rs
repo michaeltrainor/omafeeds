@@ -30,8 +30,6 @@ const NEGATIVE_PATTERNS: &[&str] = &[
     "sidebar",
     "footer",
     "navbar",
-    "nav-",
-    "-nav",
     "menu",
     "breadcrumb",
     "social",
@@ -44,9 +42,6 @@ const NEGATIVE_PATTERNS: &[&str] = &[
     "sign-up",
     "promo",
     "advert",
-    "ad-",
-    "-ad",
-    "ads-",
     "sponsor",
     "cookie",
     "consent",
@@ -67,6 +62,8 @@ const NEGATIVE_PATTERNS: &[&str] = &[
     "author-bio",
 ];
 
+const NEGATIVE_EXACT_TOKENS: &[&str] = &["ad", "ads", "nav"];
+
 const POSITIVE_PATTERNS: &[&str] = &[
     "article",
     "entry-content",
@@ -85,22 +82,36 @@ const POSITIVE_PATTERNS: &[&str] = &[
     "content-body",
 ];
 
+fn readability_http_client() -> Result<reqwest::blocking::Client> {
+    static CLIENT: std::sync::OnceLock<Result<reqwest::blocking::Client, String>> =
+        std::sync::OnceLock::new();
+    CLIENT
+        .get_or_init(|| {
+            reqwest::blocking::Client::builder()
+                .timeout(Duration::from_secs(15))
+                .connect_timeout(Duration::from_secs(8))
+                .redirect(crate::feeds::safe_redirect_policy(6))
+                .user_agent("Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Omafeeds/0.1 Chrome/126.0 Safari/537.36")
+                .build()
+                .map_err(|e| format!("creating HTTP client for full-article fetch: {e}"))
+        })
+        .clone()
+        .map_err(|e| anyhow!(e))
+}
+
 /// Fetches a web page over HTTP(S) and extracts its readable main article content.
 pub fn fetch_full_article(url: &str) -> Result<ExtractedArticle> {
+    use std::io::Read as _;
+
     let trimmed = url.trim();
-    if !trimmed.starts_with("http://") && !trimmed.starts_with("https://") {
-        return Err(anyhow!("Article URL must start with http:// or https://"));
+    let parsed = Url::parse(trimmed).map_err(|_| anyhow!("Article URL must start with http:// or https://"))?;
+    if !crate::feeds::is_safe_public_url(&parsed) {
+        return Err(anyhow!("Blocked full-article fetch to private or local address"));
     }
 
-    let client = reqwest::blocking::Client::builder()
-        .timeout(Duration::from_secs(15))
-        .connect_timeout(Duration::from_secs(8))
-        .redirect(reqwest::redirect::Policy::limited(6))
-        .user_agent("Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Omafeeds/0.1 Chrome/126.0 Safari/537.36")
-        .build()
-        .context("creating HTTP client for full-article fetch")?;
+    let client = readability_http_client()?;
 
-    let resp = client
+    let mut resp = client
         .get(trimmed)
         .header(
             reqwest::header::ACCEPT,
@@ -134,8 +145,10 @@ pub fn fetch_full_article(url: &str) -> Result<ExtractedArticle> {
     }
 
     let final_url = resp.url().to_string();
-    let bytes = resp
-        .bytes()
+    let mut bytes = Vec::new();
+    (&mut resp)
+        .take(MAX_HTML_BYTES as u64 + 1)
+        .read_to_end(&mut bytes)
         .with_context(|| format!("reading response body from {final_url}"))?;
     if bytes.len() > MAX_HTML_BYTES {
         return Err(anyhow!("Article page exceeded maximum size limit"));
@@ -446,7 +459,12 @@ fn is_noise_element(el: ElementRef<'_>) -> bool {
     if POSITIVE_PATTERNS.iter().any(|p| id_class.contains(p)) {
         return false;
     }
-    NEGATIVE_PATTERNS.iter().any(|p| id_class.contains(p))
+    if NEGATIVE_PATTERNS.iter().any(|p| id_class.contains(p)) {
+        return true;
+    }
+    id_class
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .any(|tok| NEGATIVE_EXACT_TOKENS.contains(&tok))
 }
 
 fn element_id_and_class(el: ElementRef<'_>) -> String {
@@ -564,28 +582,29 @@ fn serialize_clean_subtree(
                     }
                     "ul" | "ol" => {
                         flush_inline(&mut inline_buf, out_html, out_text);
-                        if let Ok(li_sel) = Selector::parse("li") {
-                            let mut items = Vec::new();
-                            for li in child_el.select(&li_sel) {
-                                if is_noise_element(li) {
-                                    continue;
-                                }
-                                let text = collect_clean_text(li);
-                                if !text.is_empty() {
-                                    items.push(text);
-                                }
+                        let mut items = Vec::new();
+                        for li_node in child_el.children() {
+                            let Some(li) = ElementRef::wrap(li_node) else {
+                                continue;
+                            };
+                            if li.value().name() != "li" || is_noise_element(li) {
+                                continue;
                             }
-                            if !items.is_empty() {
-                                out_html.push_str(&format!("<{tag}>\n"));
-                                for item in items {
-                                    out_html.push_str(&format!(
-                                        "<li>{}</li>\n",
-                                        escape_html(&item)
-                                    ));
-                                    out_text.push(format!("• {item}"));
-                                }
-                                out_html.push_str(&format!("</{tag}>\n"));
+                            let text = collect_clean_text(li);
+                            if !text.is_empty() {
+                                items.push(text);
                             }
+                        }
+                        if !items.is_empty() {
+                            out_html.push_str(&format!("<{tag}>\n"));
+                            for item in items {
+                                out_html.push_str(&format!(
+                                    "<li>{}</li>\n",
+                                    escape_html(&item)
+                                ));
+                                out_text.push(format!("• {item}"));
+                            }
+                            out_html.push_str(&format!("</{tag}>\n"));
                         }
                     }
                     "img" => {
@@ -703,7 +722,12 @@ fn is_http_image_url(u: &str) -> bool {
     let lower = u.to_lowercase();
     (lower.starts_with("http://") || lower.starts_with("https://"))
         && !lower.contains("1x1")
-        && !lower.contains("pixel")
+        && !lower.contains("/pixel.")
+        && !lower.contains("pixel.gif")
+        && !lower.contains("pixel.png")
+        && !lower.contains("tracking-pixel")
+        && !lower.contains("tracking_pixel")
+        && !lower.contains("spacer.gif")
         && !lower.ends_with(".svg")
         && !lower.contains(".svg?")
 }

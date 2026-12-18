@@ -14,6 +14,81 @@ fn default_true() -> bool {
     true
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum VideoPipMode {
+    #[default]
+    EmbeddedCorner,
+    ExternalWindow,
+}
+
+impl VideoPipMode {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::EmbeddedCorner => "In-App Corner",
+            Self::ExternalWindow => "Separate Window",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PipCorner {
+    #[default]
+    BottomRight,
+    BottomLeft,
+    TopRight,
+    TopLeft,
+}
+
+impl PipCorner {
+    pub fn all() -> [Self; 4] {
+        [
+            Self::TopLeft,
+            Self::TopRight,
+            Self::BottomLeft,
+            Self::BottomRight,
+        ]
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::TopLeft => "Top Left",
+            Self::TopRight => "Top Right",
+            Self::BottomLeft => "Bottom Left",
+            Self::BottomRight => "Bottom Right",
+        }
+    }
+
+    pub fn glyph(self) -> &'static str {
+        match self {
+            Self::TopLeft => "↖",
+            Self::TopRight => "↗",
+            Self::BottomLeft => "↙",
+            Self::BottomRight => "↘",
+        }
+    }
+
+    pub fn mpv_geometry(self) -> &'static str {
+        match self {
+            Self::TopLeft => "+24+24",
+            Self::TopRight => "-24+24",
+            Self::BottomLeft => "+24-24",
+            Self::BottomRight => "-24-24",
+        }
+    }
+
+    /// Steps clockwise through all four corners (`↘ -> ↙ -> ↖ -> ↗ -> ↘`).
+    pub fn next_clockwise(self) -> Self {
+        match self {
+            Self::BottomRight => Self::BottomLeft,
+            Self::BottomLeft => Self::TopLeft,
+            Self::TopLeft => Self::TopRight,
+            Self::TopRight => Self::BottomRight,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct UserSettings {
@@ -46,6 +121,10 @@ pub struct UserSettings {
     pub bar_plugin_highlight_breaking: bool,
     #[serde(default = "default_true")]
     pub bar_plugin_show_summaries: bool,
+    #[serde(default)]
+    pub video_pip_mode: VideoPipMode,
+    #[serde(default)]
+    pub video_pip_corner: PipCorner,
 }
 
 impl Default for UserSettings {
@@ -72,6 +151,8 @@ impl Default for UserSettings {
             bar_plugin_show_unread_badge: true,
             bar_plugin_highlight_breaking: true,
             bar_plugin_show_summaries: true,
+            video_pip_mode: VideoPipMode::EmbeddedCorner,
+            video_pip_corner: PipCorner::BottomRight,
         }
     }
 }
@@ -85,7 +166,17 @@ impl UserSettings {
     }
 
     pub fn load() -> Self {
-        Self::load_from(&Self::config_path()).unwrap_or_default()
+        let path = Self::config_path();
+        if !path.exists() {
+            return Self::default();
+        }
+        match Self::load_from(&path) {
+            Ok(settings) => settings,
+            Err(err) => {
+                log::warn!("failed loading settings from {}: {err}", path.display());
+                Self::default()
+            }
+        }
     }
 
     pub fn load_from(path: &Path) -> Result<Self> {
@@ -100,15 +191,23 @@ impl UserSettings {
         self.save_to(&Self::config_path())
     }
 
-    /// Saves atomically via a temporary file in the same directory so a partial write
-    /// can never corrupt or truncate the user's configuration.
+    /// Saves atomically via a unique temporary file in the same directory so a partial write
+    /// or concurrent process can never corrupt or truncate the user's configuration.
     pub fn save_to(&self, path: &Path) -> Result<()> {
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent)
                 .with_context(|| format!("creating config directory {}", parent.display()))?;
         }
         let body = toml::to_string_pretty(self).context("serializing settings")?;
-        let tmp_path = path.with_extension("toml.tmp");
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let file_name = path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("settings.toml");
+        let tmp_path = path.with_file_name(format!(".{file_name}.{}.{nonce}.tmp", std::process::id()));
         fs::write(&tmp_path, body)
             .with_context(|| format!("writing temp settings to {}", tmp_path.display()))?;
         fs::rename(&tmp_path, path)

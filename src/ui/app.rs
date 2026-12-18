@@ -1,7 +1,7 @@
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, mpsc};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use gpui::{
     App, ClipboardItem, Context, Entity, FocusHandle, Focusable, KeyBinding, MouseButton,
@@ -18,12 +18,19 @@ use crate::bridges::{
     select_bridge_candidates,
 };
 use crate::catalog::{all_catalog_categories, fetch_community_directories};
-use crate::config::UserSettings;
+use crate::config::{PipCorner, UserSettings, VideoPipMode};
 use crate::feeds::{
-    discover_and_fetch_feed, fetch_and_parse_feed, parse_content_blocks, repair_feed_from_site,
+    discover_and_fetch_feed, discover_site_icons, discover_transparent_logos, fetch_and_parse_feed,
+    parse_content_blocks, repair_feed_from_site, usable_site_icon_url,
 };
+use crate::graph::RelatedArticle;
 use crate::service::{fetch_feeds_concurrent, persist_feed_fetches};
-use crate::images::{cached_path_for, fetch_image_cached};
+use crate::images::{
+    HeaderLogo, cached_path_for, fetch_image_cached, peek_cached_cover_accent_hex,
+    warm_cover_accent_hex,
+};
+use crate::ui::site_mark::warm_icon_ink;
+use crate::investigation::{InvestigationDossier, LocalArchiveContext};
 use crate::ipc::{IpcCommand, IpcServerGuard, spawn_ipc_server};
 use crate::models::{
     AgentInfo, AiActionKind, Article, BriefScope, BriefStory, BriefWindow, CatalogEntry,
@@ -34,16 +41,23 @@ use crate::signals::{
     add_rule, dispatch_watchlist_notifications, matched_watchlist_topics, remove_rule,
 };
 use crate::readability::{fetch_full_article, is_likely_truncated_teaser};
-use crate::research::{ProjectDraft, ProjectEdge, ResearchProject, ResearchRecord, ResearchSubject};
+use crate::research::{
+    ProjectDraft, ProjectEdge, ResearchClip, ResearchProject, ResearchRecord, ResearchSubject,
+};
 use crate::storage::Storage;
 use crate::storylines::{DEFAULT_STORYLINES_WINDOW_DAYS, Storyline};
 use crate::theme::{OmarchyTheme, spawn_theme_watcher};
 use crate::top_stories::{BarPluginStatus, refresh_bar_status_file, refresh_bar_status_file_with_settings};
 use crate::ui::command_palette::{PaletteItem, PaletteMatch};
 use crate::ui::context_menu::ContextMenuState;
+use crate::ui::investigation::ResearchLens;
 use crate::ui::nav_history::{NavEntry, NavHistory};
 use crate::ui::text_input::{TextInput, TextInputEvent, bind_text_input_keys};
-use crate::video::{LaunchOutcome, PlaybackPoll, VideoPlayer};
+use crate::ui::triage::{TriageDecision, TriageSession};
+use crate::video::{
+    EmbeddedVideoCommand, EmbeddedVideoSession, EmbeddedVideoSnapshot, LaunchOutcome, PlaybackPoll,
+    VideoPlayer, detect_video_backends, has_embedded_libmpv,
+};
 
 const ARTICLE_PAGE_SIZE: usize = 250;
 
@@ -79,6 +93,11 @@ actions!(
         NavigateForward,
         AiSummarizeCurrent,
         ToggleFocusMode,
+        OpenTriage,
+        QuickPeek,
+        TriageArchive,
+        TriageUndo,
+        TriageOpenFull,
         CloseOverlay,
         QuitApp,
         ToggleCommandPalette,
@@ -136,6 +155,11 @@ pub fn bind_app_keys(cx: &mut App) {
         KeyBinding::new("alt-right", NavigateForward, Some("Reader && !TextInput")),
         KeyBinding::new("i", AiSummarizeCurrent, reader),
         KeyBinding::new("z", ToggleFocusMode, reader),
+        KeyBinding::new("t", OpenTriage, reader),
+        KeyBinding::new("space", QuickPeek, reader),
+        KeyBinding::new("e", TriageArchive, reader),
+        KeyBinding::new("u", TriageUndo, reader),
+        KeyBinding::new("enter", TriageOpenFull, reader),
     ]);
 }
 
@@ -185,13 +209,10 @@ impl DiscoverLens {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SettingsTab {
-    Agents,
     Reading,
-    Health,
-    Signals,
-    Data,
-    Plugin,
-    Appearance,
+    Feeds,
+    Agents,
+    Omarchy,
 }
 
 pub struct OmafeedsApp {
@@ -209,16 +230,24 @@ pub struct OmafeedsApp {
     pub search_query: String,
 
     pub feeds: Vec<Feed>,
+    pub feed_sparklines: HashMap<i64, Vec<usize>>,
+    pub breaking_pulse_until: Option<Instant>,
+    pub clipped_block_keys: HashSet<String>,
+    pub quick_peek_article_id: Option<i64>,
+    pub triage: Option<TriageSession>,
     pub collapsed_categories: HashSet<String>,
+    pub pending_delete_feed_id: Option<i64>,
     pub articles: Vec<Article>,
     pub article_page_limit: usize,
     pub article_list_end: bool,
     pub selected_article_id: Option<i64>,
+    pub related_articles_cache: Option<(i64, Vec<RelatedArticle>)>,
     pub counts: SmartCounts,
     pub subscribed_urls: HashSet<String>,
 
     // Discover & Catalog
     pub catalog_entries: Vec<CatalogEntry>,
+    pub catalog_total_count: usize,
     pub catalog_categories: Vec<(String, usize)>,
     pub selected_catalog_category: String,
     pub discover_lens: DiscoverLens,
@@ -239,6 +268,7 @@ pub struct OmafeedsApp {
     pub digest_busy: bool,
     pub show_digest_history: bool,
     pub show_breaking_wire: bool,
+    pub show_reader_ai_bar: bool,
     pub return_to_briefing: bool,
     pub breaking_articles: Vec<Article>,
 
@@ -249,6 +279,7 @@ pub struct OmafeedsApp {
     pub storylines_window_days: i64,
     pub storylines_filter_pinned: bool,
     pub return_to_storylines: bool,
+    pub return_to_research: bool,
     pub storylines_list_scroll: ScrollHandle,
     pub storylines_timeline_scroll: ScrollHandle,
 
@@ -258,12 +289,21 @@ pub struct OmafeedsApp {
     pub research_subjects: Vec<ResearchSubject>,
     pub research_edges: Vec<ProjectEdge>,
     pub research_records: Vec<ResearchRecord>,
+    pub research_clips: Vec<ResearchClip>,
     pub research_draft: Option<ProjectDraft>,
+    pub research_summary: String,
     pub research_selected_subject_id: Option<i64>,
     pub research_source_article_id: Option<i64>,
     pub research_relation: String,
     pub research_arm_link: bool,
     pub research_busy: bool,
+    /// True while the model is splitting the post, before web research starts.
+    pub research_reading: bool,
+    pub research_lens: ResearchLens,
+    pub research_dossier: Option<InvestigationDossier>,
+    pub research_local_context: LocalArchiveContext,
+    pub investigation_busy: bool,
+    pub expanded_claim_indices: HashSet<usize>,
     pub research_scroll: ScrollHandle,
 
     // Compare Coverage (local Ground News)
@@ -281,15 +321,28 @@ pub struct OmafeedsApp {
 
     // Cached local image paths (None = fetch in flight / unavailable)
     pub image_paths: HashMap<String, Option<PathBuf>>,
+    /// Feeds whose homepage was already checked for a site icon this session.
+    pub site_icon_attempted: HashSet<i64>,
+    /// Feeds already checked for a transparent header logo this session.
+    pub logo_attempted: HashSet<i64>,
+    /// Classified header logos keyed by URL. None means the file was inspected and rejected.
+    pub source_logos: HashMap<String, Option<HeaderLogo>>,
 
     // Full-article reader mode state
     pub full_fetch_busy: HashSet<i64>,
     pub full_fetch_errors: HashMap<i64, String>,
     pub full_fetch_auto_attempted: HashSet<i64>,
     pub show_rss_fallback_ids: HashSet<i64>,
-    // Floating PiP video playback (mpv + yt-dlp)
+    // Floating PiP video playback (embedded libmpv corner player + external mpv window fallback)
     pub video_player: Arc<Mutex<VideoPlayer>>,
+    pub embedded_video: Arc<Mutex<Option<EmbeddedVideoSession>>>,
+    pub embedded_video_url: Option<String>,
+    pub embedded_video_state: EmbeddedVideoSnapshot,
+    pub embedded_video_expanded: bool,
     pub playing_video_url: Option<String>,
+    pub playing_video_title: Option<String>,
+    pub playing_video_provider: VideoProvider,
+    pub video_session_seq: u64,
 
     // Modals & notifications
     pub active_modal: Option<ActiveModal>,
@@ -337,6 +390,7 @@ pub struct OmafeedsApp {
     pub health_scroll: ScrollHandle,
     pub settings_scroll: ScrollHandle,
     pub coverage_scroll: ScrollHandle,
+    pub quick_peek_scroll: ScrollHandle,
 
     // Single-instance IPC server guard (cleans up Unix socket on exit)
     _ipc_guard: Option<IpcServerGuard>,
@@ -473,18 +527,31 @@ impl OmafeedsApp {
         })
         .detach();
 
-        cx.subscribe_in(&custom_agent_input, window, |this, _, event, _window, cx| {
-            if let TextInputEvent::Changed(val) | TextInputEvent::Submit(val) = event {
-                this.settings.custom_agent_command = val.clone();
-                let _ = this.settings.save();
-                cx.notify();
+        cx.subscribe_in(&custom_agent_input, window, |this, _, event, window, cx| {
+            match event {
+                TextInputEvent::Changed(val) | TextInputEvent::Submit(val) => {
+                    this.settings.custom_agent_command = val.clone();
+                    let _ = this.settings.save();
+                    cx.notify();
+                }
+                TextInputEvent::Escape => {
+                    this.focus_handle.focus(window, cx);
+                    cx.notify();
+                }
             }
         })
         .detach();
 
-        cx.subscribe_in(&opml_path_input, window, |this, _, event, _window, cx| {
-            if let TextInputEvent::Submit(val) = event {
-                this.import_opml_from_path(val.trim(), cx);
+        cx.subscribe_in(&opml_path_input, window, |this, _, event, window, cx| {
+            match event {
+                TextInputEvent::Submit(val) => {
+                    this.import_opml_from_path(val.trim(), cx);
+                }
+                TextInputEvent::Escape => {
+                    this.focus_handle.focus(window, cx);
+                    cx.notify();
+                }
+                TextInputEvent::Changed(_) => {}
             }
         })
         .detach();
@@ -505,31 +572,59 @@ impl OmafeedsApp {
         .detach();
 
         cx.subscribe_in(&mute_keyword_input, window, |this, _, event, window, cx| {
-            if let TextInputEvent::Submit(val) = event {
-                this.add_mute_keyword(val, cx);
-                this.mute_keyword_input.update(cx, |i, cx| i.clear(window, cx));
+            match event {
+                TextInputEvent::Submit(val) => {
+                    this.add_mute_keyword(val, cx);
+                    this.mute_keyword_input.update(cx, |i, cx| i.clear(window, cx));
+                }
+                TextInputEvent::Escape => {
+                    this.focus_handle.focus(window, cx);
+                    cx.notify();
+                }
+                TextInputEvent::Changed(_) => {}
             }
         })
         .detach();
 
         cx.subscribe_in(&watchlist_topic_input, window, |this, _, event, window, cx| {
-            if let TextInputEvent::Submit(val) = event {
-                this.add_watchlist_topic(val, cx);
-                this.watchlist_topic_input.update(cx, |i, cx| i.clear(window, cx));
+            match event {
+                TextInputEvent::Submit(val) => {
+                    this.add_watchlist_topic(val, cx);
+                    this.watchlist_topic_input.update(cx, |i, cx| i.clear(window, cx));
+                }
+                TextInputEvent::Escape => {
+                    this.focus_handle.focus(window, cx);
+                    cx.notify();
+                }
+                TextInputEvent::Changed(_) => {}
             }
         })
         .detach();
 
         cx.subscribe_in(&research_title_input, window, |this, _, event, window, cx| {
-            if let TextInputEvent::Submit(_) = event {
-                this.create_research_project_from_input(window, cx);
+            match event {
+                TextInputEvent::Submit(_) => {
+                    this.create_research_project_from_input(window, cx);
+                }
+                TextInputEvent::Escape => {
+                    this.focus_handle.focus(window, cx);
+                    cx.notify();
+                }
+                TextInputEvent::Changed(_) => {}
             }
         })
         .detach();
 
         cx.subscribe_in(&research_subject_input, window, |this, _, event, window, cx| {
-            if let TextInputEvent::Submit(_) = event {
-                this.add_research_subject_from_input(window, cx);
+            match event {
+                TextInputEvent::Submit(_) => {
+                    this.add_research_subject_from_input(window, cx);
+                }
+                TextInputEvent::Escape => {
+                    this.focus_handle.focus(window, cx);
+                    cx.notify();
+                }
+                TextInputEvent::Changed(_) => {}
             }
         })
         .detach();
@@ -555,14 +650,22 @@ impl OmafeedsApp {
             nav: initial_nav,
             search_query: String::new(),
             feeds: Vec::new(),
+            feed_sparklines: HashMap::new(),
+            breaking_pulse_until: None,
+            clipped_block_keys: HashSet::new(),
+            quick_peek_article_id: None,
+            triage: None,
             collapsed_categories: HashSet::new(),
+            pending_delete_feed_id: None,
             articles: Vec::new(),
             article_page_limit: ARTICLE_PAGE_SIZE,
             article_list_end: false,
             selected_article_id: None,
+            related_articles_cache: None,
             counts: SmartCounts::default(),
             subscribed_urls: HashSet::new(),
             catalog_entries: Vec::new(),
+            catalog_total_count: 0,
             catalog_categories: Vec::new(),
             selected_catalog_category: "All".into(),
             discover_lens: DiscoverLens::Newsstand,
@@ -581,6 +684,7 @@ impl OmafeedsApp {
             digest_busy: false,
             show_digest_history: false,
             show_breaking_wire: true,
+            show_reader_ai_bar: false,
             return_to_briefing: false,
             breaking_articles: Vec::new(),
             storylines: Vec::new(),
@@ -589,6 +693,7 @@ impl OmafeedsApp {
             storylines_window_days: DEFAULT_STORYLINES_WINDOW_DAYS,
             storylines_filter_pinned: false,
             return_to_storylines: false,
+            return_to_research: false,
             storylines_list_scroll: ScrollHandle::new(),
             storylines_timeline_scroll: ScrollHandle::new(),
             research_projects: Vec::new(),
@@ -596,12 +701,20 @@ impl OmafeedsApp {
             research_subjects: Vec::new(),
             research_edges: Vec::new(),
             research_records: Vec::new(),
+            research_clips: Vec::new(),
             research_draft: None,
+            research_summary: String::new(),
             research_selected_subject_id: None,
             research_source_article_id: None,
             research_relation: "context".into(),
             research_arm_link: false,
             research_busy: false,
+            research_reading: false,
+            research_lens: ResearchLens::Claims,
+            research_dossier: None,
+            research_local_context: LocalArchiveContext::default(),
+            investigation_busy: false,
+            expanded_claim_indices: HashSet::from([0]),
             research_scroll: ScrollHandle::new(),
             coverage_cache: HashMap::new(),
             cached_coverage_keys: HashSet::new(),
@@ -613,16 +726,26 @@ impl OmafeedsApp {
             sense_busy_key: None,
             sense_error: None,
             image_paths: HashMap::new(),
+            site_icon_attempted: HashSet::new(),
+            logo_attempted: HashSet::new(),
+            source_logos: HashMap::new(),
             full_fetch_busy: HashSet::new(),
             full_fetch_errors: HashMap::new(),
             full_fetch_auto_attempted: HashSet::new(),
             show_rss_fallback_ids: HashSet::new(),
             video_player: Arc::new(Mutex::new(VideoPlayer::new())),
+            embedded_video: Arc::new(Mutex::new(None)),
+            embedded_video_url: None,
+            embedded_video_state: EmbeddedVideoSnapshot::default(),
+            embedded_video_expanded: false,
             playing_video_url: None,
+            playing_video_title: None,
+            playing_video_provider: VideoProvider::YouTube,
+            video_session_seq: 0,
             active_modal: opts.initial_modal,
             context_menu: None,
             nav_history: NavHistory::new(initial_entry),
-            settings_tab: SettingsTab::Agents,
+            settings_tab: SettingsTab::Reading,
             bar_plugin_status: BarPluginStatus::default(),
             bar_plugin_busy: false,
             feed_health: Vec::new(),
@@ -658,6 +781,7 @@ impl OmafeedsApp {
             health_scroll: ScrollHandle::new(),
             settings_scroll: ScrollHandle::new(),
             coverage_scroll: ScrollHandle::new(),
+            quick_peek_scroll: ScrollHandle::new(),
             _ipc_guard: None,
         };
 
@@ -667,6 +791,11 @@ impl OmafeedsApp {
         app.start_theme_watcher(cx);
         app.start_ipc_listener(window, cx);
         app.start_auto_refresh_loop(cx);
+        cx.background_executor()
+            .spawn(async {
+                let _ = crate::images::prune_image_cache_if_needed(250 * 1024 * 1024);
+            })
+            .detach();
 
         if let Some(article_id) = opts.initial_article_id {
             app.open_article_deep_link(article_id, window, cx);
@@ -867,18 +996,19 @@ impl OmafeedsApp {
     fn start_auto_refresh_loop(&self, cx: &mut Context<Self>) {
         cx.spawn(async move |this, cx| {
             loop {
-                let mins = this
-                    .read_with(cx, |app, _| app.settings.refresh_interval_minutes)
-                    .unwrap_or(0);
+                let Ok(mins) = this.read_with(cx, |app, _| app.settings.refresh_interval_minutes)
+                else {
+                    break;
+                };
                 let sleep_secs = if mins == 0 { 60 } else { u64::from(mins) * 60 };
                 cx.background_executor()
                     .timer(Duration::from_secs(sleep_secs))
                     .await;
-                let should_refresh = this
-                    .read_with(cx, |app, _| {
-                        app.settings.refresh_interval_minutes > 0 && !app.refreshing
-                    })
-                    .unwrap_or(false);
+                let Ok(should_refresh) = this.read_with(cx, |app, _| {
+                    app.settings.refresh_interval_minutes > 0 && !app.refreshing
+                }) else {
+                    break;
+                };
                 if should_refresh {
                     let _ = this.update(cx, |app, cx| {
                         app.refresh_all_feeds(cx);
@@ -903,6 +1033,7 @@ impl OmafeedsApp {
                     .retain(|article| !crate::signals::is_article_muted(article, muted));
             }
             self.feed_health = db.list_feed_health().unwrap_or_default();
+            self.feed_sparklines = db.feed_activity_sparklines(7).unwrap_or_default();
             self.cached_coverage_keys = db.list_cached_coverage_keys().unwrap_or_default();
             self.storylines = db.list_storylines().unwrap_or_default();
             self.research_projects = db.list_research_projects().unwrap_or_default();
@@ -922,23 +1053,43 @@ impl OmafeedsApp {
         self.reload_articles(cx);
         self.reload_catalog(cx);
         self.sync_bar_status();
+        self.backfill_site_icons(cx);
+        self.backfill_source_logos(cx);
     }
 
     pub fn reload_articles(&mut self, cx: &mut Context<Self>) {
         let muted = &self.settings.mute_keywords;
+        let prev_selected = self
+            .selected_article_id
+            .and_then(|id| self.articles.iter().find(|a| a.id == id).cloned());
         if let Ok(db) = self.storage.lock() {
-            let fetched = db
-                .query_articles_filtered(
-                    &self.nav,
-                    self.unread_only,
-                    &self.search_query,
-                    muted,
-                    self.sort_order,
-                    self.article_page_limit + 1,
-                )
-                .unwrap_or_default();
+            let fetched = match db.query_articles_filtered(
+                &self.nav,
+                self.unread_only,
+                &self.search_query,
+                muted,
+                self.sort_order,
+                self.article_page_limit + 1,
+            ) {
+                Ok(rows) => rows,
+                Err(err) => {
+                    log::warn!("article query failed: {err}");
+                    Vec::new()
+                }
+            };
             self.article_list_end = fetched.len() <= self.article_page_limit;
             self.articles = fetched.into_iter().take(self.article_page_limit).collect();
+            // When reading an article inside Unread / unread-only mode, keep it pinned
+            // across background auto-refreshes so reading isn't yanked away mid-paragraph.
+            if (self.nav == NavTarget::Unread || self.unread_only)
+                && self.search_query.is_empty()
+                && let Some(active) = prev_selected
+                && !self.articles.iter().any(|a| a.id == active.id)
+                && let Ok(Some(fresh)) = db.get_article_by_id(active.id)
+                && !crate::signals::is_article_muted(&fresh, muted)
+            {
+                self.articles.insert(0, fresh);
+            }
             if let Ok((counts, feeds)) = db.filtered_library(muted) {
                 self.counts = counts;
                 self.feeds = feeds;
@@ -968,17 +1119,39 @@ impl OmafeedsApp {
             };
         }
 
+        if let Some(id) = self.selected_article_id
+            && self
+                .related_articles_cache
+                .as_ref()
+                .map(|(cached_id, _)| *cached_id)
+                != Some(id)
+        {
+            self.refresh_related_articles_cache(id);
+        }
+        self.promote_cached_site_icons();
         if self.settings.show_thumbnails {
             self.prefetch_visible_images(cx);
             self.prefetch_selected_article_media(cx);
         }
+        self.prefetch_site_marks(cx);
         cx.notify();
+    }
+
+    pub(crate) fn refresh_related_articles_cache(&mut self, article_id: i64) {
+        let hits = self
+            .storage
+            .lock()
+            .ok()
+            .and_then(|db| db.find_related_articles(article_id, 5).ok())
+            .unwrap_or_default();
+        self.related_articles_cache = Some((article_id, hits));
     }
 
     pub fn reload_catalog(&mut self, cx: &mut Context<Self>) {
         let filter_query = self.discover_input.read(cx).text();
         if let Ok(db) = self.storage.lock() {
             self.catalog_categories = db.list_catalog_categories().unwrap_or_default();
+            self.catalog_total_count = self.catalog_categories.iter().map(|(_, c)| *c).sum();
             let cat = if self.selected_catalog_category == "All" {
                 None
             } else {
@@ -992,12 +1165,22 @@ impl OmafeedsApp {
 
     pub fn prefetch_visible_images(&mut self, cx: &mut Context<Self>) {
         let mut to_fetch = Vec::new();
-        for article in self.articles.iter().take(40) {
-            if let Some(url) = &article.image_url {
+        let mut to_warm = Vec::new();
+        for article in self.articles.iter().take(self.article_page_limit.min(120)) {
+            if let Some(url) = article.full_image_url.as_ref().or(article.image_url.as_ref()) {
+                if let Some(Some(existing)) = self.image_paths.get(url) {
+                    if peek_cached_cover_accent_hex(existing).is_none() {
+                        to_warm.push(existing.clone());
+                    }
+                    continue;
+                }
                 if self.image_paths.contains_key(url) {
                     continue;
                 }
                 if let Some(cached) = cached_path_for(url) {
+                    if peek_cached_cover_accent_hex(&cached).is_none() {
+                        to_warm.push(cached.clone());
+                    }
                     self.image_paths.insert(url.clone(), Some(cached));
                 } else {
                     self.image_paths.insert(url.clone(), None);
@@ -1018,10 +1201,19 @@ impl OmafeedsApp {
                 .chain(edition.top_stories.iter())
                 .filter_map(|s| s.image_url.as_ref());
             for url in brief_urls {
+                if let Some(Some(existing)) = self.image_paths.get(url) {
+                    if peek_cached_cover_accent_hex(existing).is_none() {
+                        to_warm.push(existing.clone());
+                    }
+                    continue;
+                }
                 if self.image_paths.contains_key(url) {
                     continue;
                 }
                 if let Some(cached) = cached_path_for(url) {
+                    if peek_cached_cover_accent_hex(&cached).is_none() {
+                        to_warm.push(cached.clone());
+                    }
                     self.image_paths.insert(url.clone(), Some(cached));
                 } else {
                     self.image_paths.insert(url.clone(), None);
@@ -1029,22 +1221,74 @@ impl OmafeedsApp {
                 }
             }
         }
+        if !to_warm.is_empty() {
+            cx.spawn(async move |this, cx| {
+                let warmed = cx
+                    .background_executor()
+                    .spawn(async move {
+                        let mut any = false;
+                        for path in to_warm.into_iter().take(48) {
+                            if warm_cover_accent_hex(&path).is_some() {
+                                any = true;
+                            }
+                        }
+                        any
+                    })
+                    .await;
+                if warmed {
+                    let _ = this.update(cx, |_, cx| cx.notify());
+                }
+            })
+            .detach();
+        }
         if to_fetch.is_empty() {
             return;
         }
+        self.spawn_parallel_image_fetches(to_fetch, cx);
+    }
+
+    fn spawn_parallel_image_fetches(&self, urls: Vec<String>, cx: &mut Context<Self>) {
+        // Fetch images in bounded parallel batches of 4 so slow hosts never serialize the queue.
         cx.spawn(async move |this, cx| {
-            for url in to_fetch {
-                let url_for_bg = url.clone();
-                let path = cx
+            for batch in urls.chunks(4) {
+                let batch_urls = batch.to_vec();
+                let results = cx
                     .background_executor()
-                    .spawn(async move { fetch_image_cached(&url_for_bg) })
+                    .spawn(async move {
+                        std::thread::scope(|scope| {
+                            let handles: Vec<_> = batch_urls
+                                .into_iter()
+                                .map(|url| {
+                                    scope.spawn(move || {
+                                        let path = fetch_image_cached(&url);
+                                        if let Some(ref p) = path {
+                                            warm_cover_accent_hex(p);
+                                            warm_icon_ink(p);
+                                        }
+                                        (url, path)
+                                    })
+                                })
+                                .collect();
+                            handles
+                                .into_iter()
+                                .filter_map(|h| h.join().ok())
+                                .collect::<Vec<_>>()
+                        })
+                    })
                     .await;
-                if let Some(p) = path {
-                    let _ = this.update(cx, |app, cx| {
-                        app.image_paths.insert(url, Some(p));
+                let mut any = false;
+                let _ = this.update(cx, |app, cx| {
+                    for (url, path) in results {
+                        if let Some(p) = path {
+                            app.note_source_logo_file(&url, &p);
+                            app.image_paths.insert(url, Some(p));
+                            any = true;
+                        }
+                    }
+                    if any {
                         cx.notify();
-                    });
-                }
+                    }
+                });
             }
         })
         .detach();
@@ -1085,7 +1329,11 @@ impl OmafeedsApp {
 
     fn apply_nav_entry(&mut self, entry: NavEntry, cx: &mut Context<Self>) {
         self.context_menu = None;
+        self.pending_delete_feed_id = None;
         self.error_message = None;
+        self.return_to_briefing = false;
+        self.return_to_storylines = false;
+        self.return_to_research = false;
         self.nav = entry.nav;
         self.unread_only = entry.unread_only;
         self.brief_scope = entry.brief_scope;
@@ -1101,13 +1349,18 @@ impl OmafeedsApp {
         self.selected_article_id = entry.selected_article_id;
         self.reload_articles(cx);
         if let Some(article_id) = entry.selected_article_id {
-            if !self.articles.iter().any(|a| a.id == article_id)
+            let mut exists = self.articles.iter().any(|a| a.id == article_id);
+            if !exists
                 && let Ok(db) = self.storage.lock()
                 && let Ok(Some(article)) = db.get_article_by_id(article_id)
             {
                 self.articles.insert(0, article);
+                exists = true;
             }
-            self.selected_article_id = Some(article_id);
+            self.selected_article_id = exists.then_some(article_id);
+            if exists {
+                self.refresh_related_articles_cache(article_id);
+            }
         }
         if self.nav == NavTarget::Discover {
             self.reload_catalog(cx);
@@ -1120,7 +1373,14 @@ impl OmafeedsApp {
     }
 
     pub fn handle_mouse_back(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.context_menu.take().is_some() {
+        if self.triage.is_some() {
+            self.close_triage(cx);
+            return;
+        }
+        if self.context_menu.take().is_some()
+            || self.pending_delete_feed_id.take().is_some()
+            || self.quick_peek_article_id.take().is_some()
+        {
             cx.notify();
             return;
         }
@@ -1141,7 +1401,10 @@ impl OmafeedsApp {
             cx.notify();
             return;
         }
-        if self.active_modal.is_some() {
+        if self.active_modal.is_some()
+            || self.quick_peek_article_id.is_some()
+            || self.triage.is_some()
+        {
             return;
         }
         self.navigate_forward(cx);
@@ -1149,8 +1412,10 @@ impl OmafeedsApp {
 
     pub fn select_nav(&mut self, target: NavTarget, cx: &mut Context<Self>) {
         self.context_menu = None;
+        self.pending_delete_feed_id = None;
         self.return_to_briefing = false;
         self.return_to_storylines = false;
+        self.return_to_research = false;
         if target == NavTarget::Research
             && !matches!(
                 self.nav,
@@ -1196,6 +1461,9 @@ impl OmafeedsApp {
         ) && self.selected_article_id.is_none()
         {
             self.selected_article_id = self.articles.first().map(|a| a.id);
+            if let Some(id) = self.selected_article_id {
+                self.refresh_related_articles_cache(id);
+            }
         }
         self.focus_mode = true;
         cx.notify();
@@ -1204,12 +1472,16 @@ impl OmafeedsApp {
     pub fn set_view_mode(&mut self, mode: PresentationMode, cx: &mut Context<Self>) {
         self.focus_mode = false;
         self.view_mode = mode;
+        self.list_scroll.set_offset(point(px(0.0), px(0.0)));
         self.settings.default_view = mode;
         let _ = self.settings.save();
         if matches!(mode, PresentationMode::TitleOnly | PresentationMode::Magazine)
             && self.selected_article_id.is_none()
         {
             self.selected_article_id = self.articles.first().map(|a| a.id);
+            if let Some(id) = self.selected_article_id {
+                self.refresh_related_articles_cache(id);
+            }
         } else if mode == PresentationMode::Cards {
             self.selected_article_id = None;
         }
@@ -1222,6 +1494,7 @@ impl OmafeedsApp {
         self.selected_article_id = Some(article_id);
         if changed {
             self.reader_scroll.set_offset(point(px(0.0), px(0.0)));
+            self.refresh_related_articles_cache(article_id);
         }
         let mut should_auto_fetch = false;
         if let Some(idx) = self.articles.iter().position(|a| a.id == article_id) {
@@ -1286,37 +1559,204 @@ impl OmafeedsApp {
         if !self.settings.show_thumbnails {
             return;
         }
+        self.enqueue_image_fetches(urls, cx);
+    }
+
+    /// Points cached site icons at their files. A `None` map entry means a fetch was started,
+    /// and it must not keep hiding an icon that has since been saved.
+    fn promote_cached_site_icons(&mut self) {
+        let pending: Vec<String> = self
+            .feeds
+            .iter()
+            .filter_map(|feed| {
+                let url = usable_site_icon_url(feed.icon_url.as_deref())?;
+                match self.image_paths.get(url) {
+                    Some(Some(_)) => None,
+                    _ => Some(url.to_string()),
+                }
+            })
+            .collect();
+        for url in pending {
+            if let Some(path) = cached_path_for(&url) {
+                self.image_paths.insert(url, Some(path));
+            }
+        }
+    }
+
+    /// Loads feed logos into the image cache. This stays on even when article thumbnails are hidden.
+    pub fn prefetch_site_marks(&mut self, cx: &mut Context<Self>) {
+        let mut urls = Vec::new();
+        let mut seen = HashSet::new();
+        for feed in &self.feeds {
+            if let Some(url) = usable_site_icon_url(feed.icon_url.as_deref())
+                && seen.insert(url.to_string())
+            {
+                urls.push(url.to_string());
+            }
+            if let Some(url) = usable_site_icon_url(feed.logo_url.as_deref())
+                && seen.insert(url.to_string())
+            {
+                urls.push(url.to_string());
+            }
+        }
+        self.enqueue_image_fetches(urls, cx);
+        self.prepare_source_logos();
+    }
+
+    /// Finds a transparent PNG logo for the reading header. Each feed is tried once per session.
+    pub fn backfill_source_logos(&mut self, cx: &mut Context<Self>) {
+        let jobs: Vec<(i64, String, Option<String>)> = self
+            .feeds
+            .iter()
+            .filter_map(|feed| {
+                if self.logo_attempted.contains(&feed.id) {
+                    return None;
+                }
+                if usable_site_icon_url(feed.logo_url.as_deref()).is_some() {
+                    return None;
+                }
+                let page = if !feed.site_url.trim().is_empty() {
+                    feed.site_url.clone()
+                } else {
+                    feed.url.clone()
+                };
+                if page.starts_with("http://") || page.starts_with("https://") {
+                    Some((feed.id, page, feed.icon_url.clone()))
+                } else {
+                    None
+                }
+            })
+            .collect();
+        if jobs.is_empty() {
+            return;
+        }
+        for (id, _, _) in &jobs {
+            self.logo_attempted.insert(*id);
+        }
+        let storage = self.storage.clone();
+        let muted = self.settings.mute_keywords.clone();
+        cx.spawn(async move |this, cx| {
+            let found = cx
+                .background_executor()
+                .spawn(async move { discover_transparent_logos(jobs) })
+                .await;
+            let _ = this.update(cx, |app, cx| {
+                let mut changed = false;
+                if let Ok(db) = storage.lock() {
+                    for (id, url) in &found {
+                        if db.set_feed_logo_if_empty(*id, url).unwrap_or(false) {
+                            changed = true;
+                        }
+                    }
+                    if changed
+                        && let Ok((_, feeds)) = db.filtered_library(&muted)
+                    {
+                        app.feeds = feeds;
+                    }
+                }
+                if changed {
+                    app.prefetch_site_marks(cx);
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// Finds a homepage icon for feeds that do not have one yet. Each feed is tried once per session.
+    pub fn backfill_site_icons(&mut self, cx: &mut Context<Self>) {
+        let jobs: Vec<(i64, String)> = self
+            .feeds
+            .iter()
+            .filter_map(|feed| {
+                if self.site_icon_attempted.contains(&feed.id) {
+                    return None;
+                }
+                if usable_site_icon_url(feed.icon_url.as_deref()).is_some() {
+                    return None;
+                }
+                let page = if !feed.site_url.trim().is_empty() {
+                    feed.site_url.clone()
+                } else {
+                    feed.url.clone()
+                };
+                if page.starts_with("http://") || page.starts_with("https://") {
+                    Some((feed.id, page))
+                } else {
+                    None
+                }
+            })
+            .collect();
+        if jobs.is_empty() {
+            return;
+        }
+        for (id, _) in &jobs {
+            self.site_icon_attempted.insert(*id);
+        }
+        let storage = self.storage.clone();
+        let muted = self.settings.mute_keywords.clone();
+        cx.spawn(async move |this, cx| {
+            let found = cx
+                .background_executor()
+                .spawn(async move { discover_site_icons(jobs) })
+                .await;
+            let _ = this.update(cx, |app, cx| {
+                let mut changed = false;
+                if let Ok(db) = storage.lock() {
+                    for (id, url) in &found {
+                        if db.set_feed_icon_if_empty(*id, url).unwrap_or(false) {
+                            changed = true;
+                        }
+                    }
+                    if changed
+                        && let Ok((_, feeds)) = db.filtered_library(&muted)
+                    {
+                        app.feeds = feeds;
+                    }
+                }
+                if changed {
+                    app.prefetch_site_marks(cx);
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn enqueue_image_fetches(&mut self, urls: Vec<String>, cx: &mut Context<Self>) {
         let mut to_fetch = Vec::new();
+        let mut to_warm = Vec::new();
         for url in urls {
-            if self.image_paths.contains_key(&url) {
+            if let Some(Some(existing)) = self.image_paths.get(&url) {
+                to_warm.push(existing.clone());
                 continue;
             }
             if let Some(cached) = cached_path_for(&url) {
+                to_warm.push(cached.clone());
                 self.image_paths.insert(url, Some(cached));
-            } else {
+            } else if !self.image_paths.contains_key(&url) {
                 self.image_paths.insert(url.clone(), None);
                 to_fetch.push(url);
             }
         }
+        if !to_warm.is_empty() {
+            cx.spawn(async move |this, cx| {
+                cx.background_executor()
+                    .spawn(async move {
+                        for path in to_warm.into_iter().take(48) {
+                            warm_cover_accent_hex(&path);
+                            warm_icon_ink(&path);
+                        }
+                    })
+                    .await;
+                let _ = this.update(cx, |_, cx| cx.notify());
+            })
+            .detach();
+        }
         if to_fetch.is_empty() {
             return;
         }
-        cx.spawn(async move |this, cx| {
-            for url in to_fetch {
-                let url_for_bg = url.clone();
-                let path = cx
-                    .background_executor()
-                    .spawn(async move { fetch_image_cached(&url_for_bg) })
-                    .await;
-                if let Some(p) = path {
-                    let _ = this.update(cx, |app, cx| {
-                        app.image_paths.insert(url, Some(p));
-                        cx.notify();
-                    });
-                }
-            }
-        })
-        .detach();
+        self.spawn_parallel_image_fetches(to_fetch, cx);
     }
 
     pub fn play_video_pip(
@@ -1326,8 +1766,150 @@ impl OmafeedsApp {
         provider: VideoProvider,
         cx: &mut Context<Self>,
     ) {
+        self.play_video_with_mode(url, title, provider, self.settings.video_pip_mode, None, cx);
+    }
+
+    pub fn play_video_with_mode(
+        &mut self,
+        url: String,
+        title: Option<String>,
+        provider: VideoProvider,
+        mode: VideoPipMode,
+        start_secs: Option<f64>,
+        cx: &mut Context<Self>,
+    ) {
+        self.stop_video_silent(cx);
+
+        let clean_title = title
+            .clone()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| format!("{} Video", provider.label()));
+        self.playing_video_title = Some(clean_title.clone());
+        self.playing_video_provider = provider;
+
+        // Try in-app corner player via libmpv when EmbeddedCorner mode is active.
+        if mode == VideoPipMode::EmbeddedCorner && has_embedded_libmpv() {
+            let backends = detect_video_backends();
+            let needs_ytdl = !matches!(provider, VideoProvider::Direct);
+            if needs_ytdl && backends.yt_dlp.is_none() {
+                self.open_article_in_browser(&url, cx);
+                self.status_message = Some(
+                    "yt-dlp not found — opened video in browser (install yt-dlp for in-app PiP)"
+                        .into(),
+                );
+                cx.notify();
+                return;
+            }
+            let (w, h) = if self.embedded_video_expanded {
+                (560, 315)
+            } else {
+                (416, 234)
+            };
+            self.video_session_seq = self.video_session_seq.wrapping_add(1).max(1);
+            let session_id = self.video_session_seq;
+            match EmbeddedVideoSession::start(
+                session_id,
+                url.clone(),
+                clean_title.clone(),
+                provider,
+                w,
+                h,
+                backends.yt_dlp,
+                start_secs,
+            ) {
+                Ok(session) => {
+                    if let Ok(mut slot) = self.embedded_video.lock() {
+                        *slot = Some(session);
+                    }
+                    self.embedded_video_url = Some(url.clone());
+                    self.playing_video_url = Some(url.clone());
+                    self.embedded_video_state = EmbeddedVideoSnapshot {
+                        loading: true,
+                        ..Default::default()
+                    };
+                    self.error_message = None;
+                    self.status_message = Some(format!(
+                        "Playing {} in {} corner",
+                        provider.label(),
+                        self.settings.video_pip_corner.label()
+                    ));
+                    cx.notify();
+
+                    let holder = self.embedded_video.clone();
+                    cx.spawn(async move |this, cx| {
+                        let mut last_seq = 0u64;
+                        let mut last_ui_tick = Instant::now();
+                        loop {
+                            cx.background_executor()
+                                .timer(Duration::from_millis(33))
+                                .await;
+                            let snap = holder
+                                .lock()
+                                .ok()
+                                .and_then(|g| {
+                                    g.as_ref()
+                                        .filter(|s| s.id == session_id)
+                                        .map(|s| s.snapshot())
+                                });
+                            let Some(snap) = snap else {
+                                break;
+                            };
+                            let frame_changed = snap.frame_seq != last_seq;
+                            let ended = snap.ended;
+                            if frame_changed || ended || last_ui_tick.elapsed() >= Duration::from_millis(250) {
+                                last_seq = snap.frame_seq;
+                                last_ui_tick = Instant::now();
+                                let updated = this.update(cx, |app, cx| {
+                                    if app.video_session_seq != session_id {
+                                        return;
+                                    }
+                                    // Drop superseded GPU texture so video frames never leak VRAM.
+                                    if frame_changed
+                                        && let Some(old) = app.embedded_video_state.frame.take()
+                                    {
+                                        cx.drop_image(old, None);
+                                    }
+                                    if ended {
+                                        if let Some(old) = snap.frame.clone() {
+                                            cx.drop_image(old, None);
+                                        }
+                                        if let Ok(mut slot) = app.embedded_video.lock() {
+                                            *slot = None;
+                                        }
+                                        app.embedded_video_url = None;
+                                        app.playing_video_url = None;
+                                        app.embedded_video_state = EmbeddedVideoSnapshot::default();
+                                        if let Some(err) = snap.error {
+                                            app.error_message = Some(format!(
+                                                "In-app video failed ({err}) — try Separate Window or Browser ↗"
+                                            ));
+                                        }
+                                    } else {
+                                        app.embedded_video_state = snap;
+                                    }
+                                    cx.notify();
+                                });
+                                if updated.is_err() || ended {
+                                    break;
+                                }
+                            }
+                        }
+                    })
+                    .detach();
+                    return;
+                }
+                Err(_) => {
+                    // Fall through to external mpv window if libmpv init fails.
+                }
+            }
+        }
+
+        // External separate-window mpv playback.
+        let corner = self.settings.video_pip_corner;
         let outcome = match self.video_player.lock() {
-            Ok(mut player) => player.play(&url, title.as_deref(), provider),
+            Ok(mut player) => {
+                player.play_in_corner(&url, Some(clean_title.as_str()), provider, corner, start_secs)
+            }
             Err(_) => LaunchOutcome::FallbackToBrowser {
                 reason: "Video player unavailable — opened in browser".into(),
             },
@@ -1341,7 +1923,7 @@ impl OmafeedsApp {
                 self.playing_video_url = Some(playing_url.clone());
                 self.error_message = None;
                 self.status_message = Some(format!(
-                    "Playing {} in floating PiP (mpv)",
+                    "Loading {} in separate PiP window (mpv)…",
                     provider.label()
                 ));
                 cx.notify();
@@ -1352,15 +1934,23 @@ impl OmafeedsApp {
                         cx.background_executor()
                             .timer(Duration::from_millis(400))
                             .await;
-                        let poll = player
-                            .lock()
-                            .map(|mut p| p.poll_status(playback_id))
-                            .unwrap_or(PlaybackPoll::NotActive);
+                        let player_bg = player.clone();
+                        let poll = cx
+                            .background_executor()
+                            .spawn(async move {
+                                player_bg
+                                    .lock()
+                                    .map(|mut p| p.poll_status(playback_id))
+                                    .unwrap_or(PlaybackPoll::NotActive)
+                            })
+                            .await;
                         match poll {
                             PlaybackPoll::Running => continue,
                             PlaybackPoll::ExitedCleanly => {
                                 let _ = this.update(cx, |app, cx| {
-                                    if app.playing_video_url.as_deref() == Some(playing_url.as_str()) {
+                                    if app.playing_video_url.as_deref() == Some(playing_url.as_str())
+                                        && app.embedded_video_url.is_none()
+                                    {
                                         app.playing_video_url = None;
                                     }
                                     cx.notify();
@@ -1369,7 +1959,9 @@ impl OmafeedsApp {
                             }
                             PlaybackPoll::ExitedWithError(msg) => {
                                 let _ = this.update(cx, |app, cx| {
-                                    if app.playing_video_url.as_deref() == Some(playing_url.as_str()) {
+                                    if app.playing_video_url.as_deref() == Some(playing_url.as_str())
+                                        && app.embedded_video_url.is_none()
+                                    {
                                         app.playing_video_url = None;
                                     }
                                     app.error_message = Some(format!(
@@ -1394,12 +1986,348 @@ impl OmafeedsApp {
         }
     }
 
-    pub fn stop_video_pip(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn stop_video_silent(&mut self, cx: &mut Context<Self>) {
+        self.video_session_seq = self.video_session_seq.wrapping_add(1).max(1);
+        if let Ok(mut slot) = self.embedded_video.lock()
+            && let Some(session) = slot.take()
+        {
+            session.stop_detached();
+        }
+        if let Some(old) = self.embedded_video_state.frame.take() {
+            cx.drop_image(old, None);
+        }
+        self.embedded_video_state = EmbeddedVideoSnapshot::default();
+        self.embedded_video_url = None;
         if let Ok(mut player) = self.video_player.lock() {
-            player.stop();
+            player.stop_detached();
         }
         self.playing_video_url = None;
-        self.status_message = Some("Stopped floating PiP video".into());
+    }
+
+    pub fn stop_video_pip(&mut self, cx: &mut Context<Self>) {
+        self.stop_video_silent(cx);
+        self.status_message = Some("Stopped PiP video".into());
+        cx.notify();
+    }
+
+    pub fn toggle_embedded_video_pause(&mut self, cx: &mut Context<Self>) {
+        if let Ok(slot) = self.embedded_video.lock()
+            && let Some(session) = slot.as_ref()
+        {
+            session.send(EmbeddedVideoCommand::TogglePause);
+            self.embedded_video_state.paused = !self.embedded_video_state.paused;
+            cx.notify();
+        }
+    }
+
+    pub fn toggle_embedded_video_mute(&mut self, cx: &mut Context<Self>) {
+        if let Ok(slot) = self.embedded_video.lock()
+            && let Some(session) = slot.as_ref()
+        {
+            session.send(EmbeddedVideoCommand::ToggleMute);
+            self.embedded_video_state.muted = !self.embedded_video_state.muted;
+            cx.notify();
+        }
+    }
+
+    pub fn seek_embedded_video(&mut self, delta_secs: f64, cx: &mut Context<Self>) {
+        if let Ok(slot) = self.embedded_video.lock()
+            && let Some(session) = slot.as_ref()
+        {
+            session.send(EmbeddedVideoCommand::SeekRelative(delta_secs));
+            self.embedded_video_state.position_secs =
+                (self.embedded_video_state.position_secs + delta_secs).max(0.0);
+            cx.notify();
+        }
+    }
+
+    pub fn seek_embedded_video_abs(&mut self, target_secs: f64, cx: &mut Context<Self>) {
+        let clamped = target_secs.max(0.0);
+        if let Ok(slot) = self.embedded_video.lock()
+            && let Some(session) = slot.as_ref()
+        {
+            session.send(EmbeddedVideoCommand::SeekAbsolute(clamped));
+            self.embedded_video_state.position_secs = clamped;
+            cx.notify();
+        }
+    }
+
+    pub fn toggle_embedded_video_size(&mut self, cx: &mut Context<Self>) {
+        self.embedded_video_expanded = !self.embedded_video_expanded;
+        let (w, h) = if self.embedded_video_expanded {
+            (560, 315)
+        } else {
+            (416, 234)
+        };
+        if let Ok(slot) = self.embedded_video.lock()
+            && let Some(session) = slot.as_ref()
+        {
+            session.send(EmbeddedVideoCommand::Resize(w, h));
+        }
+        cx.notify();
+    }
+
+    pub fn set_video_pip_corner(&mut self, corner: PipCorner, cx: &mut Context<Self>) {
+        self.settings.video_pip_corner = corner;
+        let _ = self.settings.save();
+        cx.notify();
+    }
+
+    pub fn pop_out_embedded_video(&mut self, cx: &mut Context<Self>) {
+        let Some(url) = self.embedded_video_url.clone() else {
+            return;
+        };
+        let title = self.playing_video_title.clone();
+        let provider = self.playing_video_provider;
+        let resume_pos = self.embedded_video_state.position_secs;
+        self.play_video_with_mode(
+            url,
+            title,
+            provider,
+            VideoPipMode::ExternalWindow,
+            Some(resume_pos),
+            cx,
+        );
+    }
+
+    pub fn dock_external_video_in_app(&mut self, cx: &mut Context<Self>) {
+        let Some(url) = self.playing_video_url.clone() else {
+            return;
+        };
+        let title = self.playing_video_title.clone();
+        let provider = self.playing_video_provider;
+        self.play_video_with_mode(
+            url,
+            title,
+            provider,
+            VideoPipMode::EmbeddedCorner,
+            None,
+            cx,
+        );
+    }
+
+    pub fn is_breaking_pulse_active(&self) -> bool {
+        self.breaking_pulse_until
+            .is_some_and(|until| Instant::now() < until)
+    }
+
+    pub fn clip_reader_block_to_research(
+        &mut self,
+        article_id: i64,
+        quote: String,
+        clip_key: String,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(article) = self.find_article_anywhere(article_id) else {
+            return;
+        };
+        let result = self.storage.lock().ok().and_then(|db| {
+            let project_id = if let Some(pid) = self.selected_research_project_id {
+                pid
+            } else if let Some(first) = self.research_projects.first() {
+                first.id
+            } else {
+                db.create_research_project("Reading Clips").ok()?
+            };
+            db.clip_quote_to_research(
+                project_id,
+                article.id,
+                &article.title,
+                &article.feed_title,
+                &article.url,
+                &quote,
+            )
+            .ok()
+            .map(|_| project_id)
+        });
+
+        match result {
+            Some(project_id) => {
+                self.clipped_block_keys.insert(clip_key);
+                self.selected_research_project_id = Some(project_id);
+                if let Ok(db) = self.storage.lock() {
+                    self.research_projects = db.list_research_projects().unwrap_or_default();
+                }
+                let proj_name = self
+                    .research_projects
+                    .iter()
+                    .find(|p| p.id == project_id)
+                    .map(|p| p.title.clone())
+                    .unwrap_or_else(|| "Research".into());
+                self.status_message = Some(format!("Clipped highlight to Research: {proj_name}"));
+            }
+            None => {
+                self.error_message = Some("Could not save highlight to Research".into());
+            }
+        }
+        cx.notify();
+    }
+
+    pub fn run_ai_action_for(
+        &mut self,
+        article_id: i64,
+        action: AiActionKind,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(article) = self.find_article_anywhere(article_id) {
+            self.run_ai_on_article(article, action, cx);
+        }
+    }
+
+    pub fn open_quick_peek(&mut self, article_id: i64, cx: &mut Context<Self>) {
+        if let Some(article) = self.find_article_anywhere(article_id) {
+            if let Some(url) = article.full_image_url.or(article.image_url) {
+                self.enqueue_image_fetches(vec![url], cx);
+            }
+            self.quick_peek_scroll.set_offset(point(px(0.0), px(0.0)));
+            self.quick_peek_article_id = Some(article_id);
+            cx.notify();
+        }
+    }
+
+    pub fn open_triage_deck(&mut self, cx: &mut Context<Self>) {
+        let muted = &self.settings.mute_keywords;
+        let unread = self
+            .storage
+            .lock()
+            .ok()
+            .and_then(|db| {
+                db.query_articles_filtered(
+                    &NavTarget::Unread,
+                    true,
+                    "",
+                    muted,
+                    SortOrder::NewestFirst,
+                    120,
+                )
+                .ok()
+            })
+            .unwrap_or_default();
+        let ids: Vec<i64> = unread.iter().map(|a| a.id).collect();
+        let prefetch_urls: Vec<String> = unread
+            .iter()
+            .take(6)
+            .filter_map(|article| {
+                article
+                    .full_image_url
+                    .as_ref()
+                    .or(article.image_url.as_ref())
+                    .cloned()
+            })
+            .collect();
+        if !prefetch_urls.is_empty() {
+            self.enqueue_image_fetches(prefetch_urls, cx);
+        }
+        self.quick_peek_article_id = None;
+        self.triage = Some(TriageSession::new(ids));
+        cx.notify();
+    }
+
+    pub fn close_triage(&mut self, cx: &mut Context<Self>) {
+        if self.triage.take().is_some() {
+            self.reload_articles(cx);
+        }
+    }
+
+    pub fn triage_decide(&mut self, decision: TriageDecision, cx: &mut Context<Self>) {
+        let Some(article_id) = self.triage.as_ref().and_then(|s| s.current_article_id()) else {
+            return;
+        };
+        let prev = self.find_article_anywhere(article_id);
+        let (prev_read, prev_starred, prev_later) = prev
+            .as_ref()
+            .map(|a| (a.is_read, a.is_starred, a.is_read_later))
+            .unwrap_or((false, false, false));
+
+        if self
+            .triage
+            .as_mut()
+            .and_then(|s| s.record_with_prev(decision, prev_read, prev_starred, prev_later))
+            .is_none()
+        {
+            return;
+        }
+
+        if decision != TriageDecision::Skipped {
+            if let Ok(db) = self.storage.lock() {
+                match decision {
+                    TriageDecision::Archived => {
+                        let _ = db.set_article_read(article_id, true);
+                    }
+                    TriageDecision::SavedLater => {
+                        let _ = db.set_article_read_later(article_id, true);
+                        let _ = db.set_article_read(article_id, true);
+                    }
+                    TriageDecision::Starred => {
+                        let _ = db.set_article_starred(article_id, true);
+                        let _ = db.set_article_read(article_id, true);
+                    }
+                    TriageDecision::Skipped => {}
+                }
+            }
+            for a in self
+                .articles
+                .iter_mut()
+                .chain(self.breaking_articles.iter_mut())
+            {
+                if a.id == article_id {
+                    a.is_read = true;
+                    if decision == TriageDecision::SavedLater {
+                        a.is_read_later = true;
+                    }
+                    if decision == TriageDecision::Starred {
+                        a.is_starred = true;
+                    }
+                }
+            }
+            if let Ok(db) = self.storage.lock()
+                && let Ok((counts, feeds)) = db.filtered_library(&self.settings.mute_keywords)
+            {
+                self.counts = counts;
+                self.feeds = feeds;
+            }
+            self.sync_bar_status();
+        }
+
+        // Prefetch next upcoming card image.
+        if let Some(next_id) = self.triage.as_ref().and_then(|s| s.current_article_id())
+            && let Some(next_art) = self.find_article_anywhere(next_id)
+            && let Some(url) = next_art.full_image_url.or(next_art.image_url)
+        {
+            self.enqueue_image_fetches(vec![url], cx);
+        }
+        cx.notify();
+    }
+
+    pub fn triage_undo(&mut self, cx: &mut Context<Self>) {
+        let Some(entry) = self.triage.as_mut().and_then(|s| s.undo()) else {
+            return;
+        };
+        if entry.decision != TriageDecision::Skipped {
+            if let Ok(db) = self.storage.lock() {
+                let _ = db.set_article_read(entry.article_id, entry.prev_is_read);
+                let _ = db.set_article_starred(entry.article_id, entry.prev_is_starred);
+                let _ = db.set_article_read_later(entry.article_id, entry.prev_is_read_later);
+            }
+            for a in self
+                .articles
+                .iter_mut()
+                .chain(self.breaking_articles.iter_mut())
+            {
+                if a.id == entry.article_id {
+                    a.is_read = entry.prev_is_read;
+                    a.is_starred = entry.prev_is_starred;
+                    a.is_read_later = entry.prev_is_read_later;
+                }
+            }
+            if let Ok(db) = self.storage.lock()
+                && let Ok((counts, feeds)) = db.filtered_library(&self.settings.mute_keywords)
+            {
+                self.counts = counts;
+                self.feeds = feeds;
+            }
+            self.sync_bar_status();
+        }
         cx.notify();
     }
 
@@ -1619,11 +2547,15 @@ impl OmafeedsApp {
         self.context_menu = None;
         let from_briefing = self.nav == NavTarget::AiBriefing;
         let from_storylines = self.nav == NavTarget::Storylines;
+        let from_research = self.nav == NavTarget::Research;
         self.return_to_briefing = from_briefing;
         self.return_to_storylines = from_storylines;
+        self.return_to_research = from_research;
         self.nav = NavTarget::AllArticles;
         self.unread_only = false;
         self.search_query.clear();
+        self.search_input
+            .update(cx, |inp, cx| inp.set_text(String::new(), cx));
         self.article_page_limit = ARTICLE_PAGE_SIZE;
         if self.view_mode == PresentationMode::Post {
             self.view_mode = PresentationMode::Magazine;
@@ -1921,6 +2853,9 @@ impl OmafeedsApp {
                 app.refreshing = false;
                 match summary {
                     Ok((synced, watchlist_hits)) => {
+                        if synced.new_articles > 0 {
+                            app.breaking_pulse_until = Some(Instant::now() + Duration::from_secs(45));
+                        }
                         let watch_note = if watchlist_hits > 0 {
                             format!(" · ★ {watchlist_hits} watchlist")
                         } else {
@@ -2169,6 +3104,7 @@ impl OmafeedsApp {
         let storage = self.storage.clone();
         let agent_label = self.active_agent_label();
         self.ai_busy = Some(format!("Running {} ({})…", action.label(), agent_label));
+        self.show_reader_ai_bar = true;
         self.error_message = None;
         cx.notify();
 
@@ -2429,6 +3365,7 @@ impl OmafeedsApp {
         self.active_coverage_story = Some(story);
         self.active_coverage_key = Some(cache_key.clone());
         self.coverage_error = None;
+        self.coverage_scroll.set_offset(point(px(0.0), px(0.0)));
         self.active_modal = Some(ActiveModal::CompareCoverage);
 
         if !force_refresh {
@@ -2495,7 +3432,9 @@ impl OmafeedsApp {
                             Some(format!("Coverage compared via {agent_id} (cached)"));
                     }
                     Err(err) => {
-                        app.coverage_error = Some(err.to_string());
+                        if app.active_coverage_key.as_deref() == Some(cache_key.as_str()) {
+                            app.coverage_error = Some(err.to_string());
+                        }
                     }
                 }
                 cx.notify();
@@ -2851,10 +3790,9 @@ impl OmafeedsApp {
 
         cx.spawn(async move |this, cx| {
             let mut total_added = 0usize;
-            let mut completed = 0usize;
             let total_cats = categories.len();
 
-            for category in categories {
+            for (completed, category) in categories.into_iter().enumerate() {
                 let _ = this.update(cx, |app, cx| {
                     app.discover_busy = Some(format!(
                         "Populating catalog ({}/{total_cats}): {category}…",
@@ -2889,7 +3827,6 @@ impl OmafeedsApp {
                     })
                     .await;
 
-                completed += 1;
                 match step_res {
                     Ok(added) => {
                         total_added += added;
@@ -3012,24 +3949,29 @@ impl OmafeedsApp {
                                         f.icon_url.as_deref(),
                                     ) {
                                         subscribed += 1;
+                                        let _ = db.record_feed_fetch_success(
+                                            id,
+                                            Some(&f.title),
+                                            Some(&f.site_url),
+                                            Some(&f.description),
+                                            f.icon_url.as_deref(),
+                                        );
                                         if let Ok(n) = db.upsert_articles(id, &f.articles) {
                                             new_articles += n;
                                         }
                                     }
                                 }
-                                Err(_) => {
-                                    if db
-                                        .add_feed(
-                                            &entry.title,
-                                            &entry.url,
-                                            &entry.site_url,
-                                            &entry.category,
-                                            &entry.description,
-                                            None,
-                                        )
-                                        .is_ok()
-                                    {
+                                Err(err) => {
+                                    if let Ok(id) = db.add_feed(
+                                        &entry.title,
+                                        &entry.url,
+                                        &entry.site_url,
+                                        &entry.category,
+                                        &entry.description,
+                                        None,
+                                    ) {
                                         subscribed += 1;
+                                        let _ = db.record_feed_fetch_error(id, &err.to_string());
                                     }
                                 }
                             }
@@ -3050,17 +3992,32 @@ impl OmafeedsApp {
         .detach();
     }
 
-    pub fn subscribe_category_bundle(&mut self, category: String, cx: &mut Context<Self>) {
-        let entries: Vec<CatalogEntry> = self
-            .catalog_entries
-            .iter()
+    pub fn subscribe_category_bundle(
+        &mut self,
+        category: String,
+        candidates: Vec<CatalogEntry>,
+        cx: &mut Context<Self>,
+    ) {
+        let no_shorts = self.youtube_no_shorts;
+        let entries: Vec<CatalogEntry> = candidates
+            .into_iter()
             .filter(|e| {
-                e.category == category
-                    && !self
-                        .subscribed_urls
-                        .contains(&e.url.trim_end_matches('/').to_lowercase())
+                let norm = e.url.trim_end_matches('/').to_lowercase();
+                let alt = crate::catalog::youtube_shorts_free_url(&e.url)
+                    .map(|u| u.trim_end_matches('/').to_lowercase());
+                !self.subscribed_urls.contains(&norm)
+                    && !alt
+                        .as_ref()
+                        .is_some_and(|a| self.subscribed_urls.contains(a))
             })
-            .cloned()
+            .map(|mut e| {
+                if no_shorts
+                    && let Some(clean) = crate::catalog::youtube_shorts_free_url(&e.url)
+                {
+                    e.url = clean;
+                }
+                e
+            })
             .collect();
 
         if entries.is_empty() {
@@ -3209,10 +4166,52 @@ impl OmafeedsApp {
         }
     }
 
+    pub fn open_add_feed_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.context_menu = None;
+        self.active_modal = Some(ActiveModal::AddFeed);
+        self.add_feed_url_input.update(cx, |i, cx| i.clear(window, cx));
+        self.add_feed_category_input
+            .update(cx, |i, cx| i.clear(window, cx));
+        let h = self.add_feed_url_input.read(cx).focus_handle(cx);
+        h.focus(window, cx);
+        cx.notify();
+    }
+
+    pub fn open_settings_modal(
+        &mut self,
+        tab: Option<SettingsTab>,
+        cx: &mut Context<Self>,
+    ) {
+        self.context_menu = None;
+        if let Some(tab) = tab {
+            self.settings_tab = tab;
+        }
+        self.settings_scroll.set_offset(point(px(0.0), px(0.0)));
+        self.agents = discover_agents();
+        self.reload_feed_health(cx);
+        self.refresh_bar_plugin_status(cx);
+        self.active_modal = Some(ActiveModal::Settings);
+        cx.notify();
+    }
+
     // --- Keyboard Action Handlers ---
 
+    fn has_blocking_overlay(&self) -> bool {
+        self.active_modal.is_some() || self.triage.is_some() || self.context_menu.is_some()
+    }
+
+    fn is_library_nav(&self) -> bool {
+        !matches!(
+            self.nav,
+            NavTarget::AiBriefing
+                | NavTarget::Storylines
+                | NavTarget::Discover
+                | NavTarget::Research
+        )
+    }
+
     fn on_next_article(&mut self, _: &NextArticle, _: &mut Window, cx: &mut Context<Self>) {
-        if self.articles.is_empty() {
+        if self.has_blocking_overlay() || self.quick_peek_article_id.is_some() || !self.is_library_nav() || self.articles.is_empty() {
             return;
         }
         let next_idx = match self.selected_article_id {
@@ -3225,11 +4224,12 @@ impl OmafeedsApp {
                 .unwrap_or(0),
         };
         let next_id = self.articles[next_idx].id;
+        self.list_scroll.scroll_to_item(next_idx);
         self.select_article(next_id, cx);
     }
 
     fn on_prev_article(&mut self, _: &PrevArticle, _: &mut Window, cx: &mut Context<Self>) {
-        if self.articles.is_empty() {
+        if self.has_blocking_overlay() || self.quick_peek_article_id.is_some() || !self.is_library_nav() || self.articles.is_empty() {
             return;
         }
         let prev_idx = match self.selected_article_id {
@@ -3242,16 +4242,41 @@ impl OmafeedsApp {
                 .unwrap_or(0),
         };
         let prev_id = self.articles[prev_idx].id;
+        self.list_scroll.scroll_to_item(prev_idx);
         self.select_article(prev_id, cx);
     }
 
     fn on_toggle_read(&mut self, _: &ToggleRead, _: &mut Window, cx: &mut Context<Self>) {
+        if self.has_blocking_overlay() {
+            return;
+        }
+        if let Some(id) = self.quick_peek_article_id {
+            self.toggle_read_for(id, cx);
+            return;
+        }
+        if !self.is_library_nav() {
+            return;
+        }
         if let Some(id) = self.selected_article_id {
             self.toggle_read_for(id, cx);
         }
     }
 
     fn on_toggle_star(&mut self, _: &ToggleStar, _: &mut Window, cx: &mut Context<Self>) {
+        if self.active_modal.is_some() || self.context_menu.is_some() {
+            return;
+        }
+        if self.triage.is_some() {
+            self.triage_decide(TriageDecision::Starred, cx);
+            return;
+        }
+        if let Some(id) = self.quick_peek_article_id {
+            self.toggle_star_for(id, cx);
+            return;
+        }
+        if !self.is_library_nav() {
+            return;
+        }
         if let Some(id) = self.selected_article_id {
             self.toggle_star_for(id, cx);
         }
@@ -3263,12 +4288,41 @@ impl OmafeedsApp {
         _: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.active_modal.is_some() || self.context_menu.is_some() {
+            return;
+        }
+        if self.triage.is_some() {
+            self.triage_decide(TriageDecision::SavedLater, cx);
+            return;
+        }
+        if let Some(id) = self.quick_peek_article_id {
+            self.toggle_read_later_for(id, cx);
+            return;
+        }
+        if !self.is_library_nav() {
+            return;
+        }
         if let Some(id) = self.selected_article_id {
             self.toggle_read_later_for(id, cx);
         }
     }
 
     fn on_open_external(&mut self, _: &OpenExternal, _: &mut Window, cx: &mut Context<Self>) {
+        if self.active_modal.is_some() || self.context_menu.is_some() {
+            return;
+        }
+        if let Some(id) = self.triage.as_ref().and_then(|s| s.current_article_id()) {
+            if let Some(url) = self.find_article_anywhere(id).map(|a| a.url) {
+                self.open_article_in_browser(&url, cx);
+            }
+            return;
+        }
+        if let Some(id) = self.quick_peek_article_id {
+            if let Some(url) = self.find_article_anywhere(id).map(|a| a.url) {
+                self.open_article_in_browser(&url, cx);
+            }
+            return;
+        }
         if let Some(url) = self.selected_article().map(|a| a.url.clone()) {
             self.open_article_in_browser(&url, cx);
         }
@@ -3280,13 +4334,30 @@ impl OmafeedsApp {
         _: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.has_blocking_overlay() {
+            return;
+        }
+        if let Some(id) = self.quick_peek_article_id {
+            self.fetch_full_article_for(id, false, cx);
+            return;
+        }
+        if !self.is_library_nav() {
+            return;
+        }
         if let Some(id) = self.selected_article_id {
             self.fetch_full_article_for(id, false, cx);
         }
     }
 
     fn on_play_video(&mut self, _: &PlayVideo, _: &mut Window, cx: &mut Context<Self>) {
-        let Some(article) = self.selected_article().cloned() else {
+        if self.has_blocking_overlay() {
+            return;
+        }
+        let target_article = self
+            .quick_peek_article_id
+            .and_then(|id| self.find_article_anywhere(id))
+            .or_else(|| self.selected_article().cloned());
+        let Some(article) = target_article else {
             return;
         };
         let blocks = parse_content_blocks(
@@ -3316,14 +4387,24 @@ impl OmafeedsApp {
     }
 
     fn on_refresh_all(&mut self, _: &RefreshAll, _: &mut Window, cx: &mut Context<Self>) {
+        if self.has_blocking_overlay() {
+            return;
+        }
         self.refresh_all_feeds(cx);
     }
 
     fn on_mark_all_read(&mut self, _: &MarkAllRead, _: &mut Window, cx: &mut Context<Self>) {
+        if self.has_blocking_overlay() || self.quick_peek_article_id.is_some() || !self.is_library_nav() {
+            return;
+        }
         self.mark_all_current_read(cx);
     }
 
     fn on_focus_search(&mut self, _: &FocusSearch, window: &mut Window, cx: &mut Context<Self>) {
+        if self.has_blocking_overlay() {
+            return;
+        }
+        self.quick_peek_article_id = None;
         if self.nav == NavTarget::Discover {
             let h = self.discover_input.read(cx).focus_handle(cx);
             h.focus(window, cx);
@@ -3334,21 +4415,26 @@ impl OmafeedsApp {
     }
 
     fn on_open_add_feed(&mut self, _: &OpenAddFeed, window: &mut Window, cx: &mut Context<Self>) {
-        self.active_modal = Some(ActiveModal::AddFeed);
-        self.add_feed_url_input.update(cx, |i, cx| i.clear(window, cx));
-        let h = self.add_feed_url_input.read(cx).focus_handle(cx);
-        h.focus(window, cx);
-        cx.notify();
+        if self.has_blocking_overlay() {
+            return;
+        }
+        self.quick_peek_article_id = None;
+        self.open_add_feed_modal(window, cx);
     }
 
     fn on_open_settings(&mut self, _: &OpenSettings, _: &mut Window, cx: &mut Context<Self>) {
-        self.agents = discover_agents();
-        self.reload_feed_health(cx);
-        self.active_modal = Some(ActiveModal::Settings);
-        cx.notify();
+        if self.active_modal == Some(ActiveModal::CommandPalette) {
+            return;
+        }
+        self.triage = None;
+        self.quick_peek_article_id = None;
+        self.open_settings_modal(None, cx);
     }
 
     fn on_toggle_shortcuts(&mut self, _: &ToggleShortcuts, _: &mut Window, cx: &mut Context<Self>) {
+        if self.active_modal.is_some() && self.active_modal != Some(ActiveModal::Shortcuts) {
+            return;
+        }
         self.active_modal = if self.active_modal == Some(ActiveModal::Shortcuts) {
             None
         } else {
@@ -3363,11 +4449,19 @@ impl OmafeedsApp {
         _: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.has_blocking_overlay() {
+            return;
+        }
         self.toggle_focus_mode(cx);
     }
 
     fn on_close_overlay(&mut self, _: &CloseOverlay, window: &mut Window, cx: &mut Context<Self>) {
-        if self.context_menu.take().is_some() {
+        if self.triage.is_some() {
+            self.close_triage(cx);
+        } else if self.context_menu.take().is_some()
+            || self.pending_delete_feed_id.take().is_some()
+            || self.quick_peek_article_id.take().is_some()
+        {
             cx.notify();
         } else if self.active_modal.is_some() {
             self.active_modal = None;
@@ -3386,11 +4480,86 @@ impl OmafeedsApp {
         }
     }
 
+    fn on_open_triage(&mut self, _: &OpenTriage, _: &mut Window, cx: &mut Context<Self>) {
+        if self.active_modal.is_some() || self.context_menu.is_some() {
+            return;
+        }
+        if self.triage.is_some() {
+            self.close_triage(cx);
+        } else {
+            self.open_triage_deck(cx);
+        }
+    }
+
+    fn on_quick_peek(&mut self, _: &QuickPeek, _: &mut Window, cx: &mut Context<Self>) {
+        if self.active_modal.is_some() || self.context_menu.is_some() {
+            return;
+        }
+        if self.triage.is_some() {
+            self.triage_decide(TriageDecision::Skipped, cx);
+            return;
+        }
+        if self.quick_peek_article_id.is_some() {
+            self.quick_peek_article_id = None;
+            cx.notify();
+        } else if let Some(id) = self.selected_article_id {
+            self.open_quick_peek(id, cx);
+        }
+    }
+
+    fn on_triage_archive(&mut self, _: &TriageArchive, _: &mut Window, cx: &mut Context<Self>) {
+        if self.active_modal.is_some() || self.context_menu.is_some() {
+            return;
+        }
+        if self.triage.is_some() {
+            self.triage_decide(TriageDecision::Archived, cx);
+        }
+    }
+
+    fn on_triage_undo(&mut self, _: &TriageUndo, _: &mut Window, cx: &mut Context<Self>) {
+        if self.active_modal.is_some() || self.context_menu.is_some() {
+            return;
+        }
+        if self.triage.is_some() {
+            self.triage_undo(cx);
+        }
+    }
+
+    fn on_triage_open_full(&mut self, _: &TriageOpenFull, _: &mut Window, cx: &mut Context<Self>) {
+        if self.active_modal.is_some() || self.context_menu.is_some() {
+            return;
+        }
+        if let Some(session) = &self.triage {
+            if let Some(id) = session.current_article_id() {
+                self.triage = None;
+                self.open_article_in_reader(id, cx);
+            } else {
+                // Dismiss completion card on Enter and sync the library list.
+                self.close_triage(cx);
+            }
+            return;
+        }
+        if let Some(id) = self.quick_peek_article_id.take() {
+            self.open_article_in_reader(id, cx);
+        }
+    }
+
     fn on_quit(&mut self, _: &QuitApp, _: &mut Window, cx: &mut Context<Self>) {
+        self.stop_video_silent(cx);
+        cx.quit();
+    }
+}
+
+impl Drop for OmafeedsApp {
+    fn drop(&mut self) {
+        if let Ok(mut slot) = self.embedded_video.lock()
+            && let Some(mut session) = slot.take()
+        {
+            session.stop();
+        }
         if let Ok(mut player) = self.video_player.lock() {
             player.stop();
         }
-        cx.quit();
     }
 }
 
@@ -3434,37 +4603,59 @@ impl Render for OmafeedsApp {
             .on_action(cx.listener(Self::on_quit))
             .on_action(cx.listener(Self::on_toggle_command_palette))
             .on_action(cx.listener(|this, _: &ViewTitleList, _, cx| {
-                this.set_view_mode(PresentationMode::TitleOnly, cx);
+                if !this.has_blocking_overlay() {
+                    this.set_view_mode(PresentationMode::TitleOnly, cx);
+                }
             }))
             .on_action(cx.listener(|this, _: &ViewMagazine, _, cx| {
-                this.set_view_mode(PresentationMode::Magazine, cx);
+                if !this.has_blocking_overlay() {
+                    this.set_view_mode(PresentationMode::Magazine, cx);
+                }
             }))
             .on_action(cx.listener(|this, _: &ViewCards, _, cx| {
-                this.set_view_mode(PresentationMode::Cards, cx);
+                if !this.has_blocking_overlay() {
+                    this.set_view_mode(PresentationMode::Cards, cx);
+                }
             }))
             .on_action(cx.listener(|this, _: &ViewPost, _, cx| {
-                this.set_view_mode(PresentationMode::Post, cx);
+                if !this.has_blocking_overlay() {
+                    this.set_view_mode(PresentationMode::Post, cx);
+                }
             }))
             .on_action(cx.listener(|this, _: &GoAllArticles, _, cx| {
-                this.select_nav(NavTarget::AllArticles, cx);
+                if !this.has_blocking_overlay() {
+                    this.select_nav(NavTarget::AllArticles, cx);
+                }
             }))
             .on_action(cx.listener(|this, _: &GoUnread, _, cx| {
-                this.select_nav(NavTarget::Unread, cx);
+                if !this.has_blocking_overlay() {
+                    this.select_nav(NavTarget::Unread, cx);
+                }
             }))
             .on_action(cx.listener(|this, _: &GoStarred, _, cx| {
-                this.select_nav(NavTarget::Starred, cx);
+                if !this.has_blocking_overlay() {
+                    this.select_nav(NavTarget::Starred, cx);
+                }
             }))
             .on_action(cx.listener(|this, _: &GoDiscover, _, cx| {
-                this.select_nav(NavTarget::Discover, cx);
+                if !this.has_blocking_overlay() {
+                    this.select_nav(NavTarget::Discover, cx);
+                }
             }))
             .on_action(cx.listener(|this, _: &GoBriefing, _, cx| {
-                this.select_nav(NavTarget::AiBriefing, cx);
+                if !this.has_blocking_overlay() {
+                    this.select_nav(NavTarget::AiBriefing, cx);
+                }
             }))
             .on_action(cx.listener(|this, _: &GoStorylines, _, cx| {
-                this.select_nav(NavTarget::Storylines, cx);
+                if !this.has_blocking_overlay() {
+                    this.select_nav(NavTarget::Storylines, cx);
+                }
             }))
             .on_action(cx.listener(|this, _: &GoResearch, _, cx| {
-                this.select_nav(NavTarget::Research, cx);
+                if !this.has_blocking_overlay() {
+                    this.select_nav(NavTarget::Research, cx);
+                }
             }))
             .on_action(cx.listener(|this, _: &NavigateBack, window, cx| {
                 this.handle_mouse_back(window, cx);
@@ -3473,9 +4664,23 @@ impl Render for OmafeedsApp {
                 this.handle_mouse_forward(window, cx);
             }))
             .on_action(cx.listener(|this, _: &AiSummarizeCurrent, _, cx| {
-                this.run_ai_on_selected(AiActionKind::Summarize, cx);
+                if this.active_modal.is_some() || this.context_menu.is_some() {
+                    return;
+                }
+                if let Some(id) = this.triage.as_ref().and_then(|s| s.current_article_id()) {
+                    this.run_ai_action_for(id, AiActionKind::Summarize, cx);
+                } else if let Some(id) = this.quick_peek_article_id {
+                    this.run_ai_action_for(id, AiActionKind::Summarize, cx);
+                } else if this.is_library_nav() {
+                    this.run_ai_on_selected(AiActionKind::Summarize, cx);
+                }
             }))
             .on_action(cx.listener(Self::on_toggle_focus_mode))
+            .on_action(cx.listener(Self::on_open_triage))
+            .on_action(cx.listener(Self::on_quick_peek))
+            .on_action(cx.listener(Self::on_triage_archive))
+            .on_action(cx.listener(Self::on_triage_undo))
+            .on_action(cx.listener(Self::on_triage_open_full))
             .on_mouse_down(
                 MouseButton::Navigate(NavigationDirection::Back),
                 cx.listener(|this, _, window, cx| {
@@ -3493,7 +4698,7 @@ impl Render for OmafeedsApp {
             .flex_row()
             .size_full()
             .font_family(t.ui_font.clone())
-            .bg(t.bg)
+            .bg(t.canvas_bg())
             .text_color(t.fg)
             .when(!self.focus_mode, |el| {
                 el.child(self.render_sidebar(window, cx))
@@ -3505,7 +4710,7 @@ impl Render for OmafeedsApp {
                     .flex_1()
                     .min_w(px(0.0))
                     .h_full()
-                    .bg(t.bg)
+                    .bg(t.canvas_bg())
                     .child(workspace)
                     .when(
                         self.status_message.is_some() || self.error_message.is_some(),
@@ -3513,8 +4718,20 @@ impl Render for OmafeedsApp {
                     ),
             );
 
+        if let Some(peek) = self.render_quick_peek_overlay(cx) {
+            root = root.child(peek);
+        }
+
+        if let Some(triage_el) = self.render_triage_overlay(cx) {
+            root = root.child(triage_el);
+        }
+
         if let Some(modal) = self.active_modal {
             root = root.child(self.render_modal_backdrop(modal, window, cx));
+        }
+
+        if let Some(pip) = self.render_pip_overlay(cx) {
+            root = root.child(pip);
         }
 
         if let Some(menu) = self.context_menu.clone() {
@@ -3556,20 +4773,47 @@ fn edition_keep_ids(edition: &DailyBriefEdition) -> Vec<i64> {
     ids
 }
 
+/// One line for the footer. Drops clap usage dumps that follow an agent error.
+fn brief_status(text: &str) -> String {
+    let mut kept = String::new();
+    for line in text.lines() {
+        let line = line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        if line.starts_with("Usage:") || line.starts_with("For more information") {
+            break;
+        }
+        if !kept.is_empty() {
+            kept.push(' ');
+        }
+        kept.push_str(line);
+    }
+    if kept.chars().count() > 280 {
+        let mut out: String = kept.chars().take(279).collect();
+        out.push('…');
+        return out;
+    }
+    kept
+}
+
 impl OmafeedsApp {
     fn render_status_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let t = &self.theme;
         let is_err = self.error_message.is_some();
-        let text = self
-            .error_message
-            .clone()
-            .or_else(|| self.status_message.clone())
-            .unwrap_or_default();
+        let text = brief_status(
+            &self
+                .error_message
+                .clone()
+                .or_else(|| self.status_message.clone())
+                .unwrap_or_default(),
+        );
 
         div()
             .flex()
             .items_center()
             .justify_between()
+            .gap_3()
             .px_4()
             .py_1p5()
             .bg(if is_err {
@@ -3585,7 +4829,13 @@ impl OmafeedsApp {
             })
             .text_xs()
             .text_color(if is_err { t.red } else { t.fg_muted })
-            .child(text)
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .text_ellipsis()
+                    .child(text),
+            )
             .child(
                 div()
                     .id("dismiss-status")

@@ -1,3 +1,4 @@
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow};
@@ -5,6 +6,7 @@ use chrono::{DateTime, Utc};
 use scraper::{ElementRef, Html, Node, Selector};
 use url::Url;
 
+use crate::images::inspect_transparent_png;
 use crate::models::{ContentBlock, truncate_clean};
 use crate::video::{
     append_unique_video, extract_entry_video_tag, extract_html5_video, extract_iframe_video,
@@ -54,14 +56,446 @@ fn read_limited_body(resp: reqwest::blocking::Response, what: &str) -> Result<Ve
     Ok(buf)
 }
 
+fn is_safe_public_ipv4(ip: std::net::Ipv4Addr) -> bool {
+    !(ip.is_loopback()
+        || ip.is_private()
+        || ip.is_link_local()
+        || ip.is_broadcast()
+        || ip.is_unspecified()
+        || ip.is_multicast()
+        || (ip.octets()[0] == 100 && (ip.octets()[1] & 0b1100_0000) == 64))
+}
+
+/// Blocks loopback, RFC1918, link-local, metadata, and local-domain URLs so untrusted
+/// RSS feeds or HTML redirects cannot trigger SSRF requests against local services.
+pub fn is_safe_public_url(url: &Url) -> bool {
+    if !matches!(url.scheme(), "http" | "https") {
+        return false;
+    }
+    let Some(host) = url.host() else {
+        return false;
+    };
+    match host {
+        url::Host::Domain(domain) => {
+            let lower = domain.trim_end_matches('.').to_ascii_lowercase();
+            !(lower.is_empty()
+                || lower == "localhost"
+                || lower.ends_with(".localhost")
+                || lower.ends_with(".local")
+                || lower.ends_with(".internal"))
+        }
+        url::Host::Ipv4(ip) => is_safe_public_ipv4(ip),
+        url::Host::Ipv6(ip) => {
+            if let Some(v4) = ip.to_ipv4_mapped() {
+                return is_safe_public_ipv4(v4);
+            }
+            let seg0 = ip.segments()[0];
+            let is_unique_local = (seg0 & 0xfe00) == 0xfc00;
+            let is_link_local = (seg0 & 0xffc0) == 0xfe80;
+            !(ip.is_loopback()
+                || ip.is_unspecified()
+                || ip.is_multicast()
+                || is_unique_local
+                || is_link_local)
+        }
+    }
+}
+
+pub(crate) fn safe_redirect_policy(max_hops: usize) -> reqwest::redirect::Policy {
+    reqwest::redirect::Policy::custom(move |attempt| {
+        if attempt.previous().len() >= max_hops {
+            attempt.error("too many redirects")
+        } else if !is_safe_public_url(attempt.url()) {
+            attempt.error("blocked redirect to private or local address")
+        } else {
+            attempt.follow()
+        }
+    })
+}
+
 pub fn http_client() -> Result<reqwest::blocking::Client> {
-    reqwest::blocking::Client::builder()
-        .timeout(Duration::from_secs(12))
-        .connect_timeout(Duration::from_secs(6))
-        .redirect(reqwest::redirect::Policy::limited(6))
-        .user_agent("Omafeeds/0.1 (+https://omarchy.org; RSS/Atom Reader)")
-        .build()
-        .context("creating HTTP client")
+    static CLIENT: std::sync::OnceLock<Result<reqwest::blocking::Client, String>> =
+        std::sync::OnceLock::new();
+    CLIENT
+        .get_or_init(|| {
+            reqwest::blocking::Client::builder()
+                .timeout(Duration::from_secs(12))
+                .connect_timeout(Duration::from_secs(6))
+                .redirect(safe_redirect_policy(6))
+                .user_agent("Omafeeds/0.1 (+https://omarchy.org; RSS/Atom Reader)")
+                .build()
+                .map_err(|e| format!("creating HTTP client: {e}"))
+        })
+        .clone()
+        .map_err(|e| anyhow!(e))
+}
+
+fn fast_http_client() -> Option<reqwest::blocking::Client> {
+    static CLIENT: std::sync::OnceLock<Option<reqwest::blocking::Client>> =
+        std::sync::OnceLock::new();
+    CLIENT
+        .get_or_init(|| {
+            reqwest::blocking::Client::builder()
+                .timeout(Duration::from_secs(4))
+                .connect_timeout(Duration::from_secs(3))
+                .redirect(safe_redirect_policy(4))
+                .user_agent("Omafeeds/0.1 (+https://omarchy.org; RSS/Atom Reader)")
+                .build()
+                .ok()
+        })
+        .clone()
+}
+
+/// An HTTP icon the reader can draw. Anything else falls back to the site initial.
+pub fn usable_site_icon_url(icon_url: Option<&str>) -> Option<&str> {
+    let url = icon_url?.trim();
+    if url.starts_with("https://") || url.starts_with("http://") {
+        Some(url)
+    } else {
+        None
+    }
+}
+
+/// First letter of a site name, used when no logo is stored yet.
+pub fn site_initial(title: &str) -> String {
+    title
+        .chars()
+        .find(|ch| ch.is_alphanumeric())
+        .map(|ch| ch.to_uppercase().to_string())
+        .unwrap_or_else(|| "•".into())
+}
+
+/// Stable palette slot so one site keeps the same mark color.
+pub fn site_mark_slot(title: &str, slots: usize) -> usize {
+    if slots == 0 {
+        return 0;
+    }
+    let mut hash: u32 = 2_166_136_261;
+    for byte in title.trim().bytes() {
+        hash ^= u32::from(byte);
+        hash = hash.wrapping_mul(16_777_619);
+    }
+    (hash as usize) % slots
+}
+
+/// Picks the best site icon declared in a page's `<link rel>` tags.
+pub fn choose_site_icon_from_html(html: &str, base_url: &str) -> Option<String> {
+    let base = Url::parse(base_url).ok()?;
+    let document = Html::parse_document(html);
+    let selector = Selector::parse("link[href]").ok()?;
+    let mut best_score = 0i32;
+    let mut best: Option<String> = None;
+    for element in document.select(&selector) {
+        let rel = element.attr("rel").unwrap_or("").to_ascii_lowercase();
+        if !rel.split_whitespace().any(|token| token.contains("icon")) {
+            continue;
+        }
+        let href = element.attr("href").unwrap_or("").trim();
+        if href.is_empty() || href.starts_with("data:") {
+            continue;
+        }
+        let Ok(absolute) = base.join(href) else {
+            continue;
+        };
+        if absolute.scheme() != "http" && absolute.scheme() != "https" {
+            continue;
+        }
+        let score = icon_link_score(
+            &rel,
+            element.attr("type").unwrap_or(""),
+            absolute.as_str(),
+            element.attr("sizes").unwrap_or(""),
+        );
+        if score > best_score {
+            best_score = score;
+            best = Some(absolute.to_string());
+        }
+    }
+    best
+}
+
+fn icon_link_score(rel: &str, mime: &str, url: &str, sizes: &str) -> i32 {
+    let mime = mime.to_ascii_lowercase();
+    let path = url.split(['?', '#']).next().unwrap_or(url).to_ascii_lowercase();
+    let mut score = 10;
+    if rel.contains("apple-touch-icon") {
+        score += 40;
+    } else if rel.split_whitespace().any(|token| token == "icon") {
+        score += 30;
+    }
+    if mime.contains("png") || path.ends_with(".png") {
+        score += 30;
+    } else if mime.contains("webp") || path.ends_with(".webp") {
+        score += 24;
+    } else if mime.contains("jpeg") || path.ends_with(".jpg") || path.ends_with(".jpeg") {
+        score += 22;
+    } else if mime.contains("gif") || path.ends_with(".gif") {
+        score += 18;
+    } else if mime.contains("svg") || path.ends_with(".svg") {
+        score += 8;
+    } else if mime.contains("icon") || path.ends_with(".ico") {
+        score += 4;
+    }
+    if rel.contains("mask-icon") {
+        score -= 20;
+    }
+    if let Some(px) = sizes
+        .split(['x', 'X'])
+        .next()
+        .and_then(|value| value.trim().parse::<i32>().ok())
+        && (16..=256).contains(&px)
+    {
+        score += px.min(128) / 16;
+    }
+    score
+}
+
+/// PNG icon URLs from a page, best header-logo candidate first. Apple touch icons are last
+/// because they are usually opaque squares.
+pub fn png_logo_candidates(html: &str, base_url: &str) -> Vec<String> {
+    let Ok(base) = Url::parse(base_url) else {
+        return Vec::new();
+    };
+    let document = Html::parse_document(html);
+    let Ok(selector) = Selector::parse("link[href]") else {
+        return Vec::new();
+    };
+    let mut ranked: Vec<(i32, String)> = Vec::new();
+    for element in document.select(&selector) {
+        let rel = element.attr("rel").unwrap_or("").to_ascii_lowercase();
+        if !rel.split_whitespace().any(|token| token.contains("icon")) {
+            continue;
+        }
+        let href = element.attr("href").unwrap_or("").trim();
+        if href.is_empty() || href.starts_with("data:") {
+            continue;
+        }
+        let Ok(absolute) = base.join(href) else {
+            continue;
+        };
+        if absolute.scheme() != "http" && absolute.scheme() != "https" {
+            continue;
+        }
+        let mime = element.attr("type").unwrap_or("").to_ascii_lowercase();
+        let path = absolute
+            .path()
+            .rsplit('/')
+            .next()
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        let looks_png = mime.contains("png") || path.ends_with(".png");
+        if !looks_png || rel.contains("mask-icon") {
+            continue;
+        }
+        let mut score = 20;
+        if rel.split_whitespace().any(|token| token == "icon") {
+            score += 30;
+        }
+        if rel.contains("apple-touch-icon") {
+            score -= 25;
+        }
+        if let Some(px) = element
+            .attr("sizes")
+            .unwrap_or("")
+            .split(['x', 'X'])
+            .next()
+            .and_then(|value| value.trim().parse::<i32>().ok())
+            && (32..=512).contains(&px)
+        {
+            score += 8;
+        }
+        let url = absolute.to_string();
+        if ranked.iter().any(|(_, existing)| existing == &url) {
+            continue;
+        }
+        ranked.push((score, url));
+    }
+    ranked.sort_by_key(|a| std::cmp::Reverse(a.0));
+    ranked.into_iter().map(|(_, url)| url).take(4).collect()
+}
+
+fn fetch_image_bytes(url: &str) -> Option<Vec<u8>> {
+    let parsed = Url::parse(url).ok()?;
+    if !is_safe_public_url(&parsed) {
+        return None;
+    }
+    let client = fast_http_client()?;
+    let resp = client.get(url).send().ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    let content_type = resp
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if content_type.contains("jpeg") || content_type.contains("gif") || content_type.contains("svg") {
+        return None;
+    }
+    let bytes = read_limited_body(resp, url).ok()?;
+    if bytes.len() > 1024 * 1024 {
+        return None;
+    }
+    Some(bytes)
+}
+
+fn origin_url_for(page_url: &str) -> Option<String> {
+    let url = Url::parse(page_url.trim()).ok()?;
+    if !is_safe_public_url(&url) {
+        return None;
+    }
+    let host = url.host_str()?;
+    match url.port() {
+        Some(port) => Some(format!("{}://{host}:{port}/", url.scheme())),
+        None => Some(format!("{}://{host}/", url.scheme())),
+    }
+}
+
+fn page_html(page_url: &str) -> Option<(String, String)> {
+    let origin = origin_url_for(page_url)?;
+    let client = fast_http_client()?;
+    let resp = client.get(&origin).send().ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    let final_url = resp.url().to_string();
+    let bytes = read_limited_body(resp, &final_url).ok()?;
+    Some((String::from_utf8_lossy(&bytes).into_owned(), final_url))
+}
+
+/// Picks a transparent PNG logo for one source. `known_icon` is checked first.
+pub fn discover_transparent_logo(page_url: &str, known_icon: Option<&str>) -> Option<String> {
+    let mut candidates = Vec::new();
+    if let Some(icon) = usable_site_icon_url(known_icon) {
+        let path = icon.split(['?', '#']).next().unwrap_or(icon).to_ascii_lowercase();
+        if !path.ends_with(".jpg")
+            && !path.ends_with(".jpeg")
+            && !path.ends_with(".gif")
+            && !path.ends_with(".svg")
+            && !path.ends_with(".ico")
+        {
+            candidates.push(icon.to_string());
+        }
+    }
+    if let Some((html, final_url)) = page_html(page_url) {
+        for url in png_logo_candidates(&html, &final_url) {
+            if !candidates.iter().any(|existing| existing == &url) {
+                candidates.push(url);
+            }
+        }
+    }
+    let mut best: Option<(String, u32)> = None;
+    for url in candidates.into_iter().take(4) {
+        let Some(bytes) = fetch_image_bytes(&url) else {
+            continue;
+        };
+        let Some(logo) = inspect_transparent_png(&bytes) else {
+            continue;
+        };
+        let short_side = logo.width.min(logo.height);
+        if best.as_ref().is_none_or(|(_, size)| short_side > *size) {
+            best = Some((url, short_side));
+        }
+    }
+    best.map(|(url, _)| url)
+}
+
+/// Resolves transparent header logos. Each job is `(feed_id, page_url, known_icon)`.
+pub fn discover_transparent_logos(jobs: Vec<(i64, String, Option<String>)>) -> Vec<(i64, String)> {
+    if jobs.is_empty() {
+        return Vec::new();
+    }
+    let worker_count = jobs.len().min(4);
+    let next = AtomicUsize::new(0);
+    let mut found = Vec::new();
+    std::thread::scope(|scope| {
+        let mut handles = Vec::with_capacity(worker_count);
+        for _ in 0..worker_count {
+            let jobs_ref = &jobs;
+            let next_ref = &next;
+            handles.push(scope.spawn(move || {
+                let mut local = Vec::new();
+                loop {
+                    let index = next_ref.fetch_add(1, Ordering::Relaxed);
+                    if index >= jobs_ref.len() {
+                        break;
+                    }
+                    let (id, ref page, ref icon) = jobs_ref[index];
+                    if let Some(logo) = discover_transparent_logo(page, icon.as_deref()) {
+                        local.push((id, logo));
+                    }
+                }
+                local
+            }));
+        }
+        for handle in handles {
+            if let Ok(batch) = handle.join() {
+                found.extend(batch);
+            }
+        }
+    });
+    found
+}
+
+/// Looks up a raster or SVG site icon from the site's front page. No network when the URL is not http(s).
+pub fn discover_site_icon(page_url: &str) -> Option<String> {
+    let origin = origin_url_for(page_url)?;
+    let client = fast_http_client()?;
+    let resp = client.get(&origin).send().ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    let final_url = resp.url().clone();
+    let content_type = resp
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if content_type.starts_with("image/") {
+        return Some(final_url.to_string());
+    }
+    let bytes = read_limited_body(resp, final_url.as_str()).ok()?;
+    let html = String::from_utf8_lossy(&bytes);
+    choose_site_icon_from_html(&html, final_url.as_str())
+}
+
+/// Resolves missing site icons for a batch of feeds. Each job is `(feed_id, page_url)`.
+pub fn discover_site_icons(jobs: Vec<(i64, String)>) -> Vec<(i64, String)> {
+    if jobs.is_empty() {
+        return Vec::new();
+    }
+    let worker_count = jobs.len().min(4);
+    let next = AtomicUsize::new(0);
+    let mut found = Vec::new();
+    std::thread::scope(|scope| {
+        let mut handles = Vec::with_capacity(worker_count);
+        for _ in 0..worker_count {
+            let jobs_ref = &jobs;
+            let next_ref = &next;
+            handles.push(scope.spawn(move || {
+                let mut local = Vec::new();
+                loop {
+                    let index = next_ref.fetch_add(1, Ordering::Relaxed);
+                    if index >= jobs_ref.len() {
+                        break;
+                    }
+                    let (id, ref page) = jobs_ref[index];
+                    if let Some(icon) = discover_site_icon(page) {
+                        local.push((id, icon));
+                    }
+                }
+                local
+            }));
+        }
+        for handle in handles {
+            if let Ok(batch) = handle.join() {
+                found.extend(batch);
+            }
+        }
+    });
+    found
 }
 
 pub fn normalize_input_url(raw: &str) -> Result<String> {
@@ -69,7 +503,8 @@ pub fn normalize_input_url(raw: &str) -> Result<String> {
     if trimmed.is_empty() {
         return Err(anyhow!("URL cannot be empty"));
     }
-    let with_scheme = if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+    let lower = trimmed.to_ascii_lowercase();
+    let with_scheme = if lower.starts_with("http://") || lower.starts_with("https://") {
         trimmed.to_string()
     } else {
         format!("https://{trimmed}")
@@ -80,6 +515,12 @@ pub fn normalize_input_url(raw: &str) -> Result<String> {
 
 pub fn fetch_and_parse_feed(url: &str) -> Result<FetchedFeed> {
     let normalized = normalize_input_url(url)?;
+    let parsed = Url::parse(&normalized).with_context(|| format!("invalid URL: {normalized}"))?;
+    if !is_safe_public_url(&parsed) {
+        return Err(anyhow!(
+            "Blocked fetch to private or local address: {normalized}"
+        ));
+    }
     let client = http_client()?;
     let resp = client
         .get(&normalized)
@@ -436,10 +877,17 @@ fn extract_entry_image(
 }
 
 fn is_http_image_url(u: &str) -> bool {
-    (u.starts_with("http://") || u.starts_with("https://"))
-        && !u.contains("1x1")
-        && !u.contains("pixel")
-        && !u.ends_with(".svg")
+    let lower = u.to_ascii_lowercase();
+    (lower.starts_with("http://") || lower.starts_with("https://"))
+        && !lower.contains("1x1")
+        && !lower.contains("/pixel.")
+        && !lower.contains("pixel.gif")
+        && !lower.contains("pixel.png")
+        && !lower.contains("tracking-pixel")
+        && !lower.contains("tracking_pixel")
+        && !lower.contains("spacer.gif")
+        && !lower.ends_with(".svg")
+        && !lower.contains(".svg?")
 }
 
 pub fn extract_lead_image(html: &str, base_url: Option<&str>) -> Option<String> {
@@ -518,6 +966,50 @@ fn collect_text_recursive(el: ElementRef<'_>, out: &mut Vec<String>) {
             _ => {}
         }
     }
+}
+
+/// Cached wrapper around [`parse_content_blocks`] so high-frequency GPUI renders
+/// (e.g. 30fps embedded PiP playback or Full Post stream) never re-parse HTML on every frame.
+pub fn parse_content_blocks_cached(
+    article_id: i64,
+    html: &str,
+    fallback_text: &str,
+    base_url: Option<&str>,
+) -> std::sync::Arc<Vec<ContentBlock>> {
+    use std::collections::HashMap;
+    use std::hash::{DefaultHasher, Hash, Hasher};
+    use std::sync::{Arc, Mutex, OnceLock};
+
+    let mut hasher = DefaultHasher::new();
+    article_id.hash(&mut hasher);
+    html.len().hash(&mut hasher);
+    fallback_text.len().hash(&mut hasher);
+    base_url.hash(&mut hasher);
+    // Hash prefix + suffix slices so edits/full-article swaps invalidate without hashing megabytes.
+    let html_bytes = html.as_bytes();
+    html_bytes[..html_bytes.len().min(256)].hash(&mut hasher);
+    html_bytes[html_bytes.len().saturating_sub(256)..].hash(&mut hasher);
+    let text_bytes = fallback_text.as_bytes();
+    text_bytes[..text_bytes.len().min(128)].hash(&mut hasher);
+    let key = (article_id, hasher.finish());
+
+    type BlockCacheMap = HashMap<(i64, u64), Arc<Vec<ContentBlock>>>;
+    static CACHE: OnceLock<Mutex<BlockCacheMap>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Ok(guard) = cache.lock()
+        && let Some(hit) = guard.get(&key)
+    {
+        return Arc::clone(hit);
+    }
+
+    let parsed = Arc::new(parse_content_blocks(html, fallback_text, base_url));
+    if let Ok(mut guard) = cache.lock() {
+        if guard.len() >= 192 {
+            guard.clear();
+        }
+        guard.insert(key, Arc::clone(&parsed));
+    }
+    parsed
 }
 
 /// Parses HTML article body into clean, structured typography blocks for the GPUI reader.

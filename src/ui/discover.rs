@@ -5,15 +5,20 @@ use gpui::{Context, FontWeight, MouseButton, MouseDownEvent, Window, div, point,
 use crate::catalog::{CATALOG_GROUPS, starter_packs, youtube_shorts_free_url};
 use crate::models::{CatalogEntry, CatalogSourceKind};
 use crate::ui::app::{DiscoverLens, OmafeedsApp};
+use crate::ui::category_mark::{category_color, category_mark, category_mark_sized, category_soft};
 use crate::ui::context_menu::ContextMenuTarget;
+use crate::ui::layout::{LayoutMetrics, balanced_grid};
 
 impl OmafeedsApp {
     pub fn render_discover_view(
         &self,
-        _window: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let t = self.theme.clone();
+        let layout = LayoutMetrics::from_window(window, self.focus_mode);
+        let feed_cols = layout.discover_card_columns(270.0, 5);
+        let hub_cols = layout.discover_card_columns(220.0, 6);
         let active_agent = self.active_agent_label();
         let current_query = self.discover_input.read(cx).text().trim().to_string();
         let total_count: usize = self.catalog_categories.iter().map(|(_, c)| *c).sum();
@@ -32,7 +37,7 @@ impl OmafeedsApp {
             .id("discover-cats-scroll")
             .flex()
             .flex_col()
-            .w(px(236.0))
+            .w(px(layout.discover_cats_width))
             .flex_shrink_0()
             .h_full()
             .overflow_y_scroll()
@@ -91,6 +96,9 @@ impl OmafeedsApp {
                 let active = self.selected_catalog_category == cat;
                 let cat_owned = cat.to_string();
                 let t_c = t.clone();
+                let cat_color = category_color(cat, &t_c);
+                let cat_soft = category_soft(cat, &t_c);
+                let cat_hover = t_c.surface_hover;
 
                 group_el = group_el.child(
                     div()
@@ -104,16 +112,12 @@ impl OmafeedsApp {
                         .py_1()
                         .rounded(t_c.small_radius())
                         .bg(if active {
-                            t_c.accent_soft
+                            cat_soft
                         } else {
                             gpui::transparent_black()
                         })
-                        .hover(|s| {
-                            s.bg(if active {
-                                t_c.accent_soft
-                            } else {
-                                t_c.surface_hover
-                            })
+                        .hover(move |s| {
+                            s.bg(if active { cat_soft } else { cat_hover })
                         })
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.selected_catalog_category = cat_owned.clone();
@@ -123,18 +127,27 @@ impl OmafeedsApp {
                         }))
                         .child(
                             div()
-                                .text_xs()
-                                .when(active, |d| {
-                                    d.font_weight(FontWeight::SEMIBOLD).text_color(t_c.accent)
-                                })
-                                .when(!active, |d| d.text_color(t_c.fg))
-                                .truncate()
-                                .child(cat),
+                                .flex()
+                                .items_center()
+                                .gap_1p5()
+                                .min_w(px(0.0))
+                                .flex_1()
+                                .child(category_mark(cat, &t_c))
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .when(active, |d| {
+                                            d.font_weight(FontWeight::SEMIBOLD).text_color(cat_color)
+                                        })
+                                        .when(!active, |d| d.text_color(t_c.fg))
+                                        .truncate()
+                                        .child(cat),
+                                ),
                         )
                         .child(
                             div()
                                 .text_xs()
-                                .text_color(if active { t_c.accent } else { t_c.fg_subtle })
+                                .text_color(if active { cat_color } else { t_c.fg_subtle })
                                 .child(format!("{count}")),
                         ),
                 );
@@ -165,6 +178,9 @@ impl OmafeedsApp {
                 let active = self.selected_catalog_category == cat;
                 let cat_owned = cat.clone();
                 let t_c = t.clone();
+                let cat_color = category_color(&cat, &t_c);
+                let cat_soft = category_soft(&cat, &t_c);
+                let cat_hover = t_c.surface_hover;
                 extra_el = extra_el.child(
                     div()
                         .id(gpui::SharedString::from(format!("disc-extra-{cat}")))
@@ -176,11 +192,13 @@ impl OmafeedsApp {
                         .py_1()
                         .rounded(t_c.small_radius())
                         .bg(if active {
-                            t_c.accent_soft
+                            cat_soft
                         } else {
                             gpui::transparent_black()
                         })
-                        .hover(|s| s.bg(t_c.surface_hover))
+                        .hover(move |s| {
+                            s.bg(if active { cat_soft } else { cat_hover })
+                        })
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.selected_catalog_category = cat_owned.clone();
                             this.discover_scroll.set_offset(point(px(0.0), px(0.0)));
@@ -189,10 +207,19 @@ impl OmafeedsApp {
                         }))
                         .child(
                             div()
-                                .text_xs()
-                                .text_color(if active { t_c.accent } else { t_c.fg })
-                                .truncate()
-                                .child(cat),
+                                .flex()
+                                .items_center()
+                                .gap_1p5()
+                                .min_w(px(0.0))
+                                .flex_1()
+                                .child(category_mark(&cat, &t_c))
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(if active { cat_color } else { t_c.fg })
+                                        .truncate()
+                                        .child(cat.clone()),
+                                ),
                         )
                         .child(
                             div()
@@ -287,19 +314,26 @@ impl OmafeedsApp {
             })
             .collect();
 
-        let unsubscribed_in_cat = filtered_entries
+        let unsubscribed_entries: Vec<CatalogEntry> = filtered_entries
             .iter()
             .filter(|e| {
-                !self
-                    .subscribed_urls
-                    .contains(&e.url.trim_end_matches('/').to_lowercase())
+                let norm = e.url.trim_end_matches('/').to_lowercase();
+                let alt = youtube_shorts_free_url(&e.url)
+                    .map(|u| u.trim_end_matches('/').to_lowercase());
+                !self.subscribed_urls.contains(&norm)
+                    && !alt
+                        .as_ref()
+                        .is_some_and(|a| self.subscribed_urls.contains(a))
             })
-            .count();
+            .map(|e| (*e).clone())
+            .collect();
+        let unsubscribed_in_cat = unsubscribed_entries.len();
 
-        let mut catalog_grid = div().flex().flex_wrap().gap_3p5().w_full();
-        for entry in &filtered_entries {
-            catalog_grid = catalog_grid.child(self.render_catalog_card(entry, cx));
-        }
+        let catalog_cards: Vec<gpui::AnyElement> = filtered_entries
+            .iter()
+            .map(|entry| self.render_catalog_card("grid", entry, cx).into_any_element())
+            .collect();
+        let catalog_grid = balanced_grid(catalog_cards, feed_cols, 14.0);
 
         // --- Newsstand Lens Strip ---
         let mut lens_strip = div().flex().flex_wrap().items_center().justify_between().gap_2();
@@ -408,7 +442,7 @@ impl OmafeedsApp {
         if show_newsstand_home {
             // 1. Curated Starter Packs
             let packs = starter_packs();
-            let mut packs_row = div().flex().flex_wrap().gap_3().w_full();
+            let mut pack_cards: Vec<gpui::AnyElement> = Vec::with_capacity(packs.len());
             for (idx, pack) in packs.iter().enumerate() {
                 let pack_accent = match idx % 5 {
                     0 => t.accent,
@@ -433,20 +467,27 @@ impl OmafeedsApp {
                 let pack_id = pack.id.to_string();
                 let remaining = total_in_pack.saturating_sub(followed_in_pack);
 
-                packs_row = packs_row.child(
+                pack_cards.push(
                     div()
                         .id(gpui::SharedString::from(format!("starter-pack-{}", pack.id)))
                         .flex()
                         .flex_col()
                         .justify_between()
-                        .w(px(276.0))
+                        .w_full()
+                        .h_full()
                         .rounded(t.radius())
                         .bg(t.bg_dark)
                         .border_1()
                         .border_color(t.border_subtle)
                         .overflow_hidden()
                         .hover(|s| s.border_color(pack_accent).bg(t.bg_elevated))
-                        .child(div().h(px(4.0)).w_full().bg(pack_accent))
+                        .child(
+                            div()
+                                .h(px(4.0))
+                                .w_full()
+                                .rounded_t(t.inner_radius())
+                                .bg(pack_accent),
+                        )
                         .child(
                             div()
                                 .flex()
@@ -541,9 +582,11 @@ impl OmafeedsApp {
                                             }
                                         }),
                                 ),
-                        ),
+                        )
+                        .into_any_element(),
                 );
             }
+            let packs_row = balanced_grid(pack_cards, feed_cols, 12.0);
 
             newsstand_home = newsstand_home.child(
                 div()
@@ -580,10 +623,11 @@ impl OmafeedsApp {
                 .take(8)
                 .collect();
             if !yt_creators.is_empty() {
-                let mut yt_grid = div().flex().flex_wrap().gap_3().w_full();
-                for entry in yt_creators {
-                    yt_grid = yt_grid.child(self.render_catalog_card(entry, cx));
-                }
+                let yt_cards: Vec<gpui::AnyElement> = yt_creators
+                    .into_iter()
+                    .map(|entry| self.render_catalog_card("yt", entry, cx).into_any_element())
+                    .collect();
+                let yt_grid = balanced_grid(yt_cards, feed_cols, 12.0);
                 newsstand_home = newsstand_home.child(
                     div()
                         .flex()
@@ -624,8 +668,8 @@ impl OmafeedsApp {
             // 3. Visual Topic Hubs Grid (Digestible browsing by group, inspired by Newsstand / Feedly clarity)
             let mut hubs_section = div().flex().flex_col().gap_4().w_full();
             for group in CATALOG_GROUPS {
-                let mut group_cards = div().flex().flex_wrap().gap_2p5().w_full();
-                for (c_idx, &cat) in group.categories.iter().enumerate() {
+                let mut group_card_items: Vec<gpui::AnyElement> = Vec::new();
+                for &cat in group.categories {
                     let count = counts_map.get(cat).copied().unwrap_or(0);
                     if count == 0 {
                         continue;
@@ -642,29 +686,19 @@ impl OmafeedsApp {
                     } else {
                         format!("Featuring {}", featuring.join(", "))
                     };
-                    let cat_initial = cat
-                        .chars()
-                        .next()
-                        .unwrap_or('T')
-                        .to_uppercase()
-                        .to_string();
-                    let hub_accent = match c_idx % 4 {
-                        0 => t.accent,
-                        1 => t.magenta,
-                        2 => t.green,
-                        _ => t.yellow,
-                    };
+                    let hub_accent = category_color(cat, &t);
                     let cat_owned = cat.to_string();
                     let t_h = t.clone();
 
-                    group_cards = group_cards.child(
+                    group_card_items.push(
                         div()
                             .id(gpui::SharedString::from(format!("topic-hub-{cat}")))
                             .cursor_pointer()
                             .flex()
                             .flex_col()
                             .gap_1p5()
-                            .w(px(230.0))
+                            .w_full()
+                            .h_full()
                             .p_3()
                             .rounded(t_h.radius())
                             .bg(t_h.bg_dark)
@@ -704,19 +738,7 @@ impl OmafeedsApp {
                                     .items_center()
                                     .gap_2()
                                     .child(
-                                        div()
-                                            .flex()
-                                            .items_center()
-                                            .justify_center()
-                                            .w(px(24.0))
-                                            .h(px(24.0))
-                                            .flex_shrink_0()
-                                            .rounded(t_h.small_radius())
-                                            .bg(hub_accent.opacity(0.18))
-                                            .text_color(hub_accent)
-                                            .text_xs()
-                                            .font_weight(FontWeight::BOLD)
-                                            .child(cat_initial),
+                                        category_mark_sized(cat, &t_h, 24.0),
                                     )
                                     .child(
                                         div()
@@ -725,9 +747,11 @@ impl OmafeedsApp {
                                             .truncate()
                                             .child(featuring_text),
                                     ),
-                            ),
+                            )
+                            .into_any_element(),
                     );
                 }
+                let group_cards = balanced_grid(group_card_items, hub_cols, 10.0);
                 hubs_section = hubs_section.child(
                     div()
                         .flex()
@@ -748,10 +772,12 @@ impl OmafeedsApp {
 
         let mut agent_results_section = div().flex().flex_col().gap_2p5();
         if !self.agent_search_results.is_empty() {
-            let mut results_grid = div().flex().flex_wrap().gap_3p5().w_full();
-            for entry in &self.agent_search_results {
-                results_grid = results_grid.child(self.render_catalog_card(entry, cx));
-            }
+            let result_cards: Vec<gpui::AnyElement> = self
+                .agent_search_results
+                .iter()
+                .map(|entry| self.render_catalog_card("agent", entry, cx).into_any_element())
+                .collect();
+            let results_grid = balanced_grid(result_cards, feed_cols, 14.0);
             agent_results_section = agent_results_section
                 .child(
                     div()
@@ -832,7 +858,7 @@ impl OmafeedsApp {
                                             .text_color(t.fg_muted)
                                             .child(format!(
                                                 "{} feeds in view · {} total across {} topics · Omarchy agent: {active_agent}",
-                                                self.catalog_entries.len(),
+                                                filtered_entries.len(),
                                                 total_count,
                                                 self.catalog_categories.len()
                                             )),
@@ -864,6 +890,7 @@ impl OmafeedsApp {
                                     )
                                     .when(is_specific_cat && unsubscribed_in_cat > 0, |el| {
                                         let cat_bundle = selected_cat.clone();
+                                        let bundle_entries = unsubscribed_entries.clone();
                                         el.child(
                                             div()
                                                 .id("follow-bundle-btn")
@@ -879,6 +906,7 @@ impl OmafeedsApp {
                                                 .on_click(cx.listener(move |this, _, _, cx| {
                                                     this.subscribe_category_bundle(
                                                         cat_bundle.clone(),
+                                                        bundle_entries.clone(),
                                                         cx,
                                                     );
                                                 }))
@@ -1040,7 +1068,8 @@ impl OmafeedsApp {
                     .flex_1()
                     .overflow_y_scroll()
                     .track_scroll(&self.discover_scroll)
-                    .p_5()
+                    .px(px(layout.discover_pad_x))
+                    .py_5()
                     .flex()
                     .flex_col()
                     .gap_5()
@@ -1112,7 +1141,12 @@ impl OmafeedsApp {
             .child(right_pane)
     }
 
-    fn render_catalog_card(&self, entry: &CatalogEntry, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_catalog_card(
+        &self,
+        id_prefix: &'static str,
+        entry: &CatalogEntry,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
         let t = self.theme.clone();
         let norm_url = entry.url.trim_end_matches('/').to_lowercase();
         let alt_norm = youtube_shorts_free_url(&entry.url)
@@ -1145,7 +1179,7 @@ impl OmafeedsApp {
             tags_row = tags_row.child(
                 div()
                     .id(gpui::SharedString::from(format!(
-                        "card-tag-{}-{tag}",
+                        "{id_prefix}-card-tag-{}-{tag}",
                         entry.url
                     )))
                     .cursor_pointer()
@@ -1167,11 +1201,15 @@ impl OmafeedsApp {
         }
 
         div()
-            .id(gpui::SharedString::from(format!("cat-card-{}", entry.url)))
+            .id(gpui::SharedString::from(format!(
+                "{id_prefix}-cat-card-{}",
+                entry.url
+            )))
             .flex()
             .flex_col()
             .justify_between()
-            .w(px(276.0))
+            .w_full()
+            .h_full()
             .p_3p5()
             .gap_2p5()
             .rounded(t.radius())
@@ -1349,7 +1387,10 @@ impl OmafeedsApp {
                     )
                     .child(
                         div()
-                            .id(gpui::SharedString::from(format!("cat-sub-{}", entry.url)))
+                            .id(gpui::SharedString::from(format!(
+                                "{id_prefix}-cat-sub-{}",
+                                entry.url
+                            )))
                             .cursor_pointer()
                             .flex_shrink_0()
                             .px_2p5()

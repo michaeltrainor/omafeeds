@@ -124,6 +124,94 @@ pub fn normalize_subscription_category(raw: &str) -> String {
     }
 }
 
+/// Theme hue for a category mark. The UI maps these onto the live Omarchy palette.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum CategoryHue {
+    Red,
+    Orange,
+    Yellow,
+    Green,
+    Cyan,
+    Blue,
+    Magenta,
+    Neutral,
+}
+
+/// A stable icon and color for one topic. Aliases such as "Music" and "Music & Audio" share a brand.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CategoryBrand {
+    pub icon: &'static str,
+    pub hue: CategoryHue,
+}
+
+const CUSTOM_ICONS: [&str; 8] = ["●", "▲", "■", "♪", "♠", "♥", "♦", "☼"];
+const CUSTOM_HUES: [CategoryHue; 7] = [
+    CategoryHue::Red,
+    CategoryHue::Orange,
+    CategoryHue::Yellow,
+    CategoryHue::Green,
+    CategoryHue::Cyan,
+    CategoryHue::Blue,
+    CategoryHue::Magenta,
+];
+
+pub fn category_brand(name: &str) -> CategoryBrand {
+    use CategoryHue::*;
+    let canonical = normalize_subscription_category(name);
+    let known = match canonical.as_str() {
+        "Tech & Gadgets" => Some(CategoryBrand { icon: "*", hue: Cyan }),
+        "AI & Machine Learning" => Some(CategoryBrand { icon: "λ", hue: Magenta }),
+        "Programming & Software" => Some(CategoryBrand { icon: ">", hue: Green }),
+        "Linux & Open Source" => Some(CategoryBrand { icon: "π", hue: Orange }),
+        "Cybersecurity & Privacy" => Some(CategoryBrand { icon: "!", hue: Red }),
+        "Web & Frontend" => Some(CategoryBrand { icon: "#", hue: Blue }),
+        "Hardware & Makers" => Some(CategoryBrand { icon: "+", hue: Yellow }),
+        "Gaming & Interactive" => Some(CategoryBrand { icon: "♠", hue: Magenta }),
+        "Music & Audio" => Some(CategoryBrand { icon: "♪", hue: Yellow }),
+        "Film, TV & Streaming" => Some(CategoryBrand { icon: "▲", hue: Red }),
+        "Books, Essays & Ideas" => Some(CategoryBrand { icon: "§", hue: Blue }),
+        "3D, Blender & Animation" => Some(CategoryBrand { icon: "▲", hue: Cyan }),
+        "VFX & Motion Graphics" => Some(CategoryBrand { icon: "☼", hue: Magenta }),
+        "Design & Typography" => Some(CategoryBrand { icon: "♦", hue: Yellow }),
+        "Photography & Visual Arts" => Some(CategoryBrand { icon: "●", hue: Orange }),
+        "Architecture & Interiors" => Some(CategoryBrand { icon: "⌂", hue: Green }),
+        "Science & Research" => Some(CategoryBrand { icon: "π", hue: Green }),
+        "Space & Astronomy" => Some(CategoryBrand { icon: "☿", hue: Blue }),
+        "Climate & Energy" => Some(CategoryBrand { icon: "☼", hue: Cyan }),
+        "Health & Medicine" => Some(CategoryBrand { icon: "♥", hue: Red }),
+        "World & Breaking News" => Some(CategoryBrand { icon: "●", hue: Red }),
+        "Politics & Policy" => Some(CategoryBrand { icon: "‡", hue: Orange }),
+        "Economics & Markets" => Some(CategoryBrand { icon: "$", hue: Yellow }),
+        "Business & Leadership" => Some(CategoryBrand { icon: "♦", hue: Blue }),
+        "Startups & Venture" => Some(CategoryBrand { icon: "▲", hue: Magenta }),
+        "Finance & Investing" => Some(CategoryBrand { icon: "$", hue: Green }),
+        "Marketing & Growth" => Some(CategoryBrand { icon: "&", hue: Orange }),
+        "Product & Productivity" => Some(CategoryBrand { icon: "■", hue: Cyan }),
+        "Sports" => Some(CategoryBrand { icon: "♠", hue: Yellow }),
+        "Food & Cooking" => Some(CategoryBrand { icon: "☺", hue: Red }),
+        "Travel & Outdoors" => Some(CategoryBrand { icon: "☼", hue: Blue }),
+        "General" => Some(CategoryBrand { icon: "•", hue: Neutral }),
+        _ => None,
+    };
+    if let Some(brand) = known {
+        return brand;
+    }
+    let slot = brand_slot(&canonical);
+    CategoryBrand {
+        icon: CUSTOM_ICONS[slot % CUSTOM_ICONS.len()],
+        hue: CUSTOM_HUES[slot % CUSTOM_HUES.len()],
+    }
+}
+
+fn brand_slot(name: &str) -> usize {
+    let mut hash: u32 = 2_166_136_261;
+    for byte in name.bytes() {
+        hash ^= u32::from(byte);
+        hash = hash.wrapping_mul(16_777_619);
+    }
+    hash as usize
+}
+
 /// Filter out known SEO content mills, dead legacy redirect hosts, and malformed feed URLs
 /// during community OPML directory ingestion.
 pub fn is_junk_feed_url(url: &str, title: &str) -> bool {
@@ -155,10 +243,7 @@ pub fn is_junk_feed_url(url: &str, title: &str) -> bool {
         return true;
     }
     let title_lower = title.trim().to_ascii_lowercase();
-    if title_lower.is_empty() || title_lower == "untitled" || title_lower == "rss feed" {
-        return true;
-    }
-    false
+    title_lower.is_empty() || title_lower == "untitled" || title_lower == "rss feed"
 }
 
 /// Curated one-click Starter Packs for instant onboarding across major domains.
@@ -563,17 +648,14 @@ pub fn curated_catalog() -> Vec<CatalogEntry> {
         ("Mark Rober", "https://www.youtube.com/feeds/videos.xml?channel_id=UCY1kMZp36IQSyNx_9h4mpCg", "https://www.youtube.com/channel/UCY1kMZp36IQSyNx_9h4mpCg", "Science & Research", "Former NASA engineer building wild mechanical inventions and experiments.", &["youtube", "engineering", "science"]),
         ("3Blue1Brown", "https://www.youtube.com/feeds/videos.xml?channel_id=UCYO_jab_esuFRV4b17AJtAw", "https://www.youtube.com/channel/UCYO_jab_esuFRV4b17AJtAw", "Science & Research", "Visual mathematics, neural networks, and deep intuitive explainers.", &["youtube", "math", "science"]),
         ("ScienceDaily Top Science", "https://www.sciencedaily.com/rss/top/science.xml", "https://www.sciencedaily.com", "Science & Research", "Daily summaries of peer-reviewed breakthroughs across all sciences.", &["science", "research", "daily"]),
-        ("Phys.org", "https://phys.org/rss-feed/", "https://phys.org", "Science & Research", "Physics, nanotechnology, earth science, and technology research wire.", &["physics", "science", "research"]),
         ("Scientific American", "https://rss.sciam.com/ScientificAmerican-Global", "https://www.scientificamerican.com", "Science & Research", "Authoritative science reporting, essays, and space/medicine coverage.", &["science", "journalism", "research"]),
         ("Kurzgesagt – In a Nutshell", "https://www.youtube.com/feeds/videos.xml?channel_id=UCsXVk37bltHxD1rDPwtNM8Q", "https://www.youtube.com/channel/UCsXVk37bltHxD1rDPwtNM8Q", "Space & Astronomy", "Animated deep dives on astrophysics, space, biology, and the future.", &["youtube", "space", "science"]),
         ("Everyday Astronaut", "https://www.youtube.com/feeds/videos.xml?channel_id=UC6uKrU_WqJ1R2HMTY3LIx5Q", "https://www.youtube.com/channel/UC6uKrU_WqJ1R2HMTY3LIx5Q", "Space & Astronomy", "Rocket engineering, Starship launches, and spaceflight explainers.", &["youtube", "rockets", "space"]),
         ("Scott Manley", "https://www.youtube.com/feeds/videos.xml?channel_id=UCxzC4EngIsMrPmbm6Nxvb-A", "https://www.youtube.com/channel/UCxzC4EngIsMrPmbm6Nxvb-A", "Space & Astronomy", "Orbital mechanics, launch analyses, and aerospace history.", &["youtube", "space", "aerospace"]),
         ("New Scientist Space", "https://www.newscientist.com/subject/space/feed/", "https://www.newscientist.com/subject/space/", "Space & Astronomy", "Astronomy discoveries, planetary missions, and cosmology news.", &["space", "astronomy", "science"]),
-        ("The Atlantic", "https://www.theatlantic.com/feed/all/", "https://www.theatlantic.com", "World & Breaking News", "Long-form journalism on politics, tech, society, and global affairs.", &["journalism", "longform", "world"]),
         ("CNN World", "https://rss.cnn.com/rss/edition_world.rss", "https://www.cnn.com/world", "World & Breaking News", "Global breaking news and international dispatches from CNN.", &["world", "breaking", "news"]),
         ("Fox News Latest", "https://moxie.foxnews.com/google-publisher/latest.xml", "https://www.foxnews.com", "World & Breaking News", "Breaking U.S. and world headlines from Fox News.", &["us", "breaking", "news"]),
         ("NewsNation", "https://www.newsnationnow.com/feed/", "https://www.newsnationnow.com", "World & Breaking News", "National and breaking news coverage from NewsNation.", &["us", "breaking", "news"]),
-        ("Deutsche Welle World", "https://rss.dw.com/rdf/rss-en-world", "https://www.dw.com/english/", "World & Breaking News", "European and global news reporting from Germany's international broadcaster.", &["world", "europe", "news"]),
 
         // --- Gaming & Interactive ---
         ("Rock Paper Shotgun", "https://www.rockpapershotgun.com/feed", "https://www.rockpapershotgun.com", "Gaming & Interactive", "PC gaming news, reviews, and indie spotlights.", &["pc", "gaming", "indie"]),

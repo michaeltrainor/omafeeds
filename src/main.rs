@@ -3,7 +3,8 @@ use std::env;
 use std::process::ExitCode;
 
 use gpui::{
-    App, Bounds, TitlebarOptions, WindowBounds, WindowOptions, prelude::*, px, size,
+    App, Bounds, TitlebarOptions, WindowBackgroundAppearance, WindowBounds, WindowOptions,
+    prelude::*, px, size,
 };
 use gpui_platform::application;
 use omafeeds::agent::{
@@ -24,6 +25,7 @@ use omafeeds::top_stories::{default_bar_status_path, refresh_bar_status_file, wr
 use omafeeds::ui::app::{ActiveModal, LaunchOptions, OmafeedsApp, bind_app_keys};
 
 fn main() -> ExitCode {
+    omafeeds::video::ensure_c_numeric_locale();
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("warn")).init();
 
     let args: Vec<String> = env::args().skip(1).collect();
@@ -833,6 +835,7 @@ fn run_gui(opts: LaunchOptions) {
             WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
                 window_min_size: Some(size(px(960.0), px(620.0))),
+                window_background: WindowBackgroundAppearance::Blurred,
                 titlebar: Some(TitlebarOptions {
                     title: Some("Omafeeds".into()),
                     ..Default::default()

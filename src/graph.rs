@@ -88,9 +88,57 @@ pub fn ensure_schema(conn: &Connection) -> Result<()> {
 }
 
 pub fn index_articles(conn: &Connection, article_ids: &[i64]) -> Result<()> {
-    for id in article_ids {
-        index_article(conn, *id)?;
+    if article_ids.is_empty() {
+        return Ok(());
     }
+    let mut work = Vec::new();
+    for &article_id in article_ids {
+        let Some((title, summary, content_text, full_content_text)) =
+            load_article_text(conn, article_id)?
+        else {
+            continue;
+        };
+        let body = indexed_body(&summary, &content_text, full_content_text.as_deref());
+        let fts_body = truncate_chars(&body, FTS_CHARS);
+        let extract_body = truncate_chars(&fts_body, EXTRACT_CHARS);
+        let hash = source_hash(&title, &fts_body);
+        if stored_hash(conn, article_id)?.as_deref() == Some(hash.as_str()) {
+            continue;
+        }
+        let concepts = extract_concepts(&title, &extract_body);
+        work.push((article_id, title, fts_body, hash, concepts));
+    }
+    if work.is_empty() {
+        return Ok(());
+    }
+    let tx = rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)?;
+    {
+        let mut del_c = tx.prepare("DELETE FROM article_concepts WHERE article_id = ?1")?;
+        let mut del_f = tx.prepare("DELETE FROM articles_fts WHERE rowid = ?1")?;
+        let mut ins_c = tx.prepare(
+            "INSERT INTO article_concepts (article_id, concept, display, kind, weight)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+        )?;
+        let mut ins_f = tx.prepare(
+            "INSERT INTO articles_fts (rowid, title, body) VALUES (?1, ?2, ?3)",
+        )?;
+        for (article_id, title, fts_body, hash, concepts) in &work {
+            del_c.execute(params![article_id])?;
+            del_f.execute(params![article_id])?;
+            for concept in concepts {
+                ins_c.execute(params![
+                    article_id,
+                    concept.norm,
+                    concept.display,
+                    concept.kind,
+                    concept.weight
+                ])?;
+            }
+            ins_c.execute(params![article_id, "", hash, INDEX_STATE_KIND, 0.0])?;
+            ins_f.execute(params![article_id, title, fts_body])?;
+        }
+    }
+    tx.commit()?;
     Ok(())
 }
 
@@ -123,6 +171,7 @@ pub fn backfill_unindexed(conn: &Connection, limit: usize) -> Result<usize> {
             SELECT 1 FROM article_concepts s
             WHERE s.article_id = a.id AND s.kind = 'index_state'
          )
+         ORDER BY a.published_at DESC
          LIMIT ?1",
     )?;
     let mut ids = Vec::new();
@@ -181,18 +230,29 @@ pub fn find_related(
         return Ok(Vec::new());
     }
 
+    let total_docs: usize = conn
+        .query_row("SELECT COUNT(*) FROM articles", [], |row| row.get::<_, i64>(0))
+        .unwrap_or(1)
+        .max(1) as usize;
+    // Scale the DF ceiling with corpus size so core topics (Rust, Linux, AI) never vanish
+    // once a user accumulates months of articles, while IDF downweights overly common terms.
+    let df_ceiling = MAX_CONCEPT_DF.max((total_docs / 5) as i64);
     let df = concept_document_frequencies(conn, &mine)?;
     let eligible: Vec<(String, String, f64)> = mine
         .into_iter()
-        .filter(|(concept, _, _)| df.get(concept).copied().unwrap_or(0) <= MAX_CONCEPT_DF)
+        .filter(|(concept, _, _)| df.get(concept).copied().unwrap_or(0) <= df_ceiling)
         .collect();
     if eligible.is_empty() {
         return Ok(Vec::new());
     }
 
-    let mut weight_of: HashMap<String, (String, f64)> = HashMap::new();
+    let mut weight_of: HashMap<String, (String, f64, f64)> = HashMap::new();
     for (concept, display, weight) in &eligible {
-        weight_of.insert(concept.clone(), (display.clone(), *weight));
+        let doc_freq = df.get(concept).copied().unwrap_or(1).max(1) as f64;
+        let idf = (((total_docs as f64) + 1.0) / (doc_freq + 1.0))
+            .ln()
+            .max(0.25);
+        weight_of.insert(concept.clone(), (display.clone(), *weight, idf));
     }
 
     let placeholders = vec!["?"; eligible.len()].join(", ");
@@ -240,7 +300,7 @@ pub fn find_related(
     for row in rows {
         let (other_id, title, feed_id, feed_title, feed_category, published_at, concept, other_w) =
             row?;
-        let Some((display, my_w)) = weight_of.get(&concept) else {
+        let Some((display, my_w, idf)) = weight_of.get(&concept) else {
             continue;
         };
         let entry = aggs.entry(other_id).or_insert_with(|| Agg {
@@ -256,7 +316,7 @@ pub fn find_related(
         if !entry.seen.insert(concept) {
             continue;
         }
-        let contrib = my_w.min(other_w);
+        let contrib = my_w.min(other_w) * idf;
         entry.base += contrib;
         entry
             .shared
@@ -264,6 +324,7 @@ pub fn find_related(
     }
     drop(stmt);
 
+    let now_utc = chrono::Utc::now();
     let mut hits: Vec<(String, RelatedArticle)> = aggs
         .into_iter()
         .filter_map(|(other_id, agg)| {
@@ -279,6 +340,14 @@ pub fn find_related(
             }
             if cross_category {
                 score *= CROSS_CATEGORY_BOOST;
+            }
+            // Gentle recency decay so timely coverage beats years-old coincidences.
+            if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(&agg.published_at) {
+                let age_days = (now_utc - dt.with_timezone(&chrono::Utc))
+                    .num_days()
+                    .max(0) as f64;
+                let recency = 1.0 / (1.0 + age_days / 60.0);
+                score *= 0.65 + 0.35 * recency;
             }
             let mut shared = agg.shared;
             shared.sort_by(|a, b| {
@@ -361,7 +430,13 @@ pub fn fts_match_expression(query: &str) -> Option<String> {
         if matches!(token.to_ascii_lowercase().as_str(), "and" | "or" | "not" | "near") {
             continue;
         }
-        parts.push(format!("{token}*"));
+        // Quote tokens containing hyphens or apostrophes so FTS5 never treats
+        // `-` as NOT-column or `'` as a syntax error (e.g. `gpt-5`, `O'Reilly`).
+        if token.contains('-') || token.contains('\'') {
+            parts.push(format!("\"{token}\"*"));
+        } else {
+            parts.push(format!("{token}*"));
+        }
     }
     if parts.is_empty() {
         None
@@ -433,10 +508,9 @@ pub fn extract_concepts(title: &str, body: &str) -> Vec<ExtractedConcept> {
     concepts
 }
 
-fn load_article_text(
-    conn: &Connection,
-    article_id: i64,
-) -> Result<Option<(String, String, String, Option<String>)>> {
+type ArticleTextRow = (String, String, String, Option<String>);
+
+fn load_article_text(conn: &Connection, article_id: i64) -> Result<Option<ArticleTextRow>> {
     let row = conn
         .query_row(
             "SELECT title, summary, content_text, full_content_text
@@ -487,7 +561,7 @@ fn write_index(
     hash: &str,
     concepts: &[ExtractedConcept],
 ) -> Result<()> {
-    let tx = conn.unchecked_transaction()?;
+    let tx = rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)?;
     tx.execute(
         "DELETE FROM article_concepts WHERE article_id = ?1",
         params![article_id],
@@ -588,16 +662,34 @@ fn truncate_chars(input: &str, max_chars: usize) -> String {
     input.chars().take(max_chars).collect()
 }
 
+fn canonical_concept_alias(norm: &str) -> Option<(&'static str, &'static str)> {
+    match norm {
+        "postgresql" | "postgres sql" => Some(("postgres", "PostgreSQL")),
+        "webassembly" => Some(("wasm", "WebAssembly")),
+        "k8s" => Some(("kubernetes", "Kubernetes")),
+        "golang" => Some(("go", "Go")),
+        "large language model" | "large language models" | "llms" => Some(("llm", "LLM")),
+        "artificial intelligence" => Some(("ai", "AI")),
+        "javascript" | "js" => Some(("javascript", "JavaScript")),
+        "typescript" | "ts" => Some(("typescript", "TypeScript")),
+        _ => None,
+    }
+}
+
 fn consider(
     found: &mut HashMap<String, Accum>,
     norm: String,
-    display: String,
+    mut display: String,
     kind: &'static str,
     weight: f64,
 ) {
-    let norm = norm.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut norm = norm.split_whitespace().collect::<Vec<_>>().join(" ");
     if norm.is_empty() || norm.chars().all(|ch| ch.is_ascii_digit()) {
         return;
+    }
+    if let Some((canon, canon_display)) = canonical_concept_alias(&norm) {
+        norm = canon.to_string();
+        display = canon_display.to_string();
     }
     match found.get_mut(&norm) {
         Some(existing) => {

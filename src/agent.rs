@@ -233,15 +233,125 @@ pub(crate) fn run_agent_prompt_with_schema(
     Ok((agent_id, output_text))
 }
 
-/// Research drafts may search. Shell and file tools stay blocked.
+/// Research may search the web. Shell and file tools stay blocked.
 pub fn run_research_prompt(settings: &UserSettings, prompt: &str) -> Result<(String, String)> {
+    run_research_prompt_with_schema(settings, prompt, None)
+}
+
+/// Web research that must come back as JSON. Shell and file tools stay blocked.
+pub fn run_research_prompt_with_schema(
+    settings: &UserSettings,
+    prompt: &str,
+    json_schema: Option<&str>,
+) -> Result<(String, String)> {
     let (agent_id, bin) = resolve_active_agent(settings)?;
-    let output_text = invoke_agent_binary(&agent_id, &bin, prompt, None, true)?;
+    let output_text = invoke_agent_binary(&agent_id, &bin, prompt, json_schema, true)?;
     Ok((agent_id, output_text))
 }
 
 const GROK_BLOCKED_TOOLS: &str = "run_terminal_cmd,web_search,web_fetch,write,search_replace,CallMcpTool,GenerateImage,GenerateVideo,Shell,StrReplace,Delete,Execute,Agent";
 const GROK_RESEARCH_BLOCKED_TOOLS: &str = "run_terminal_cmd,write,search_replace,CallMcpTool,GenerateImage,GenerateVideo,Shell,StrReplace,Delete,Execute,Agent";
+
+/// Whether the given Omarchy CLI agent supports live web search during research passes.
+pub fn agent_supports_web_search(agent_id: &str) -> bool {
+    !matches!(agent_id, "pi" | "ollama")
+}
+
+#[cfg(unix)]
+fn terminate_process_group(child: &mut std::process::Child) {
+    unsafe extern "C" {
+        fn kill(pid: std::ffi::c_int, sig: std::ffi::c_int) -> std::ffi::c_int;
+    }
+    const SIGKILL: std::ffi::c_int = 9;
+    let pgid = child.id() as std::ffi::c_int;
+    if pgid > 0 {
+        unsafe {
+            kill(-pgid, SIGKILL);
+        }
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+#[cfg(not(unix))]
+fn terminate_process_group(child: &mut std::process::Child) {
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+fn run_command_with_timeout(
+    mut cmd: Command,
+    timeout: std::time::Duration,
+    agent_id: &str,
+    bin: &str,
+) -> Result<std::process::Output> {
+    use std::io::Read as _;
+    use std::time::{Duration, Instant};
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt as _;
+        // Isolate each agent in its own process group so timeouts reap grandchildren cleanly.
+        cmd.process_group(0);
+    }
+
+    cmd.stdout(std::process::Stdio::piped());
+    cmd.stderr(std::process::Stdio::piped());
+    let mut child = cmd
+        .spawn()
+        .with_context(|| format!("launching Omarchy agent '{agent_id}' ({bin})"))?;
+
+    let mut stdout_pipe = child.stdout.take();
+    let mut stderr_pipe = child.stderr.take();
+    let stdout_handle = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(ref mut pipe) = stdout_pipe {
+            let _ = pipe.read_to_end(&mut buf);
+        }
+        buf
+    });
+    let stderr_handle = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(ref mut pipe) = stderr_pipe {
+            let _ = pipe.read_to_end(&mut buf);
+        }
+        buf
+    });
+
+    let start = Instant::now();
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) => {
+                if start.elapsed() >= timeout {
+                    terminate_process_group(&mut child);
+                    // Detach reader threads on timeout so a stubborn grandchild fd never blocks forever.
+                    drop(stdout_handle);
+                    drop(stderr_handle);
+                    return Err(anyhow!(
+                        "Agent '{agent_id}' timed out after {}s",
+                        timeout.as_secs()
+                    ));
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            Err(err) => {
+                terminate_process_group(&mut child);
+                drop(stdout_handle);
+                drop(stderr_handle);
+                return Err(anyhow!("waiting for Omarchy agent '{agent_id}': {err}"));
+            }
+        }
+    };
+
+    let stdout = stdout_handle.join().unwrap_or_default();
+    let stderr = stderr_handle.join().unwrap_or_default();
+    Ok(std::process::Output {
+        status,
+        stdout,
+        stderr,
+    })
+}
 
 fn write_agent_prompt_file(prompt: &str) -> Result<PathBuf> {
     let nanos = std::time::SystemTime::now()
@@ -298,16 +408,20 @@ fn invoke_agent_binary(
         "grok" => {
             let mut c = Command::new(bin);
             c.args(["--no-memory", "--no-subagents", "--no-plan", "--max-turns"]);
-            // A research draft searches, then writes. One turn would stop after the search.
-            c.arg(if allow_web { "6" } else { "1" });
+            // Web research searches, then writes. One turn would stop after the first search.
+            c.arg(if allow_web { "12" } else { "1" });
             if let Some(schema) = json_schema {
                 c.args(["--output-format", "json", "--json-schema", schema]);
             } else {
                 c.args(["--output-format", "plain"]);
             }
             if let Some(path) = prompt_file.as_ref() {
+                // --prompt-file is already a single-turn prompt. Combining it with
+                // --single makes current Grok exit 2.
                 c.arg("--prompt-file");
                 c.arg(path);
+            } else {
+                c.arg("--single");
             }
             if !allow_web {
                 c.arg("--disable-web-search");
@@ -318,7 +432,6 @@ fn invoke_agent_binary(
             } else {
                 GROK_BLOCKED_TOOLS
             });
-            c.arg("--single");
             c
         }
         "pi" => {
@@ -392,25 +505,25 @@ fn invoke_agent_binary(
     // Run in a temporary directory so coding agents never scan or modify the user's repo.
     cmd.current_dir(std::env::temp_dir());
     cmd.stdin(std::process::Stdio::null());
-    let output = cmd.output();
+    let timeout = std::time::Duration::from_secs(if allow_web { 210 } else { 120 });
+    let output = run_command_with_timeout(cmd, timeout, agent_id, bin);
     if let Some(path) = prompt_file.as_ref() {
         let _ = std::fs::remove_file(path);
     }
-    let output = output
-        .with_context(|| format!("launching Omarchy agent '{agent_id}' ({bin})"))?;
+    let output = output?;
 
     let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
     let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
 
-    if !output.status.success() && stdout.is_empty() {
+    if !output.status.success() {
+        let detail = if !stderr.is_empty() {
+            agent_error_summary(&stderr)
+        } else {
+            agent_error_summary(&stdout)
+        };
         return Err(anyhow!(
-            "Agent '{agent_id}' exited with {}: {}",
-            output.status,
-            if stderr.is_empty() {
-                "no output"
-            } else {
-                &stderr
-            }
+            "Agent '{agent_id}' exited with {}: {detail}",
+            output.status
         ));
     }
 
@@ -420,12 +533,42 @@ fn invoke_agent_binary(
             if stderr.is_empty() {
                 String::new()
             } else {
-                format!(": {stderr}")
+                format!(": {}", agent_error_summary(&stderr))
             }
         ));
     }
 
     Ok(stdout)
+}
+
+/// First useful line of an agent failure. Clap's multi-line usage dump is not an error the UI can show.
+fn agent_error_summary(stderr: &str) -> String {
+    let mut kept = String::new();
+    for line in stderr.lines() {
+        let line = line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        if line.starts_with("Usage:") || line.starts_with("For more information") {
+            break;
+        }
+        if !kept.is_empty() {
+            kept.push(' ');
+        }
+        kept.push_str(line);
+        if kept.chars().count() >= 240 {
+            break;
+        }
+    }
+    if kept.is_empty() {
+        return "no output".into();
+    }
+    if kept.chars().count() > 240 {
+        let mut out: String = kept.chars().take(239).collect();
+        out.push('…');
+        return out;
+    }
+    kept
 }
 
 fn first_ollama_model(bin: &str) -> Option<String> {
@@ -517,15 +660,46 @@ struct RawBriefStory {
     duplicate_article_ids: Vec<i64>,
 }
 
+/// Selects up to `limit` articles while preventing any single high-volume feed
+/// from monopolizing the Daily Brief prompt budget.
+pub fn select_diverse_brief_sample(articles: &[Article], limit: usize) -> Vec<Article> {
+    if articles.len() <= limit {
+        return articles.to_vec();
+    }
+    let per_feed_cap = (limit / 10).clamp(3, 6);
+    let mut feed_counts: HashMap<i64, usize> = HashMap::new();
+    let mut picked = Vec::with_capacity(limit);
+    let mut overflow = Vec::new();
+    for a in articles {
+        let count = feed_counts.entry(a.feed_id).or_insert(0);
+        if *count < per_feed_cap {
+            *count += 1;
+            picked.push(a.clone());
+            if picked.len() >= limit {
+                return picked;
+            }
+        } else {
+            overflow.push(a);
+        }
+    }
+    for a in overflow {
+        if picked.len() >= limit {
+            break;
+        }
+        picked.push(a.clone());
+    }
+    picked
+}
+
 /// Builds the editor prompt for a Daily Brief scoped to `scope` and `window`.
 pub fn build_daily_brief_prompt(
     articles: &[Article],
     scope: &BriefScope,
     window: BriefWindow,
 ) -> String {
-    let sample: &[Article] = &articles[..articles.len().min(window.sample_limit())];
+    let sample = select_diverse_brief_sample(articles, window.sample_limit());
     let mut items_text = String::new();
-    for a in sample {
+    for a in &sample {
         items_text.push_str(&format!(
             "[id={}] [{} | {} | {}] {} — {}\n",
             a.id,
@@ -533,7 +707,7 @@ pub fn build_daily_brief_prompt(
             a.feed_category,
             a.relative_time(),
             a.title,
-            a.excerpt(160)
+            a.excerpt(260)
         ));
     }
 
@@ -601,19 +775,18 @@ pub fn run_scoped_daily_digest(
         return Err(anyhow!("No articles available to build a digest."));
     }
 
-    let sample: &[Article] = &articles[..articles.len().min(window.sample_limit())];
-    let prompt = build_daily_brief_prompt(sample, scope, window);
+    let sample = select_diverse_brief_sample(articles, window.sample_limit());
+    let prompt = build_daily_brief_prompt(&sample, scope, window);
 
     let (agent_id, raw) =
         run_agent_prompt_with_schema(settings, &prompt, Some(DAILY_BRIEF_JSON_SCHEMA))?;
 
-    match parse_daily_brief_json_with_meta(&raw, sample, scope.clone(), window) {
+    match parse_daily_brief_json_with_meta(&raw, &sample, scope.clone(), window) {
         Ok(edition) => {
             let serialized = serde_json::to_string_pretty(&edition)
                 .context("serializing structured daily brief")?;
             Ok((agent_id, serialized))
         }
-        Err(_) if agent_id != "grok" => Ok((agent_id, raw)),
         Err(err) => Err(err),
     }
 }
@@ -869,8 +1042,9 @@ pub fn run_coverage_comparison(
     let sample: &[Article] = &articles[..articles.len().min(8)];
     let mut sources_text = String::new();
     for (idx, a) in sample.iter().enumerate() {
-        let raw_body = if !a.content_text.trim().is_empty() {
-            a.content_text.trim()
+        let effective = a.effective_content_text();
+        let raw_body = if !effective.trim().is_empty() {
+            effective.trim()
         } else {
             a.summary.trim()
         };
@@ -1353,10 +1527,157 @@ fn extract_feeds_from_value(value: &serde_json::Value) -> Result<Option<Vec<RawS
     }
 }
 
+/// Extracts a structured JSON payload object from raw agent output, handling
+/// direct JSON, markdown-fenced JSON, balanced JSON objects embedded in prose,
+/// and CLI wrapper envelopes (`structured_output`, `structuredOutput`, `result`,
+/// `text`, and `is_error: true`).
+pub(crate) fn extract_structured_json_object(
+    raw: &str,
+    matches_payload: fn(&serde_json::Map<String, serde_json::Value>) -> bool,
+) -> Result<serde_json::Value> {
+    fn unwrap_value(
+        value: &serde_json::Value,
+        matches_payload: fn(&serde_json::Map<String, serde_json::Value>) -> bool,
+        depth: u8,
+    ) -> Result<Option<serde_json::Value>> {
+        if depth > 6 {
+            return Ok(None);
+        }
+        match value {
+            serde_json::Value::Object(map) => {
+                if map.get("is_error").and_then(|v| v.as_bool()) == Some(true) {
+                    let msg = map
+                        .get("result")
+                        .or_else(|| map.get("text"))
+                        .or_else(|| map.get("error"))
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("unknown agent error");
+                    return Err(anyhow!("Agent returned an error: {msg}"));
+                }
+                if matches_payload(map) {
+                    return Ok(Some(value.clone()));
+                }
+                for key in ["structured_output", "structuredOutput"] {
+                    if let Some(inner) = map.get(key)
+                        && !inner.is_null()
+                        && let Some(found) = unwrap_value(inner, matches_payload, depth + 1)?
+                    {
+                        return Ok(Some(found));
+                    }
+                }
+                for key in ["result", "text"] {
+                    if let Some(text) = map.get(key).and_then(|v| v.as_str())
+                        && !text.trim().is_empty()
+                        && let Some(found) = extract_from_str(text, matches_payload, depth + 1)?
+                    {
+                        return Ok(Some(found));
+                    }
+                }
+                Ok(None)
+            }
+            serde_json::Value::String(text) => {
+                if text.trim().is_empty() {
+                    return Ok(None);
+                }
+                extract_from_str(text, matches_payload, depth + 1)
+            }
+            _ => Ok(None),
+        }
+    }
+
+    fn extract_from_str(
+        raw: &str,
+        matches_payload: fn(&serde_json::Map<String, serde_json::Value>) -> bool,
+        depth: u8,
+    ) -> Result<Option<serde_json::Value>> {
+        if depth > 6 {
+            return Ok(None);
+        }
+        let trimmed = raw.trim();
+        if let Ok(value) = serde_json::from_str::<serde_json::Value>(trimmed)
+            && let Some(found) = unwrap_value(&value, matches_payload, depth + 1)?
+        {
+            return Ok(Some(found));
+        }
+        for candidate in balanced_json_slices(trimmed, b'{', b'}') {
+            if let Ok(value) = serde_json::from_str::<serde_json::Value>(candidate)
+                && let Some(found) = unwrap_value(&value, matches_payload, depth + 1)?
+            {
+                return Ok(Some(found));
+            }
+        }
+        Ok(None)
+    }
+
+    extract_from_str(raw, matches_payload, 0)?
+        .ok_or_else(|| anyhow!("agent did not return a valid structured JSON object"))
+}
+
+fn balanced_json_slices(raw: &str, open: u8, close: u8) -> Vec<&str> {
+    let bytes = raw.as_bytes();
+    let mut slices = Vec::new();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] != open {
+            i += 1;
+            continue;
+        }
+        let start = i;
+        let mut depth = 0usize;
+        let mut in_string = false;
+        let mut escaped = false;
+        let mut j = i;
+        let mut matched_end = None;
+        while j < bytes.len() {
+            let b = bytes[j];
+            if in_string {
+                if escaped {
+                    escaped = false;
+                } else if b == b'\\' {
+                    escaped = true;
+                } else if b == b'"' {
+                    in_string = false;
+                }
+            } else if b == b'"' {
+                in_string = true;
+            } else if b == open {
+                depth += 1;
+            } else if b == close {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    matched_end = Some(j);
+                    break;
+                }
+            }
+            j += 1;
+        }
+        if let Some(end) = matched_end {
+            slices.push(&raw[start..=end]);
+            i = end + 1;
+        } else {
+            i += 1;
+        }
+    }
+    slices
+}
+
 pub(crate) fn extract_json_object(raw: &str) -> Option<&str> {
     let trimmed = raw.trim();
-    if trimmed.starts_with('{') && trimmed.ends_with('}') {
+    if trimmed.starts_with('{')
+        && trimmed.ends_with('}')
+        && serde_json::from_str::<serde_json::Value>(trimmed).is_ok()
+    {
         return Some(trimmed);
+    }
+    let slices = balanced_json_slices(trimmed, b'{', b'}');
+    // Prefer the largest valid JSON object slice (e.g., skipping tiny `{}` mentions in prose).
+    if let Some(best) = slices
+        .iter()
+        .copied()
+        .filter(|s| serde_json::from_str::<serde_json::Value>(s).is_ok())
+        .max_by_key(|s| s.len())
+    {
+        return Some(best);
     }
     let start = raw.find('{')?;
     let end = raw.rfind('}')?;
@@ -1369,8 +1690,20 @@ pub(crate) fn extract_json_object(raw: &str) -> Option<&str> {
 
 pub fn extract_json_array(raw: &str) -> Option<&str> {
     let trimmed = raw.trim();
-    if trimmed.starts_with('[') && trimmed.ends_with(']') {
+    if trimmed.starts_with('[')
+        && trimmed.ends_with(']')
+        && serde_json::from_str::<serde_json::Value>(trimmed).is_ok()
+    {
         return Some(trimmed);
+    }
+    let slices = balanced_json_slices(trimmed, b'[', b']');
+    if let Some(best) = slices
+        .iter()
+        .copied()
+        .filter(|s| serde_json::from_str::<serde_json::Value>(s).is_ok())
+        .max_by_key(|s| s.len())
+    {
+        return Some(best);
     }
     let start = raw.find('[')?;
     let end = raw.rfind(']')?;

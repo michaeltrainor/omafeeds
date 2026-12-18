@@ -36,9 +36,12 @@ pub fn remove_rule(list: &mut Vec<String>, rule: &str) -> bool {
     list.len() != before
 }
 
-/// Case-insensitive keyword matching with word-boundary protection for short
-/// alphanumeric tokens (`<= 3` chars like `"ai"`, `"llm"`, `"nft"`) so `"ai"`
-/// matches `"OpenAI's AI"` or `"AI-powered"` without matching `"said"` or `"rain"`.
+/// Case-insensitive keyword matching with word-boundary protection:
+/// - Short alphanumeric tokens (`<= 3` chars like `"ai"`, `"llm"`, `"nft"`) require
+///   both left and right boundaries so `"ai"` doesn't match `"said"` or `"rain"`.
+/// - Longer single-word alphanumeric tokens (like `"rust"`, `"crypto"`, `"iran"`)
+///   require a left word boundary so `"crypto"` still matches `"Cryptocurrency"`,
+///   while `"rust"` does not match `"trust"` or `"frustrated"`.
 pub fn matches_keyword(haystack: &str, keyword: &str) -> bool {
     let Some(norm_kw) = normalize_rule(keyword) else {
         return false;
@@ -46,10 +49,11 @@ pub fn matches_keyword(haystack: &str, keyword: &str) -> bool {
     let hay = haystack.to_lowercase();
     let needle = norm_kw.to_lowercase();
 
-    let is_short_alnum = needle.chars().count() <= 3 && needle.chars().all(|c| c.is_alphanumeric());
-    if !is_short_alnum {
+    let all_alnum = needle.chars().all(|c| c.is_alphanumeric());
+    if !all_alnum {
         return hay.contains(&needle);
     }
+    let require_right_boundary = needle.chars().count() <= 3;
 
     let mut search_start = 0;
     while let Some(rel_idx) = hay[search_start..].find(&needle) {
@@ -59,10 +63,11 @@ pub fn matches_keyword(haystack: &str, keyword: &str) -> bool {
             .chars()
             .next_back()
             .is_none_or(|c| !c.is_alphanumeric());
-        let right_ok = hay[end..]
-            .chars()
-            .next()
-            .is_none_or(|c| !c.is_alphanumeric());
+        let right_ok = !require_right_boundary
+            || hay[end..]
+                .chars()
+                .next()
+                .is_none_or(|c| !c.is_alphanumeric());
         if left_ok && right_ok {
             return true;
         }
@@ -81,6 +86,7 @@ pub fn is_article_muted(article: &Article, mute_keywords: &[String]) -> bool {
         matches_keyword(&article.title, kw)
             || matches_keyword(&article.summary, kw)
             || matches_keyword(&article.feed_title, kw)
+            || matches_keyword(&article.feed_category, kw)
             || matches_keyword(author, kw)
     })
 }
@@ -95,11 +101,14 @@ pub fn matched_watchlist_topics(
     if watchlist_topics.is_empty() || is_article_muted(article, mute_keywords) {
         return Vec::new();
     }
+    let author = article.author.as_deref().unwrap_or("");
     let mut hits = Vec::new();
     for topic in watchlist_topics {
         if matches_keyword(&article.title, topic)
             || matches_keyword(&article.summary, topic)
             || matches_keyword(&article.feed_category, topic)
+            || matches_keyword(&article.feed_title, topic)
+            || matches_keyword(author, topic)
         {
             hits.push(topic.clone());
         }
@@ -197,7 +206,7 @@ pub fn filter_daily_brief_edition(
         duplicates_filtered: edition.duplicates_filtered,
         total_articles_considered: edition.total_articles_considered,
         scope: edition.scope.clone(),
-        window: edition.window.clone(),
+        window: edition.window,
     }
 }
 
