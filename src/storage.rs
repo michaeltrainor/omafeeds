@@ -1458,6 +1458,22 @@ impl Storage {
         Ok(())
     }
 
+    pub fn set_article_starred(&self, article_id: i64, is_starred: bool) -> Result<()> {
+        self.conn.execute(
+            "UPDATE articles SET is_starred = ?1 WHERE id = ?2",
+            params![i64::from(is_starred), article_id],
+        )?;
+        Ok(())
+    }
+
+    pub fn set_article_read_later(&self, article_id: i64, is_read_later: bool) -> Result<()> {
+        self.conn.execute(
+            "UPDATE articles SET is_read_later = ?1 WHERE id = ?2",
+            params![i64::from(is_read_later), article_id],
+        )?;
+        Ok(())
+    }
+
     pub fn toggle_article_starred(&self, article_id: i64) -> Result<bool> {
         self.conn.execute(
             "UPDATE articles SET is_starred = CASE WHEN is_starred = 0 THEN 1 ELSE 0 END WHERE id = ?1",
@@ -2210,13 +2226,22 @@ impl Storage {
     pub fn import_opml(&self, xml: &str) -> Result<usize> {
         let mut reader = Reader::from_str(xml);
         let mut category_stack: Vec<String> = Vec::new();
+        // Track whether each open `<outline>` element pushed a folder onto `category_stack`
+        // so non-self-closing feed `<outline xmlUrl="..."></outline>` tags never pop a parent folder.
+        let mut outline_pushed_folder: Vec<bool> = Vec::new();
         let mut count = 0usize;
+
+        let tx = rusqlite::Transaction::new_unchecked(
+            &self.conn,
+            rusqlite::TransactionBehavior::Immediate,
+        )?;
 
         loop {
             match reader.read_event() {
                 Ok(Event::Start(ref e)) if e.name().as_ref().eq_ignore_ascii_case(b"outline") => {
                     let (xml_url, html_url, title, text) = extract_outline_attrs(e);
                     if let Some(feed_url) = xml_url {
+                        outline_pushed_folder.push(false);
                         let cat = category_stack
                             .last()
                             .cloned()
@@ -2235,6 +2260,7 @@ impl Storage {
                         )?;
                         count += 1;
                     } else {
+                        outline_pushed_folder.push(true);
                         let folder = title
                             .or(text)
                             .filter(|s| !s.is_empty())
@@ -2265,13 +2291,16 @@ impl Storage {
                     }
                 }
                 Ok(Event::End(ref e)) if e.name().as_ref().eq_ignore_ascii_case(b"outline") => {
-                    category_stack.pop();
+                    if outline_pushed_folder.pop() == Some(true) {
+                        category_stack.pop();
+                    }
                 }
                 Ok(Event::Eof) => break,
                 Err(e) => return Err(anyhow::anyhow!("invalid OPML XML: {e}")),
                 _ => {}
             }
         }
+        tx.commit()?;
         Ok(count)
     }
 }

@@ -2206,6 +2206,19 @@ impl Storage {
     /// Stores web context on the topics, citations as web records, and notes on existing links.
     /// Does not add or remove topics, links, or quotes that came from a post.
     pub fn apply_topic_research(&self, project_id: i64, research: &TopicResearch) -> Result<()> {
+        self.apply_topic_research_scoped(project_id, research, true)
+    }
+
+    pub fn apply_topic_research_scoped(
+        &self,
+        project_id: i64,
+        research: &TopicResearch,
+        update_project_summary: bool,
+    ) -> Result<()> {
+        let tx = rusqlite::Transaction::new_unchecked(
+            &self.conn,
+            rusqlite::TransactionBehavior::Immediate,
+        )?;
         let subjects = self.list_project_subjects(project_id)?;
         let now = Utc::now().to_rfc3339();
         for finding in &research.findings {
@@ -2246,10 +2259,11 @@ impl Storage {
                 params![link.note, project_id, from.id, to.id, link.relation],
             )?;
         }
-        if !research.summary.trim().is_empty() {
+        if update_project_summary && !research.summary.trim().is_empty() {
             self.set_project_summary(project_id, &research.summary)?;
         }
         self.touch_project(project_id)?;
+        tx.commit()?;
         Ok(())
     }
 

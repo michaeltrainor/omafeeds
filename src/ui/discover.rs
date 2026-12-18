@@ -314,18 +314,24 @@ impl OmafeedsApp {
             })
             .collect();
 
-        let unsubscribed_in_cat = filtered_entries
+        let unsubscribed_entries: Vec<CatalogEntry> = filtered_entries
             .iter()
             .filter(|e| {
-                !self
-                    .subscribed_urls
-                    .contains(&e.url.trim_end_matches('/').to_lowercase())
+                let norm = e.url.trim_end_matches('/').to_lowercase();
+                let alt = youtube_shorts_free_url(&e.url)
+                    .map(|u| u.trim_end_matches('/').to_lowercase());
+                !self.subscribed_urls.contains(&norm)
+                    && !alt
+                        .as_ref()
+                        .is_some_and(|a| self.subscribed_urls.contains(a))
             })
-            .count();
+            .map(|e| (*e).clone())
+            .collect();
+        let unsubscribed_in_cat = unsubscribed_entries.len();
 
         let catalog_cards: Vec<gpui::AnyElement> = filtered_entries
             .iter()
-            .map(|entry| self.render_catalog_card(entry, cx).into_any_element())
+            .map(|entry| self.render_catalog_card("grid", entry, cx).into_any_element())
             .collect();
         let catalog_grid = balanced_grid(catalog_cards, feed_cols, 14.0);
 
@@ -619,7 +625,7 @@ impl OmafeedsApp {
             if !yt_creators.is_empty() {
                 let yt_cards: Vec<gpui::AnyElement> = yt_creators
                     .into_iter()
-                    .map(|entry| self.render_catalog_card(entry, cx).into_any_element())
+                    .map(|entry| self.render_catalog_card("yt", entry, cx).into_any_element())
                     .collect();
                 let yt_grid = balanced_grid(yt_cards, feed_cols, 12.0);
                 newsstand_home = newsstand_home.child(
@@ -769,7 +775,7 @@ impl OmafeedsApp {
             let result_cards: Vec<gpui::AnyElement> = self
                 .agent_search_results
                 .iter()
-                .map(|entry| self.render_catalog_card(entry, cx).into_any_element())
+                .map(|entry| self.render_catalog_card("agent", entry, cx).into_any_element())
                 .collect();
             let results_grid = balanced_grid(result_cards, feed_cols, 14.0);
             agent_results_section = agent_results_section
@@ -852,7 +858,7 @@ impl OmafeedsApp {
                                             .text_color(t.fg_muted)
                                             .child(format!(
                                                 "{} feeds in view · {} total across {} topics · Omarchy agent: {active_agent}",
-                                                self.catalog_entries.len(),
+                                                filtered_entries.len(),
                                                 total_count,
                                                 self.catalog_categories.len()
                                             )),
@@ -884,6 +890,7 @@ impl OmafeedsApp {
                                     )
                                     .when(is_specific_cat && unsubscribed_in_cat > 0, |el| {
                                         let cat_bundle = selected_cat.clone();
+                                        let bundle_entries = unsubscribed_entries.clone();
                                         el.child(
                                             div()
                                                 .id("follow-bundle-btn")
@@ -899,6 +906,7 @@ impl OmafeedsApp {
                                                 .on_click(cx.listener(move |this, _, _, cx| {
                                                     this.subscribe_category_bundle(
                                                         cat_bundle.clone(),
+                                                        bundle_entries.clone(),
                                                         cx,
                                                     );
                                                 }))
@@ -1133,7 +1141,12 @@ impl OmafeedsApp {
             .child(right_pane)
     }
 
-    fn render_catalog_card(&self, entry: &CatalogEntry, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_catalog_card(
+        &self,
+        id_prefix: &'static str,
+        entry: &CatalogEntry,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
         let t = self.theme.clone();
         let norm_url = entry.url.trim_end_matches('/').to_lowercase();
         let alt_norm = youtube_shorts_free_url(&entry.url)
@@ -1166,7 +1179,7 @@ impl OmafeedsApp {
             tags_row = tags_row.child(
                 div()
                     .id(gpui::SharedString::from(format!(
-                        "card-tag-{}-{tag}",
+                        "{id_prefix}-card-tag-{}-{tag}",
                         entry.url
                     )))
                     .cursor_pointer()
@@ -1188,7 +1201,10 @@ impl OmafeedsApp {
         }
 
         div()
-            .id(gpui::SharedString::from(format!("cat-card-{}", entry.url)))
+            .id(gpui::SharedString::from(format!(
+                "{id_prefix}-cat-card-{}",
+                entry.url
+            )))
             .flex()
             .flex_col()
             .justify_between()
@@ -1371,7 +1387,10 @@ impl OmafeedsApp {
                     )
                     .child(
                         div()
-                            .id(gpui::SharedString::from(format!("cat-sub-{}", entry.url)))
+                            .id(gpui::SharedString::from(format!(
+                                "{id_prefix}-cat-sub-{}",
+                                entry.url
+                            )))
                             .cursor_pointer()
                             .flex_shrink_0()
                             .px_2p5()

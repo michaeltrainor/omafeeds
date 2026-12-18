@@ -87,6 +87,8 @@ impl OmafeedsApp {
         self.research_source_article_id = None;
         self.research_selected_subject_id = None;
         self.research_arm_link = false;
+        self.expanded_claim_indices.clear();
+        self.expanded_claim_indices.insert(0);
         if self.nav != NavTarget::Research {
             self.select_nav(NavTarget::Research, cx);
         } else {
@@ -176,35 +178,61 @@ impl OmafeedsApp {
 
     pub fn send_article_to_research(&mut self, article_id: i64, cx: &mut Context<Self>) {
         self.research_source_article_id = Some(article_id);
-        let project_id = if let Some(project_id) = self.selected_research_project_id {
-            project_id
-        } else {
+        let project_id = {
             let Ok(db) = self.storage.lock() else {
                 self.error_message = Some("Database lock failed".into());
                 cx.notify();
                 return;
             };
-            let title = db
+            let article_title = db
                 .get_article_by_id(article_id)
                 .ok()
                 .flatten()
                 .map(|article| article.title)
                 .unwrap_or_else(|| "Research".into());
-            match db.create_research_project(&title) {
-                Ok(project_id) => project_id,
-                Err(err) => {
-                    self.error_message = Some(err.to_string());
-                    cx.notify();
-                    return;
+            // Reuse an existing Case File only if it already belongs to this article
+            // (so we never silently clobber an unrelated Case File).
+            let existing = db
+                .list_research_projects()
+                .unwrap_or_default()
+                .into_iter()
+                .find(|p| {
+                    db.load_investigation_dossier(p.id)
+                        .ok()
+                        .flatten()
+                        .and_then(|d| d.article_id)
+                        == Some(article_id)
+                        || p.title.eq_ignore_ascii_case(&article_title)
+                });
+            if let Some(proj) = existing {
+                proj.id
+            } else {
+                match db.create_research_project(&article_title) {
+                    Ok(project_id) => project_id,
+                    Err(err) => {
+                        self.error_message = Some(err.to_string());
+                        cx.notify();
+                        return;
+                    }
                 }
             }
         };
         self.selected_research_project_id = Some(project_id);
         self.research_lens = ResearchLens::Claims;
+        self.expanded_claim_indices.clear();
+        self.expanded_claim_indices.insert(0);
         self.select_nav(NavTarget::Research, cx);
         self.reload_investigation_state();
-        self.run_post_investigation(cx);
-        self.begin_post_research(project_id, article_id, cx);
+        // Run a single focused Investigation pass if no dossier is cached yet
+        // (Topics & Map can be triggered on demand from the header without firing 3 LLM calls at once).
+        let already_investigated = self
+            .research_dossier
+            .as_ref()
+            .and_then(|d| d.article_id)
+            == Some(article_id);
+        if !already_investigated {
+            self.run_post_investigation(cx);
+        }
     }
 
     pub fn import_saved_article_subjects(&mut self, cx: &mut Context<Self>) {
@@ -272,11 +300,14 @@ impl OmafeedsApp {
             let _ = this.update(cx, |app, cx| {
                 app.research_busy = false;
                 app.research_reading = false;
+                let still_selected = app.selected_research_project_id == Some(project_id);
                 match result {
                     Ok(()) => {
                         app.error_message = None;
                         app.reload_research_projects(cx);
-                        app.research_topics_after_post(cx);
+                        if still_selected {
+                            app.research_topics_after_post(cx);
+                        }
                     }
                     Err(err) => {
                         let count = app
@@ -286,14 +317,10 @@ impl OmafeedsApp {
                             .and_then(|db| db.import_article_subjects(project_id, article_id).ok())
                             .unwrap_or(0);
                         app.reload_research_projects(cx);
-                        if app.research_subjects.is_empty() {
-                            app.error_message = Some(format!(
-                                "The model did not return topics ({err}). Placed {count} subjects from the wording of the post."
-                            ));
-                            cx.notify();
-                        } else {
-                            app.research_topics_after_post(cx);
-                        }
+                        app.error_message = Some(format!(
+                            "The model did not return topics ({err}). Placed {count} subjects from the wording of the post."
+                        ));
+                        cx.notify();
                     }
                 }
             });
@@ -485,7 +512,7 @@ impl OmafeedsApp {
                     let db = storage
                         .lock()
                         .map_err(|_| anyhow!("database lock poisoned"))?;
-                    db.apply_topic_research(project_id, &research)?;
+                    db.apply_topic_research_scoped(project_id, &research, focus.is_none())?;
                     Ok::<(), anyhow::Error>(())
                 })
                 .await;
@@ -1016,7 +1043,12 @@ impl OmafeedsApp {
                 .cloned()
                 .collect();
             let mut body = div().flex().flex_col().gap_2();
-            if note.is_empty() && reading.is_empty() && related.is_empty() && web.is_empty() {
+            if note.is_empty()
+                && reading.is_empty()
+                && related.is_empty()
+                && web.is_empty()
+                && others.is_empty()
+            {
                 body = body.child(
                     div()
                         .text_xs()
@@ -1041,16 +1073,16 @@ impl OmafeedsApp {
                         .child(note.clone()),
                 );
             }
+            if !reading.is_empty() && !note.is_empty() {
+                body = body.child(
+                    div()
+                        .text_xs()
+                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                        .text_color(card_theme.accent)
+                        .child("From the post"),
+                );
+            }
             for record in &reading {
-                if !note.is_empty() {
-                    body = body.child(
-                        div()
-                            .text_xs()
-                            .font_weight(gpui::FontWeight::SEMIBOLD)
-                            .text_color(card_theme.accent)
-                            .child("From the post"),
-                    );
-                }
                 body = body.child(
                     div()
                         .text_sm()
@@ -2018,7 +2050,28 @@ impl OmafeedsApp {
                                 &header_theme,
                                 cx,
                                 |this, cx| this.export_research_infographic(cx),
-                            )),
+                            ))
+                            .when(self.selected_research_project_id.is_some(), |el| {
+                                let del_theme = header_theme.clone();
+                                el.child(
+                                    div()
+                                        .id("research-header-delete")
+                                        .cursor_pointer()
+                                        .px_2p5()
+                                        .py_1p5()
+                                        .rounded(del_theme.small_radius())
+                                        .bg(del_theme.bg_elevated)
+                                        .border_1()
+                                        .border_color(del_theme.red.opacity(0.35))
+                                        .text_xs()
+                                        .text_color(del_theme.red)
+                                        .hover(|s| s.bg(del_theme.red.opacity(0.14)))
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.delete_selected_research_project(cx);
+                                        }))
+                                        .child("Delete Case"),
+                                )
+                            }),
                     ),
             )
             .child(

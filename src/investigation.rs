@@ -3,7 +3,8 @@ use chrono::Utc;
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 
-use crate::agent::extract_json_object;
+use crate::agent::extract_structured_json_object;
+use crate::catalog::youtube_shorts_free_url;
 use crate::models::{Article, CatalogEntry};
 use crate::storage::Storage;
 
@@ -31,14 +32,53 @@ impl ClaimStatus {
 
     pub fn from_str_loose(raw: &str) -> Self {
         let lower = raw.trim().to_ascii_lowercase();
-        if lower.contains("corroborat") || lower.contains("verified") || lower.contains("confirmed") {
-            Self::Corroborated
-        } else if lower.contains("disput") || lower.contains("contradict") || lower.contains("false") || lower.contains("refut") {
+        if lower == "corroborated" {
+            return Self::Corroborated;
+        }
+        if lower == "single_source" || lower == "single-source" || lower == "single source" {
+            return Self::SingleSource;
+        }
+        if lower == "disputed" {
+            return Self::Disputed;
+        }
+        if lower == "missing_context" || lower == "missing-context" || lower == "missing context" {
+            return Self::MissingContext;
+        }
+        if lower == "opinion" {
+            return Self::Opinion;
+        }
+        // Check negative / unverified phrasings before positive substrings so
+        // "unverified" or "unconfirmed" never flips to Corroborated.
+        if lower.contains("unverified")
+            || lower.contains("unconfirmed")
+            || lower.contains("not corroborated")
+            || lower.contains("not verified")
+            || lower.contains("single")
+        {
+            Self::SingleSource
+        } else if lower.contains("disput")
+            || lower.contains("contradict")
+            || lower.contains("false")
+            || lower.contains("refut")
+        {
             Self::Disputed
-        } else if lower.contains("context") || lower.contains("omitt") || lower.contains("partial") || lower.contains("mislead") {
+        } else if lower.contains("context")
+            || lower.contains("omitt")
+            || lower.contains("partial")
+            || lower.contains("mislead")
+        {
             Self::MissingContext
-        } else if lower.contains("opinion") || lower.contains("fram") || lower.contains("value") || lower.contains("speculat") {
+        } else if lower.contains("opinion")
+            || lower.contains("fram")
+            || lower.contains("value")
+            || lower.contains("speculat")
+        {
             Self::Opinion
+        } else if lower.contains("corroborat")
+            || lower.contains("verified")
+            || lower.contains("confirmed")
+        {
+            Self::Corroborated
         } else {
             Self::SingleSource
         }
@@ -453,13 +493,25 @@ impl Storage {
         } else {
             Some(article.feed_category.as_str())
         };
+        let is_subscribed = |url: &str| -> bool {
+            let norm = url.trim().trim_end_matches('/').to_lowercase();
+            if subscribed_urls.contains(&norm) || subscribed_urls.contains(url) {
+                return true;
+            }
+            if let Some(shorts_free) = youtube_shorts_free_url(url) {
+                let sf_norm = shorts_free.trim().trim_end_matches('/').to_lowercase();
+                if subscribed_urls.contains(&sf_norm) || subscribed_urls.contains(&shorts_free) {
+                    return true;
+                }
+            }
+            false
+        };
         let mut catalog_alternatives: Vec<CatalogEntry> = self
             .list_catalog(cat_filter, "")
             .unwrap_or_default()
             .into_iter()
             .filter(|entry| {
-                !entry.title.eq_ignore_ascii_case(&article.feed_title)
-                    && !subscribed_urls.contains(&entry.url)
+                !entry.title.eq_ignore_ascii_case(&article.feed_title) && !is_subscribed(&entry.url)
             })
             .take(6)
             .collect();
@@ -468,7 +520,10 @@ impl Storage {
                 .list_catalog(None, &compact_query(&article.title, 3))
                 .unwrap_or_default()
                 .into_iter()
-                .filter(|entry| !entry.title.eq_ignore_ascii_case(&article.feed_title))
+                .filter(|entry| {
+                    !entry.title.eq_ignore_ascii_case(&article.feed_title)
+                        && !is_subscribed(&entry.url)
+                })
                 .take(6)
                 .collect();
         }
@@ -511,7 +566,10 @@ pub const INVESTIGATION_JSON_SCHEMA: &str = r#"{
         "properties": {
           "claim": { "type": "string" },
           "verbatim_quote": { "type": "string" },
-          "status": { "type": "string" },
+          "status": {
+            "type": "string",
+            "enum": ["corroborated", "single_source", "disputed", "missing_context", "opinion"]
+          },
           "is_load_bearing": { "type": "boolean" },
           "evidence_note": { "type": "string" },
           "what_would_change": { "type": "string" },
@@ -564,7 +622,10 @@ pub const INVESTIGATION_JSON_SCHEMA: &str = r#"{
             "properties": {
               "label": { "type": "string" },
               "summary": { "type": "string" },
-              "fit": { "type": "string" },
+              "fit": {
+                "type": "string",
+                "enum": ["strong", "mixed", "weak"]
+              },
               "key_evidence": { "type": "string" }
             }
           }
@@ -578,7 +639,10 @@ pub const INVESTIGATION_JSON_SCHEMA: &str = r#"{
         "additionalProperties": false,
         "required": ["category", "title", "why_look", "url_or_query"],
         "properties": {
-          "category": { "type": "string" },
+          "category": {
+            "type": "string",
+            "enum": ["primary_source", "different_incentive", "author_beat", "registry_check"]
+          },
           "title": { "type": "string" },
           "why_look": { "type": "string" },
           "url_or_query": { "type": "string" }
@@ -682,10 +746,12 @@ pub fn parse_investigation_dossier(
     article: Option<&Article>,
     agent_name: &str,
 ) -> Result<InvestigationDossier> {
-    let json_str = extract_json_object(raw)
-        .ok_or_else(|| anyhow!("agent did not return a JSON investigation dossier"))?;
-    let val: serde_json::Value =
-        serde_json::from_str(&json_str).context("parsing investigation dossier JSON")?;
+    let val = extract_structured_json_object(raw, |map| {
+        map.contains_key("claims")
+            || map.contains_key("verdict_headline")
+            || map.contains_key("adversarial")
+    })
+    .context("parsing investigation dossier JSON")?;
 
     let str_field = |obj: &serde_json::Value, key: &str| -> String {
         obj.get(key)
@@ -717,7 +783,10 @@ pub fn parse_investigation_dossier(
                     }
                     let source_urls = str_vec(item, "source_urls")
                         .into_iter()
-                        .filter(|u| u.starts_with("http://") || u.starts_with("https://"))
+                        .filter(|u| {
+                            !u.chars().any(char::is_whitespace)
+                                && (u.starts_with("http://") || u.starts_with("https://"))
+                        })
                         .collect();
                     Some(AuditedClaim {
                         claim,

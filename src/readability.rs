@@ -30,8 +30,6 @@ const NEGATIVE_PATTERNS: &[&str] = &[
     "sidebar",
     "footer",
     "navbar",
-    "nav-",
-    "-nav",
     "menu",
     "breadcrumb",
     "social",
@@ -44,9 +42,6 @@ const NEGATIVE_PATTERNS: &[&str] = &[
     "sign-up",
     "promo",
     "advert",
-    "ad-",
-    "-ad",
-    "ads-",
     "sponsor",
     "cookie",
     "consent",
@@ -66,6 +61,8 @@ const NEGATIVE_PATTERNS: &[&str] = &[
     "more-stories",
     "author-bio",
 ];
+
+const NEGATIVE_EXACT_TOKENS: &[&str] = &["ad", "ads", "nav"];
 
 const POSITIVE_PATTERNS: &[&str] = &[
     "article",
@@ -446,7 +443,12 @@ fn is_noise_element(el: ElementRef<'_>) -> bool {
     if POSITIVE_PATTERNS.iter().any(|p| id_class.contains(p)) {
         return false;
     }
-    NEGATIVE_PATTERNS.iter().any(|p| id_class.contains(p))
+    if NEGATIVE_PATTERNS.iter().any(|p| id_class.contains(p)) {
+        return true;
+    }
+    id_class
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .any(|tok| NEGATIVE_EXACT_TOKENS.contains(&tok))
 }
 
 fn element_id_and_class(el: ElementRef<'_>) -> String {
@@ -564,28 +566,29 @@ fn serialize_clean_subtree(
                     }
                     "ul" | "ol" => {
                         flush_inline(&mut inline_buf, out_html, out_text);
-                        if let Ok(li_sel) = Selector::parse("li") {
-                            let mut items = Vec::new();
-                            for li in child_el.select(&li_sel) {
-                                if is_noise_element(li) {
-                                    continue;
-                                }
-                                let text = collect_clean_text(li);
-                                if !text.is_empty() {
-                                    items.push(text);
-                                }
+                        let mut items = Vec::new();
+                        for li_node in child_el.children() {
+                            let Some(li) = ElementRef::wrap(li_node) else {
+                                continue;
+                            };
+                            if li.value().name() != "li" || is_noise_element(li) {
+                                continue;
                             }
-                            if !items.is_empty() {
-                                out_html.push_str(&format!("<{tag}>\n"));
-                                for item in items {
-                                    out_html.push_str(&format!(
-                                        "<li>{}</li>\n",
-                                        escape_html(&item)
-                                    ));
-                                    out_text.push(format!("• {item}"));
-                                }
-                                out_html.push_str(&format!("</{tag}>\n"));
+                            let text = collect_clean_text(li);
+                            if !text.is_empty() {
+                                items.push(text);
                             }
+                        }
+                        if !items.is_empty() {
+                            out_html.push_str(&format!("<{tag}>\n"));
+                            for item in items {
+                                out_html.push_str(&format!(
+                                    "<li>{}</li>\n",
+                                    escape_html(&item)
+                                ));
+                                out_text.push(format!("• {item}"));
+                            }
+                            out_html.push_str(&format!("</{tag}>\n"));
                         }
                     }
                     "img" => {
@@ -703,7 +706,12 @@ fn is_http_image_url(u: &str) -> bool {
     let lower = u.to_lowercase();
     (lower.starts_with("http://") || lower.starts_with("https://"))
         && !lower.contains("1x1")
-        && !lower.contains("pixel")
+        && !lower.contains("/pixel.")
+        && !lower.contains("pixel.gif")
+        && !lower.contains("pixel.png")
+        && !lower.contains("tracking-pixel")
+        && !lower.contains("tracking_pixel")
+        && !lower.contains("spacer.gif")
         && !lower.ends_with(".svg")
         && !lower.contains(".svg?")
 }

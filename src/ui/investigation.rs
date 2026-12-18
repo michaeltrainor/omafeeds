@@ -174,10 +174,12 @@ impl OmafeedsApp {
                     Ok((dossier, local_ctx)) => {
                         let claim_n = dossier.claims.len();
                         let lead_n = dossier.leads.len();
-                        app.research_dossier = Some(dossier);
-                        app.research_local_context = local_ctx;
-                        app.expanded_claim_indices.clear();
-                        app.expanded_claim_indices.insert(0);
+                        if app.selected_research_project_id == Some(project_id) {
+                            app.research_dossier = Some(dossier);
+                            app.research_local_context = local_ctx;
+                            app.expanded_claim_indices.clear();
+                            app.expanded_claim_indices.insert(0);
+                        }
                         app.error_message = None;
                         app.status_message = Some(format!(
                             "Investigation complete · {claim_n} claims audited · {lead_n} leads found"
@@ -801,6 +803,21 @@ impl OmafeedsApp {
         let ctx = &self.research_local_context;
         let mut col = div().flex().flex_col().gap_4().w_full();
 
+        if dossier.is_none() && ctx.source_article.is_none() {
+            return col.child(
+                div()
+                    .w_full()
+                    .p_5()
+                    .rounded(t.radius())
+                    .bg(t.bg_dark)
+                    .border_1()
+                    .border_color(t.border_subtle)
+                    .text_sm()
+                    .text_color(t.fg_muted)
+                    .child("Open any article and click Research to inspect its writer, publisher ownership, and local archive history."),
+            );
+        }
+
         // Purpose & Trigger ("Why was this written right now?")
         if let Some(d) = dossier
             && (!d.trigger_context.is_empty() || !d.who_benefits.is_empty())
@@ -1350,7 +1367,13 @@ impl OmafeedsApp {
         if !ctx.catalog_alternatives.is_empty() {
             let mut alt_cards: Vec<gpui::AnyElement> = Vec::new();
             for (idx, entry) in ctx.catalog_alternatives.iter().enumerate() {
-                let is_sub = self.subscribed_urls.contains(&entry.url);
+                let norm_url = entry.url.trim().trim_end_matches('/').to_lowercase();
+                let alt_norm = crate::catalog::youtube_shorts_free_url(&entry.url)
+                    .map(|u| u.trim().trim_end_matches('/').to_lowercase());
+                let is_sub = self.subscribed_urls.contains(&norm_url)
+                    || alt_norm
+                        .as_ref()
+                        .is_some_and(|u| self.subscribed_urls.contains(u));
                 let entry_sub = entry.clone();
                 let t_a = t.clone();
                 alt_cards.push(
@@ -1411,7 +1434,12 @@ impl OmafeedsApp {
                                 .text_color(if is_sub { t_a.green } else { t_a.accent })
                                 .hover(|s| s.opacity(0.85))
                                 .on_click(cx.listener(move |this, _, _, cx| {
-                                    if !this.subscribed_urls.contains(&entry_sub.url) {
+                                    let norm = entry_sub.url.trim().trim_end_matches('/').to_lowercase();
+                                    let alt = crate::catalog::youtube_shorts_free_url(&entry_sub.url)
+                                        .map(|u| u.trim().trim_end_matches('/').to_lowercase());
+                                    let already = this.subscribed_urls.contains(&norm)
+                                        || alt.as_ref().is_some_and(|u| this.subscribed_urls.contains(u));
+                                    if !already {
                                         this.subscribe_catalog_entry(entry_sub.clone(), cx);
                                     }
                                 }))
@@ -1476,6 +1504,25 @@ impl OmafeedsApp {
             col = col
                 .child(section_rule("PUBLIC REGISTRIES & ARCHIVES", t.yellow, &t))
                 .child(reg_row);
+        }
+
+        if self.research_dossier.is_none()
+            && ctx.source_article.is_none()
+            && ctx.cross_outlet_related.is_empty()
+            && ctx.catalog_alternatives.is_empty()
+        {
+            col = col.child(
+                div()
+                    .w_full()
+                    .p_5()
+                    .rounded(t.radius())
+                    .bg(t.bg_dark)
+                    .border_1()
+                    .border_color(t.border_subtle)
+                    .text_sm()
+                    .text_color(t.fg_muted)
+                    .child("Open an article and click Research to see cross-outlet archive coverage, primary-source leads, and public registries."),
+            );
         }
 
         col

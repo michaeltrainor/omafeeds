@@ -243,10 +243,7 @@ pub fn is_junk_feed_url(url: &str, title: &str) -> bool {
         return true;
     }
     let title_lower = title.trim().to_ascii_lowercase();
-    if title_lower.is_empty() || title_lower == "untitled" || title_lower == "rss feed" {
-        return true;
-    }
-    false
+    title_lower.is_empty() || title_lower == "untitled" || title_lower == "rss feed"
 }
 
 /// Curated one-click Starter Packs for instant onboarding across major domains.
@@ -651,17 +648,14 @@ pub fn curated_catalog() -> Vec<CatalogEntry> {
         ("Mark Rober", "https://www.youtube.com/feeds/videos.xml?channel_id=UCY1kMZp36IQSyNx_9h4mpCg", "https://www.youtube.com/channel/UCY1kMZp36IQSyNx_9h4mpCg", "Science & Research", "Former NASA engineer building wild mechanical inventions and experiments.", &["youtube", "engineering", "science"]),
         ("3Blue1Brown", "https://www.youtube.com/feeds/videos.xml?channel_id=UCYO_jab_esuFRV4b17AJtAw", "https://www.youtube.com/channel/UCYO_jab_esuFRV4b17AJtAw", "Science & Research", "Visual mathematics, neural networks, and deep intuitive explainers.", &["youtube", "math", "science"]),
         ("ScienceDaily Top Science", "https://www.sciencedaily.com/rss/top/science.xml", "https://www.sciencedaily.com", "Science & Research", "Daily summaries of peer-reviewed breakthroughs across all sciences.", &["science", "research", "daily"]),
-        ("Phys.org", "https://phys.org/rss-feed/", "https://phys.org", "Science & Research", "Physics, nanotechnology, earth science, and technology research wire.", &["physics", "science", "research"]),
         ("Scientific American", "https://rss.sciam.com/ScientificAmerican-Global", "https://www.scientificamerican.com", "Science & Research", "Authoritative science reporting, essays, and space/medicine coverage.", &["science", "journalism", "research"]),
         ("Kurzgesagt – In a Nutshell", "https://www.youtube.com/feeds/videos.xml?channel_id=UCsXVk37bltHxD1rDPwtNM8Q", "https://www.youtube.com/channel/UCsXVk37bltHxD1rDPwtNM8Q", "Space & Astronomy", "Animated deep dives on astrophysics, space, biology, and the future.", &["youtube", "space", "science"]),
         ("Everyday Astronaut", "https://www.youtube.com/feeds/videos.xml?channel_id=UC6uKrU_WqJ1R2HMTY3LIx5Q", "https://www.youtube.com/channel/UC6uKrU_WqJ1R2HMTY3LIx5Q", "Space & Astronomy", "Rocket engineering, Starship launches, and spaceflight explainers.", &["youtube", "rockets", "space"]),
         ("Scott Manley", "https://www.youtube.com/feeds/videos.xml?channel_id=UCxzC4EngIsMrPmbm6Nxvb-A", "https://www.youtube.com/channel/UCxzC4EngIsMrPmbm6Nxvb-A", "Space & Astronomy", "Orbital mechanics, launch analyses, and aerospace history.", &["youtube", "space", "aerospace"]),
         ("New Scientist Space", "https://www.newscientist.com/subject/space/feed/", "https://www.newscientist.com/subject/space/", "Space & Astronomy", "Astronomy discoveries, planetary missions, and cosmology news.", &["space", "astronomy", "science"]),
-        ("The Atlantic", "https://www.theatlantic.com/feed/all/", "https://www.theatlantic.com", "World & Breaking News", "Long-form journalism on politics, tech, society, and global affairs.", &["journalism", "longform", "world"]),
         ("CNN World", "https://rss.cnn.com/rss/edition_world.rss", "https://www.cnn.com/world", "World & Breaking News", "Global breaking news and international dispatches from CNN.", &["world", "breaking", "news"]),
         ("Fox News Latest", "https://moxie.foxnews.com/google-publisher/latest.xml", "https://www.foxnews.com", "World & Breaking News", "Breaking U.S. and world headlines from Fox News.", &["us", "breaking", "news"]),
         ("NewsNation", "https://www.newsnationnow.com/feed/", "https://www.newsnationnow.com", "World & Breaking News", "National and breaking news coverage from NewsNation.", &["us", "breaking", "news"]),
-        ("Deutsche Welle World", "https://rss.dw.com/rdf/rss-en-world", "https://www.dw.com/english/", "World & Breaking News", "European and global news reporting from Germany's international broadcaster.", &["world", "europe", "news"]),
 
         // --- Gaming & Interactive ---
         ("Rock Paper Shotgun", "https://www.rockpapershotgun.com/feed", "https://www.rockpapershotgun.com", "Gaming & Interactive", "PC gaming news, reviews, and indie spotlights.", &["pc", "gaming", "indie"]),

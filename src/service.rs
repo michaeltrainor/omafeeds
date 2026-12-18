@@ -95,24 +95,35 @@ pub fn persist_feed_fetches(
     let mut new_articles = 0usize;
     let mut failures = 0usize;
     let mut new_article_ids = Vec::new();
-    for (feed, outcome) in feeds.iter().zip(fetched.into_iter()) {
+    for (feed, outcome) in feeds.iter().zip(fetched) {
         match outcome {
             Ok(fetched) => {
-                let _ = db.record_feed_fetch_success(
+                if let Err(err) = db.record_feed_fetch_success(
                     feed.id,
                     Some(&fetched.title),
                     Some(&fetched.site_url),
                     Some(&fetched.description),
                     fetched.icon_url.as_deref(),
-                );
-                if let Ok(ids) = db.upsert_articles_returning_new_ids(feed.id, &fetched.articles) {
-                    new_articles += ids.len();
-                    new_article_ids.extend(ids);
+                ) {
+                    log::warn!("failed to record feed fetch success for {}: {err}", feed.url);
+                }
+                match db.upsert_articles_returning_new_ids(feed.id, &fetched.articles) {
+                    Ok(ids) => {
+                        new_articles += ids.len();
+                        new_article_ids.extend(ids);
+                    }
+                    Err(err) => {
+                        failures += 1;
+                        log::warn!("failed to persist articles for {}: {err}", feed.url);
+                        let _ = db.record_feed_fetch_error(feed.id, &format!("storage error: {err}"));
+                    }
                 }
             }
             Err(err) => {
                 failures += 1;
-                let _ = db.record_feed_fetch_error(feed.id, &err);
+                if let Err(db_err) = db.record_feed_fetch_error(feed.id, &err) {
+                    log::warn!("failed to record feed fetch error for {}: {db_err}", feed.url);
+                }
             }
         }
     }
@@ -155,11 +166,25 @@ pub fn run_headless_brief(
         None
     };
 
-    let unread = db.query_articles(&NavTarget::Unread, true, "", SortOrder::NewestFirst, 50)?;
+    let unread = db.query_articles_filtered(
+        &NavTarget::Unread,
+        true,
+        "",
+        &settings.mute_keywords,
+        SortOrder::NewestFirst,
+        50,
+    )?;
     let articles = if unread.len() >= 8 {
         unread
     } else {
-        db.query_articles(&NavTarget::AllArticles, false, "", SortOrder::NewestFirst, 50)?
+        db.query_articles_filtered(
+            &NavTarget::AllArticles,
+            false,
+            "",
+            &settings.mute_keywords,
+            SortOrder::NewestFirst,
+            50,
+        )?
     };
 
     if articles.is_empty() {
@@ -357,11 +382,18 @@ pub fn normalize_calendar_spec(raw: &str) -> Result<String> {
 }
 
 fn quote_systemd_arg(arg: &str) -> String {
-    if arg.chars().any(|c| c.is_whitespace() || c == '"' || c == '\\') {
-        let escaped = arg.replace('\\', "\\\\").replace('"', "\\\"");
+    let clean: String = arg
+        .chars()
+        .filter(|c| !matches!(c, '\n' | '\r' | '\0'))
+        .collect();
+    if clean
+        .chars()
+        .any(|c| c.is_whitespace() || c == '"' || c == '\\')
+    {
+        let escaped = clean.replace('\\', "\\\\").replace('"', "\\\"");
         format!("\"{escaped}\"")
     } else {
-        arg.to_string()
+        clean
     }
 }
 
@@ -438,7 +470,15 @@ pub fn remove_unit_files(dir: &Path) -> Result<bool> {
 }
 
 fn write_atomic(path: &Path, content: &str) -> Result<()> {
-    let tmp = path.with_extension("tmp");
+    let nonce = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let file_name = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("unit");
+    let tmp = path.with_file_name(format!(".{file_name}.{}.{nonce}.tmp", std::process::id()));
     fs::write(&tmp, content)
         .with_context(|| format!("writing temp unit file {}", tmp.display()))?;
     fs::rename(&tmp, path)

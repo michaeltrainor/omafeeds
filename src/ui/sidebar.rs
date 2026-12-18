@@ -1,8 +1,7 @@
 use std::collections::BTreeMap;
 
-use gpui::{Context, Focusable, MouseButton, MouseDownEvent, Window, div, prelude::*, px};
+use gpui::{Context, MouseButton, MouseDownEvent, Window, div, prelude::*, px};
 
-use crate::agent::discover_agents;
 use crate::models::{Feed, NavTarget};
 use crate::theme::OmarchyTheme;
 use crate::ui::app::{ActiveModal, OmafeedsApp};
@@ -306,6 +305,7 @@ impl OmafeedsApp {
                         feed.url.clone()
                     };
                     let show_error_mark = has_err && self.cached_site_icon(feed_id).is_none();
+                    let confirming_delete = self.pending_delete_feed_id == Some(feed_id);
 
                     feed_tree = feed_tree.child(
                         div()
@@ -381,6 +381,25 @@ impl OmafeedsApp {
                                             .font_weight(gpui::FontWeight::BOLD)
                                             .child("!")
                                             .into_any_element()
+                                    } else if has_err {
+                                        // Show a subtle red error indicator badge even when the site icon is cached.
+                                        div()
+                                            .relative()
+                                            .flex_shrink_0()
+                                            .child(self.render_site_mark(feed_id, &feed.title))
+                                            .child(
+                                                div()
+                                                    .absolute()
+                                                    .top(px(-2.0))
+                                                    .right(px(-2.0))
+                                                    .w(px(7.0))
+                                                    .h(px(7.0))
+                                                    .rounded_full()
+                                                    .bg(t_f.red)
+                                                    .border_1()
+                                                    .border_color(t_f.chrome_bg()),
+                                            )
+                                            .into_any_element()
                                     } else {
                                         self.render_site_mark(feed_id, &feed.title)
                                             .into_any_element()
@@ -430,7 +449,27 @@ impl OmafeedsApp {
                                                 .child(format!("{}", feed.unread_count)),
                                         )
                                     })
-                                    .child(
+                                    .child(if confirming_delete {
+                                        div()
+                                            .id(("feed-del-confirm", feed_id as usize))
+                                            .cursor_pointer()
+                                            .px_1p5()
+                                            .py_0p5()
+                                            .rounded(t_f.small_radius())
+                                            .bg(t_f.red.opacity(0.2))
+                                            .border_1()
+                                            .border_color(t_f.red.opacity(0.5))
+                                            .text_xs()
+                                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                                            .text_color(t_f.red)
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                cx.stop_propagation();
+                                                this.pending_delete_feed_id = None;
+                                                this.delete_feed(feed_id, cx);
+                                            }))
+                                            .child("Remove?")
+                                            .into_any_element()
+                                    } else {
                                         div()
                                             .id(("feed-del", feed_id as usize))
                                             .cursor_pointer()
@@ -443,10 +482,12 @@ impl OmafeedsApp {
                                             .hover(|s| s.text_color(t_f.red).bg(t_f.red.opacity(0.14)))
                                             .on_click(cx.listener(move |this, _, _, cx| {
                                                 cx.stop_propagation();
-                                                this.delete_feed(feed_id, cx);
+                                                this.pending_delete_feed_id = Some(feed_id);
+                                                cx.notify();
                                             }))
-                                            .child("×"),
-                                    ),
+                                            .child("×")
+                                            .into_any_element()
+                                    }),
                             ),
                     );
                 }
@@ -583,11 +624,7 @@ impl OmafeedsApp {
                                     .text_color(t.accent_fg)
                                     .hover(|s| s.opacity(0.9))
                                     .on_click(cx.listener(|this, _, window, cx| {
-                                        this.active_modal = Some(ActiveModal::AddFeed);
-                                        this.add_feed_url_input.update(cx, |i, cx| i.clear(window, cx));
-                                        let h = this.add_feed_url_input.read(cx).focus_handle(cx);
-                                        h.focus(window, cx);
-                                        cx.notify();
+                                        this.open_add_feed_modal(window, cx);
                                     }))
                                     .child("+"),
                             ),
@@ -741,7 +778,11 @@ impl OmafeedsApp {
                                 "nav-discover",
                                 "◎",
                                 "Discover & Catalog",
-                                Some(self.catalog_entries.len()),
+                                Some(if self.catalog_total_count > 0 {
+                                    self.catalog_total_count
+                                } else {
+                                    self.catalog_entries.len()
+                                }),
                                 false,
                                 NavTarget::Discover,
                                 cx,
@@ -887,9 +928,7 @@ impl OmafeedsApp {
                             .text_color(t.fg_muted)
                             .hover(|s| s.bg(t.surface_hover).text_color(t.fg_bright))
                             .on_click(cx.listener(|this, _, _, cx| {
-                                this.agents = discover_agents();
-                                this.active_modal = Some(ActiveModal::Settings);
-                                cx.notify();
+                                this.open_settings_modal(None, cx);
                             }))
                             .child("⚙ Settings"),
                     )

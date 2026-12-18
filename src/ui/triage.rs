@@ -17,6 +17,9 @@ pub enum TriageDecision {
 pub struct TriageHistoryEntry {
     pub article_id: i64,
     pub decision: TriageDecision,
+    pub prev_is_read: bool,
+    pub prev_is_starred: bool,
+    pub prev_is_read_later: bool,
 }
 
 /// Keyboard-driven catch-up session ("Morning Triage Deck").
@@ -64,6 +67,16 @@ impl TriageSession {
     }
 
     pub fn record(&mut self, decision: TriageDecision) -> Option<i64> {
+        self.record_with_prev(decision, false, false, false)
+    }
+
+    pub fn record_with_prev(
+        &mut self,
+        decision: TriageDecision,
+        prev_is_read: bool,
+        prev_is_starred: bool,
+        prev_is_read_later: bool,
+    ) -> Option<i64> {
         let id = self.current_article_id()?;
         match decision {
             TriageDecision::Archived => self.cleared += 1,
@@ -74,6 +87,9 @@ impl TriageSession {
         self.history.push(TriageHistoryEntry {
             article_id: id,
             decision,
+            prev_is_read,
+            prev_is_starred,
+            prev_is_read_later,
         });
         self.index += 1;
         Some(id)
@@ -121,6 +137,7 @@ impl OmafeedsApp {
                 div()
                     .w(px(680.0))
                     .max_w_full()
+                    .max_h_full()
                     .rounded(t.radius())
                     .bg(t.modal_bg())
                     .border_1()
@@ -357,7 +374,37 @@ impl OmafeedsApp {
                     )
                     .into_any_element()
             } else {
-                div().into_any_element()
+                // Article vanished mid-session (e.g. feed deleted); offer a clean skip instead of a blank box.
+                div()
+                    .w(px(480.0))
+                    .max_w_full()
+                    .p_6()
+                    .rounded(t.radius())
+                    .bg(t.modal_bg())
+                    .border_1()
+                    .border_color(t.glass_border())
+                    .shadow_lg()
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .gap_3()
+                    .child(
+                        div()
+                            .text_sm()
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .text_color(t.fg_bright)
+                            .child("This story is no longer in your library."),
+                    )
+                    .child(triage_btn(
+                        "triage-skip-missing",
+                        "Skip to Next",
+                        "Space",
+                        true,
+                        &t,
+                        cx,
+                        |this, cx| this.triage_decide(TriageDecision::Skipped, cx),
+                    ))
+                    .into_any_element()
             }
         } else {
             // Caught-up completion summary card

@@ -265,11 +265,20 @@ fn fetch_image_bytes(url: &str) -> Option<Vec<u8>> {
     Some(bytes)
 }
 
+fn origin_url_for(page_url: &str) -> Option<String> {
+    let url = Url::parse(page_url.trim()).ok()?;
+    if !matches!(url.scheme(), "http" | "https") {
+        return None;
+    }
+    let host = url.host_str()?;
+    match url.port() {
+        Some(port) => Some(format!("{}://{host}:{port}/", url.scheme())),
+        None => Some(format!("{}://{host}/", url.scheme())),
+    }
+}
+
 fn page_html(page_url: &str) -> Option<(String, String)> {
-    let origin = Url::parse(page_url).ok().and_then(|url| {
-        let host = url.host_str()?;
-        Some(format!("{}://{host}/", url.scheme()))
-    })?;
+    let origin = origin_url_for(page_url)?;
     let client = reqwest::blocking::Client::builder()
         .timeout(Duration::from_secs(4))
         .connect_timeout(Duration::from_secs(3))
@@ -362,14 +371,7 @@ pub fn discover_transparent_logos(jobs: Vec<(i64, String, Option<String>)>) -> V
 
 /// Looks up a raster or SVG site icon from the site's front page. No network when the URL is not http(s).
 pub fn discover_site_icon(page_url: &str) -> Option<String> {
-    let page_url = page_url.trim();
-    if !(page_url.starts_with("http://") || page_url.starts_with("https://")) {
-        return None;
-    }
-    let origin = Url::parse(page_url).ok().and_then(|url| {
-        let host = url.host_str()?;
-        Some(format!("{}://{host}/", url.scheme()))
-    })?;
+    let origin = origin_url_for(page_url)?;
     let client = reqwest::blocking::Client::builder()
         .timeout(Duration::from_secs(4))
         .connect_timeout(Duration::from_secs(3))
@@ -438,7 +440,8 @@ pub fn normalize_input_url(raw: &str) -> Result<String> {
     if trimmed.is_empty() {
         return Err(anyhow!("URL cannot be empty"));
     }
-    let with_scheme = if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+    let lower = trimmed.to_ascii_lowercase();
+    let with_scheme = if lower.starts_with("http://") || lower.starts_with("https://") {
         trimmed.to_string()
     } else {
         format!("https://{trimmed}")
@@ -805,10 +808,17 @@ fn extract_entry_image(
 }
 
 fn is_http_image_url(u: &str) -> bool {
-    (u.starts_with("http://") || u.starts_with("https://"))
-        && !u.contains("1x1")
-        && !u.contains("pixel")
-        && !u.ends_with(".svg")
+    let lower = u.to_ascii_lowercase();
+    (lower.starts_with("http://") || lower.starts_with("https://"))
+        && !lower.contains("1x1")
+        && !lower.contains("/pixel.")
+        && !lower.contains("pixel.gif")
+        && !lower.contains("pixel.png")
+        && !lower.contains("tracking-pixel")
+        && !lower.contains("tracking_pixel")
+        && !lower.contains("spacer.gif")
+        && !lower.ends_with(".svg")
+        && !lower.contains(".svg?")
 }
 
 pub fn extract_lead_image(html: &str, base_url: Option<&str>) -> Option<String> {

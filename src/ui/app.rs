@@ -231,6 +231,7 @@ pub struct OmafeedsApp {
     pub quick_peek_article_id: Option<i64>,
     pub triage: Option<TriageSession>,
     pub collapsed_categories: HashSet<String>,
+    pub pending_delete_feed_id: Option<i64>,
     pub articles: Vec<Article>,
     pub article_page_limit: usize,
     pub article_list_end: bool,
@@ -240,6 +241,7 @@ pub struct OmafeedsApp {
 
     // Discover & Catalog
     pub catalog_entries: Vec<CatalogEntry>,
+    pub catalog_total_count: usize,
     pub catalog_categories: Vec<(String, usize)>,
     pub selected_catalog_category: String,
     pub discover_lens: DiscoverLens,
@@ -518,18 +520,31 @@ impl OmafeedsApp {
         })
         .detach();
 
-        cx.subscribe_in(&custom_agent_input, window, |this, _, event, _window, cx| {
-            if let TextInputEvent::Changed(val) | TextInputEvent::Submit(val) = event {
-                this.settings.custom_agent_command = val.clone();
-                let _ = this.settings.save();
-                cx.notify();
+        cx.subscribe_in(&custom_agent_input, window, |this, _, event, window, cx| {
+            match event {
+                TextInputEvent::Changed(val) | TextInputEvent::Submit(val) => {
+                    this.settings.custom_agent_command = val.clone();
+                    let _ = this.settings.save();
+                    cx.notify();
+                }
+                TextInputEvent::Escape => {
+                    this.focus_handle.focus(window, cx);
+                    cx.notify();
+                }
             }
         })
         .detach();
 
-        cx.subscribe_in(&opml_path_input, window, |this, _, event, _window, cx| {
-            if let TextInputEvent::Submit(val) = event {
-                this.import_opml_from_path(val.trim(), cx);
+        cx.subscribe_in(&opml_path_input, window, |this, _, event, window, cx| {
+            match event {
+                TextInputEvent::Submit(val) => {
+                    this.import_opml_from_path(val.trim(), cx);
+                }
+                TextInputEvent::Escape => {
+                    this.focus_handle.focus(window, cx);
+                    cx.notify();
+                }
+                TextInputEvent::Changed(_) => {}
             }
         })
         .detach();
@@ -550,31 +565,59 @@ impl OmafeedsApp {
         .detach();
 
         cx.subscribe_in(&mute_keyword_input, window, |this, _, event, window, cx| {
-            if let TextInputEvent::Submit(val) = event {
-                this.add_mute_keyword(val, cx);
-                this.mute_keyword_input.update(cx, |i, cx| i.clear(window, cx));
+            match event {
+                TextInputEvent::Submit(val) => {
+                    this.add_mute_keyword(val, cx);
+                    this.mute_keyword_input.update(cx, |i, cx| i.clear(window, cx));
+                }
+                TextInputEvent::Escape => {
+                    this.focus_handle.focus(window, cx);
+                    cx.notify();
+                }
+                TextInputEvent::Changed(_) => {}
             }
         })
         .detach();
 
         cx.subscribe_in(&watchlist_topic_input, window, |this, _, event, window, cx| {
-            if let TextInputEvent::Submit(val) = event {
-                this.add_watchlist_topic(val, cx);
-                this.watchlist_topic_input.update(cx, |i, cx| i.clear(window, cx));
+            match event {
+                TextInputEvent::Submit(val) => {
+                    this.add_watchlist_topic(val, cx);
+                    this.watchlist_topic_input.update(cx, |i, cx| i.clear(window, cx));
+                }
+                TextInputEvent::Escape => {
+                    this.focus_handle.focus(window, cx);
+                    cx.notify();
+                }
+                TextInputEvent::Changed(_) => {}
             }
         })
         .detach();
 
         cx.subscribe_in(&research_title_input, window, |this, _, event, window, cx| {
-            if let TextInputEvent::Submit(_) = event {
-                this.create_research_project_from_input(window, cx);
+            match event {
+                TextInputEvent::Submit(_) => {
+                    this.create_research_project_from_input(window, cx);
+                }
+                TextInputEvent::Escape => {
+                    this.focus_handle.focus(window, cx);
+                    cx.notify();
+                }
+                TextInputEvent::Changed(_) => {}
             }
         })
         .detach();
 
         cx.subscribe_in(&research_subject_input, window, |this, _, event, window, cx| {
-            if let TextInputEvent::Submit(_) = event {
-                this.add_research_subject_from_input(window, cx);
+            match event {
+                TextInputEvent::Submit(_) => {
+                    this.add_research_subject_from_input(window, cx);
+                }
+                TextInputEvent::Escape => {
+                    this.focus_handle.focus(window, cx);
+                    cx.notify();
+                }
+                TextInputEvent::Changed(_) => {}
             }
         })
         .detach();
@@ -606,6 +649,7 @@ impl OmafeedsApp {
             quick_peek_article_id: None,
             triage: None,
             collapsed_categories: HashSet::new(),
+            pending_delete_feed_id: None,
             articles: Vec::new(),
             article_page_limit: ARTICLE_PAGE_SIZE,
             article_list_end: false,
@@ -613,6 +657,7 @@ impl OmafeedsApp {
             counts: SmartCounts::default(),
             subscribed_urls: HashSet::new(),
             catalog_entries: Vec::new(),
+            catalog_total_count: 0,
             catalog_categories: Vec::new(),
             selected_catalog_category: "All".into(),
             discover_lens: DiscoverLens::Newsstand,
@@ -999,19 +1044,37 @@ impl OmafeedsApp {
 
     pub fn reload_articles(&mut self, cx: &mut Context<Self>) {
         let muted = &self.settings.mute_keywords;
+        let prev_selected = self
+            .selected_article_id
+            .and_then(|id| self.articles.iter().find(|a| a.id == id).cloned());
         if let Ok(db) = self.storage.lock() {
-            let fetched = db
-                .query_articles_filtered(
-                    &self.nav,
-                    self.unread_only,
-                    &self.search_query,
-                    muted,
-                    self.sort_order,
-                    self.article_page_limit + 1,
-                )
-                .unwrap_or_default();
+            let fetched = match db.query_articles_filtered(
+                &self.nav,
+                self.unread_only,
+                &self.search_query,
+                muted,
+                self.sort_order,
+                self.article_page_limit + 1,
+            ) {
+                Ok(rows) => rows,
+                Err(err) => {
+                    log::warn!("article query failed: {err}");
+                    Vec::new()
+                }
+            };
             self.article_list_end = fetched.len() <= self.article_page_limit;
             self.articles = fetched.into_iter().take(self.article_page_limit).collect();
+            // When reading an article inside Unread / unread-only mode, keep it pinned
+            // across background auto-refreshes so reading isn't yanked away mid-paragraph.
+            if (self.nav == NavTarget::Unread || self.unread_only)
+                && self.search_query.is_empty()
+                && let Some(active) = prev_selected
+                && !self.articles.iter().any(|a| a.id == active.id)
+                && let Ok(Some(fresh)) = db.get_article_by_id(active.id)
+                && !crate::signals::is_article_muted(&fresh, muted)
+            {
+                self.articles.insert(0, fresh);
+            }
             if let Ok((counts, feeds)) = db.filtered_library(muted) {
                 self.counts = counts;
                 self.feeds = feeds;
@@ -1053,6 +1116,7 @@ impl OmafeedsApp {
         let filter_query = self.discover_input.read(cx).text();
         if let Ok(db) = self.storage.lock() {
             self.catalog_categories = db.list_catalog_categories().unwrap_or_default();
+            self.catalog_total_count = self.catalog_categories.iter().map(|(_, c)| *c).sum();
             let cat = if self.selected_catalog_category == "All" {
                 None
             } else {
@@ -1194,7 +1258,10 @@ impl OmafeedsApp {
     }
 
     pub fn handle_mouse_back(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.context_menu.take().is_some() {
+        if self.context_menu.take().is_some()
+            || self.quick_peek_article_id.take().is_some()
+            || self.triage.take().is_some()
+        {
             cx.notify();
             return;
         }
@@ -1215,7 +1282,10 @@ impl OmafeedsApp {
             cx.notify();
             return;
         }
-        if self.active_modal.is_some() {
+        if self.active_modal.is_some()
+            || self.quick_peek_article_id.is_some()
+            || self.triage.is_some()
+        {
             return;
         }
         self.navigate_forward(cx);
@@ -1783,7 +1853,7 @@ impl OmafeedsApp {
         }
     }
 
-    fn stop_video_silent(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn stop_video_silent(&mut self, cx: &mut Context<Self>) {
         self.video_session_seq = self.video_session_seq.wrapping_add(1).max(1);
         if let Ok(mut slot) = self.embedded_video.lock()
             && let Some(mut session) = slot.take()
@@ -2009,25 +2079,65 @@ impl OmafeedsApp {
     }
 
     pub fn triage_decide(&mut self, decision: TriageDecision, cx: &mut Context<Self>) {
-        let Some(article_id) = self.triage.as_mut().and_then(|s| s.record(decision)) else {
+        let Some(article_id) = self.triage.as_ref().and_then(|s| s.current_article_id()) else {
             return;
         };
-        if let Ok(db) = self.storage.lock() {
-            match decision {
-                TriageDecision::Archived => {
-                    let _ = db.set_article_read(article_id, true);
-                }
-                TriageDecision::SavedLater => {
-                    let _ = db.toggle_article_read_later(article_id);
-                    let _ = db.set_article_read(article_id, true);
-                }
-                TriageDecision::Starred => {
-                    let _ = db.toggle_article_starred(article_id);
-                    let _ = db.set_article_read(article_id, true);
-                }
-                TriageDecision::Skipped => {}
-            }
+        let prev = self.find_article_anywhere(article_id);
+        let (prev_read, prev_starred, prev_later) = prev
+            .as_ref()
+            .map(|a| (a.is_read, a.is_starred, a.is_read_later))
+            .unwrap_or((false, false, false));
+
+        if self
+            .triage
+            .as_mut()
+            .and_then(|s| s.record_with_prev(decision, prev_read, prev_starred, prev_later))
+            .is_none()
+        {
+            return;
         }
+
+        if decision != TriageDecision::Skipped {
+            if let Ok(db) = self.storage.lock() {
+                match decision {
+                    TriageDecision::Archived => {
+                        let _ = db.set_article_read(article_id, true);
+                    }
+                    TriageDecision::SavedLater => {
+                        let _ = db.set_article_read_later(article_id, true);
+                        let _ = db.set_article_read(article_id, true);
+                    }
+                    TriageDecision::Starred => {
+                        let _ = db.set_article_starred(article_id, true);
+                        let _ = db.set_article_read(article_id, true);
+                    }
+                    TriageDecision::Skipped => {}
+                }
+            }
+            for a in self
+                .articles
+                .iter_mut()
+                .chain(self.breaking_articles.iter_mut())
+            {
+                if a.id == article_id {
+                    a.is_read = true;
+                    if decision == TriageDecision::SavedLater {
+                        a.is_read_later = true;
+                    }
+                    if decision == TriageDecision::Starred {
+                        a.is_starred = true;
+                    }
+                }
+            }
+            if let Ok(db) = self.storage.lock()
+                && let Ok((counts, feeds)) = db.filtered_library(&self.settings.mute_keywords)
+            {
+                self.counts = counts;
+                self.feeds = feeds;
+            }
+            self.sync_bar_status();
+        }
+
         // Prefetch next upcoming card image.
         if let Some(next_id) = self.triage.as_ref().and_then(|s| s.current_article_id())
             && let Some(next_art) = self.find_article_anywhere(next_id)
@@ -2035,30 +2145,39 @@ impl OmafeedsApp {
         {
             self.enqueue_image_fetches(vec![url], cx);
         }
-        self.reload_articles(cx);
+        cx.notify();
     }
 
     pub fn triage_undo(&mut self, cx: &mut Context<Self>) {
         let Some(entry) = self.triage.as_mut().and_then(|s| s.undo()) else {
             return;
         };
-        if let Ok(db) = self.storage.lock() {
-            match entry.decision {
-                TriageDecision::Archived => {
-                    let _ = db.set_article_read(entry.article_id, false);
-                }
-                TriageDecision::SavedLater => {
-                    let _ = db.toggle_article_read_later(entry.article_id);
-                    let _ = db.set_article_read(entry.article_id, false);
-                }
-                TriageDecision::Starred => {
-                    let _ = db.toggle_article_starred(entry.article_id);
-                    let _ = db.set_article_read(entry.article_id, false);
-                }
-                TriageDecision::Skipped => {}
+        if entry.decision != TriageDecision::Skipped {
+            if let Ok(db) = self.storage.lock() {
+                let _ = db.set_article_read(entry.article_id, entry.prev_is_read);
+                let _ = db.set_article_starred(entry.article_id, entry.prev_is_starred);
+                let _ = db.set_article_read_later(entry.article_id, entry.prev_is_read_later);
             }
+            for a in self
+                .articles
+                .iter_mut()
+                .chain(self.breaking_articles.iter_mut())
+            {
+                if a.id == entry.article_id {
+                    a.is_read = entry.prev_is_read;
+                    a.is_starred = entry.prev_is_starred;
+                    a.is_read_later = entry.prev_is_read_later;
+                }
+            }
+            if let Ok(db) = self.storage.lock()
+                && let Ok((counts, feeds)) = db.filtered_library(&self.settings.mute_keywords)
+            {
+                self.counts = counts;
+                self.feeds = feeds;
+            }
+            self.sync_bar_status();
         }
-        self.reload_articles(cx);
+        cx.notify();
     }
 
     pub fn find_article_anywhere(&self, article_id: i64) -> Option<Article> {
@@ -3676,24 +3795,29 @@ impl OmafeedsApp {
                                         f.icon_url.as_deref(),
                                     ) {
                                         subscribed += 1;
+                                        let _ = db.record_feed_fetch_success(
+                                            id,
+                                            Some(&f.title),
+                                            Some(&f.site_url),
+                                            Some(&f.description),
+                                            f.icon_url.as_deref(),
+                                        );
                                         if let Ok(n) = db.upsert_articles(id, &f.articles) {
                                             new_articles += n;
                                         }
                                     }
                                 }
-                                Err(_) => {
-                                    if db
-                                        .add_feed(
-                                            &entry.title,
-                                            &entry.url,
-                                            &entry.site_url,
-                                            &entry.category,
-                                            &entry.description,
-                                            None,
-                                        )
-                                        .is_ok()
-                                    {
+                                Err(err) => {
+                                    if let Ok(id) = db.add_feed(
+                                        &entry.title,
+                                        &entry.url,
+                                        &entry.site_url,
+                                        &entry.category,
+                                        &entry.description,
+                                        None,
+                                    ) {
                                         subscribed += 1;
+                                        let _ = db.record_feed_fetch_error(id, &err.to_string());
                                     }
                                 }
                             }
@@ -3714,17 +3838,32 @@ impl OmafeedsApp {
         .detach();
     }
 
-    pub fn subscribe_category_bundle(&mut self, category: String, cx: &mut Context<Self>) {
-        let entries: Vec<CatalogEntry> = self
-            .catalog_entries
-            .iter()
+    pub fn subscribe_category_bundle(
+        &mut self,
+        category: String,
+        candidates: Vec<CatalogEntry>,
+        cx: &mut Context<Self>,
+    ) {
+        let no_shorts = self.youtube_no_shorts;
+        let entries: Vec<CatalogEntry> = candidates
+            .into_iter()
             .filter(|e| {
-                e.category == category
-                    && !self
-                        .subscribed_urls
-                        .contains(&e.url.trim_end_matches('/').to_lowercase())
+                let norm = e.url.trim_end_matches('/').to_lowercase();
+                let alt = crate::catalog::youtube_shorts_free_url(&e.url)
+                    .map(|u| u.trim_end_matches('/').to_lowercase());
+                !self.subscribed_urls.contains(&norm)
+                    && !alt
+                        .as_ref()
+                        .is_some_and(|a| self.subscribed_urls.contains(a))
             })
-            .cloned()
+            .map(|mut e| {
+                if no_shorts
+                    && let Some(clean) = crate::catalog::youtube_shorts_free_url(&e.url)
+                {
+                    e.url = clean;
+                }
+                e
+            })
             .collect();
 
         if entries.is_empty() {
@@ -3873,10 +4012,52 @@ impl OmafeedsApp {
         }
     }
 
+    pub fn open_add_feed_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.context_menu = None;
+        self.active_modal = Some(ActiveModal::AddFeed);
+        self.add_feed_url_input.update(cx, |i, cx| i.clear(window, cx));
+        self.add_feed_category_input
+            .update(cx, |i, cx| i.clear(window, cx));
+        let h = self.add_feed_url_input.read(cx).focus_handle(cx);
+        h.focus(window, cx);
+        cx.notify();
+    }
+
+    pub fn open_settings_modal(
+        &mut self,
+        tab: Option<SettingsTab>,
+        cx: &mut Context<Self>,
+    ) {
+        self.context_menu = None;
+        if let Some(tab) = tab {
+            self.settings_tab = tab;
+        }
+        self.settings_scroll.set_offset(point(px(0.0), px(0.0)));
+        self.agents = discover_agents();
+        self.reload_feed_health(cx);
+        self.refresh_bar_plugin_status(cx);
+        self.active_modal = Some(ActiveModal::Settings);
+        cx.notify();
+    }
+
     // --- Keyboard Action Handlers ---
 
+    fn has_blocking_overlay(&self) -> bool {
+        self.active_modal.is_some() || self.triage.is_some() || self.context_menu.is_some()
+    }
+
+    fn is_library_nav(&self) -> bool {
+        !matches!(
+            self.nav,
+            NavTarget::AiBriefing
+                | NavTarget::Storylines
+                | NavTarget::Discover
+                | NavTarget::Research
+        )
+    }
+
     fn on_next_article(&mut self, _: &NextArticle, _: &mut Window, cx: &mut Context<Self>) {
-        if self.articles.is_empty() {
+        if self.has_blocking_overlay() || self.quick_peek_article_id.is_some() || !self.is_library_nav() || self.articles.is_empty() {
             return;
         }
         let next_idx = match self.selected_article_id {
@@ -3889,11 +4070,12 @@ impl OmafeedsApp {
                 .unwrap_or(0),
         };
         let next_id = self.articles[next_idx].id;
+        self.list_scroll.scroll_to_item(next_idx);
         self.select_article(next_id, cx);
     }
 
     fn on_prev_article(&mut self, _: &PrevArticle, _: &mut Window, cx: &mut Context<Self>) {
-        if self.articles.is_empty() {
+        if self.has_blocking_overlay() || self.quick_peek_article_id.is_some() || !self.is_library_nav() || self.articles.is_empty() {
             return;
         }
         let prev_idx = match self.selected_article_id {
@@ -3906,18 +4088,39 @@ impl OmafeedsApp {
                 .unwrap_or(0),
         };
         let prev_id = self.articles[prev_idx].id;
+        self.list_scroll.scroll_to_item(prev_idx);
         self.select_article(prev_id, cx);
     }
 
     fn on_toggle_read(&mut self, _: &ToggleRead, _: &mut Window, cx: &mut Context<Self>) {
+        if self.has_blocking_overlay() {
+            return;
+        }
+        if let Some(id) = self.quick_peek_article_id {
+            self.toggle_read_for(id, cx);
+            return;
+        }
+        if !self.is_library_nav() {
+            return;
+        }
         if let Some(id) = self.selected_article_id {
             self.toggle_read_for(id, cx);
         }
     }
 
     fn on_toggle_star(&mut self, _: &ToggleStar, _: &mut Window, cx: &mut Context<Self>) {
+        if self.active_modal.is_some() || self.context_menu.is_some() {
+            return;
+        }
         if self.triage.is_some() {
             self.triage_decide(TriageDecision::Starred, cx);
+            return;
+        }
+        if let Some(id) = self.quick_peek_article_id {
+            self.toggle_star_for(id, cx);
+            return;
+        }
+        if !self.is_library_nav() {
             return;
         }
         if let Some(id) = self.selected_article_id {
@@ -3931,8 +4134,18 @@ impl OmafeedsApp {
         _: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.active_modal.is_some() || self.context_menu.is_some() {
+            return;
+        }
         if self.triage.is_some() {
             self.triage_decide(TriageDecision::SavedLater, cx);
+            return;
+        }
+        if let Some(id) = self.quick_peek_article_id {
+            self.toggle_read_later_for(id, cx);
+            return;
+        }
+        if !self.is_library_nav() {
             return;
         }
         if let Some(id) = self.selected_article_id {
@@ -3941,7 +4154,16 @@ impl OmafeedsApp {
     }
 
     fn on_open_external(&mut self, _: &OpenExternal, _: &mut Window, cx: &mut Context<Self>) {
+        if self.active_modal.is_some() || self.context_menu.is_some() {
+            return;
+        }
         if let Some(id) = self.triage.as_ref().and_then(|s| s.current_article_id()) {
+            if let Some(url) = self.find_article_anywhere(id).map(|a| a.url) {
+                self.open_article_in_browser(&url, cx);
+            }
+            return;
+        }
+        if let Some(id) = self.quick_peek_article_id {
             if let Some(url) = self.find_article_anywhere(id).map(|a| a.url) {
                 self.open_article_in_browser(&url, cx);
             }
@@ -3958,13 +4180,30 @@ impl OmafeedsApp {
         _: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.has_blocking_overlay() {
+            return;
+        }
+        if let Some(id) = self.quick_peek_article_id {
+            self.fetch_full_article_for(id, false, cx);
+            return;
+        }
+        if !self.is_library_nav() {
+            return;
+        }
         if let Some(id) = self.selected_article_id {
             self.fetch_full_article_for(id, false, cx);
         }
     }
 
     fn on_play_video(&mut self, _: &PlayVideo, _: &mut Window, cx: &mut Context<Self>) {
-        let Some(article) = self.selected_article().cloned() else {
+        if self.has_blocking_overlay() {
+            return;
+        }
+        let target_article = self
+            .quick_peek_article_id
+            .and_then(|id| self.find_article_anywhere(id))
+            .or_else(|| self.selected_article().cloned());
+        let Some(article) = target_article else {
             return;
         };
         let blocks = parse_content_blocks(
@@ -3994,14 +4233,24 @@ impl OmafeedsApp {
     }
 
     fn on_refresh_all(&mut self, _: &RefreshAll, _: &mut Window, cx: &mut Context<Self>) {
+        if self.has_blocking_overlay() {
+            return;
+        }
         self.refresh_all_feeds(cx);
     }
 
     fn on_mark_all_read(&mut self, _: &MarkAllRead, _: &mut Window, cx: &mut Context<Self>) {
+        if self.has_blocking_overlay() || self.quick_peek_article_id.is_some() || !self.is_library_nav() {
+            return;
+        }
         self.mark_all_current_read(cx);
     }
 
     fn on_focus_search(&mut self, _: &FocusSearch, window: &mut Window, cx: &mut Context<Self>) {
+        if self.has_blocking_overlay() {
+            return;
+        }
+        self.quick_peek_article_id = None;
         if self.nav == NavTarget::Discover {
             let h = self.discover_input.read(cx).focus_handle(cx);
             h.focus(window, cx);
@@ -4012,21 +4261,26 @@ impl OmafeedsApp {
     }
 
     fn on_open_add_feed(&mut self, _: &OpenAddFeed, window: &mut Window, cx: &mut Context<Self>) {
-        self.active_modal = Some(ActiveModal::AddFeed);
-        self.add_feed_url_input.update(cx, |i, cx| i.clear(window, cx));
-        let h = self.add_feed_url_input.read(cx).focus_handle(cx);
-        h.focus(window, cx);
-        cx.notify();
+        if self.has_blocking_overlay() {
+            return;
+        }
+        self.quick_peek_article_id = None;
+        self.open_add_feed_modal(window, cx);
     }
 
     fn on_open_settings(&mut self, _: &OpenSettings, _: &mut Window, cx: &mut Context<Self>) {
-        self.agents = discover_agents();
-        self.reload_feed_health(cx);
-        self.active_modal = Some(ActiveModal::Settings);
-        cx.notify();
+        if self.active_modal == Some(ActiveModal::CommandPalette) {
+            return;
+        }
+        self.triage = None;
+        self.quick_peek_article_id = None;
+        self.open_settings_modal(None, cx);
     }
 
     fn on_toggle_shortcuts(&mut self, _: &ToggleShortcuts, _: &mut Window, cx: &mut Context<Self>) {
+        if self.active_modal.is_some() && self.active_modal != Some(ActiveModal::Shortcuts) {
+            return;
+        }
         self.active_modal = if self.active_modal == Some(ActiveModal::Shortcuts) {
             None
         } else {
@@ -4041,15 +4295,17 @@ impl OmafeedsApp {
         _: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.has_blocking_overlay() {
+            return;
+        }
         self.toggle_focus_mode(cx);
     }
 
     fn on_close_overlay(&mut self, _: &CloseOverlay, window: &mut Window, cx: &mut Context<Self>) {
-        if self.context_menu.take().is_some() {
-            cx.notify();
-        } else if self.quick_peek_article_id.take().is_some() {
-            cx.notify();
-        } else if self.triage.take().is_some() {
+        if self.context_menu.take().is_some()
+            || self.quick_peek_article_id.take().is_some()
+            || self.triage.take().is_some()
+        {
             cx.notify();
         } else if self.active_modal.is_some() {
             self.active_modal = None;
@@ -4069,6 +4325,9 @@ impl OmafeedsApp {
     }
 
     fn on_open_triage(&mut self, _: &OpenTriage, _: &mut Window, cx: &mut Context<Self>) {
+        if self.active_modal.is_some() || self.context_menu.is_some() {
+            return;
+        }
         if self.triage.is_some() {
             self.triage = None;
             cx.notify();
@@ -4078,6 +4337,9 @@ impl OmafeedsApp {
     }
 
     fn on_quick_peek(&mut self, _: &QuickPeek, _: &mut Window, cx: &mut Context<Self>) {
+        if self.active_modal.is_some() || self.context_menu.is_some() {
+            return;
+        }
         if self.triage.is_some() {
             self.triage_decide(TriageDecision::Skipped, cx);
             return;
@@ -4091,20 +4353,39 @@ impl OmafeedsApp {
     }
 
     fn on_triage_archive(&mut self, _: &TriageArchive, _: &mut Window, cx: &mut Context<Self>) {
+        if self.active_modal.is_some() || self.context_menu.is_some() {
+            return;
+        }
         if self.triage.is_some() {
             self.triage_decide(TriageDecision::Archived, cx);
         }
     }
 
     fn on_triage_undo(&mut self, _: &TriageUndo, _: &mut Window, cx: &mut Context<Self>) {
+        if self.active_modal.is_some() || self.context_menu.is_some() {
+            return;
+        }
         if self.triage.is_some() {
             self.triage_undo(cx);
         }
     }
 
     fn on_triage_open_full(&mut self, _: &TriageOpenFull, _: &mut Window, cx: &mut Context<Self>) {
-        if let Some(id) = self.triage.as_ref().and_then(|s| s.current_article_id()) {
-            self.triage = None;
+        if self.active_modal.is_some() || self.context_menu.is_some() {
+            return;
+        }
+        if let Some(session) = &self.triage {
+            if let Some(id) = session.current_article_id() {
+                self.triage = None;
+                self.open_article_in_reader(id, cx);
+            } else {
+                // Dismiss completion card on Enter.
+                self.triage = None;
+                cx.notify();
+            }
+            return;
+        }
+        if let Some(id) = self.quick_peek_article_id.take() {
             self.open_article_in_reader(id, cx);
         }
     }
@@ -4156,37 +4437,59 @@ impl Render for OmafeedsApp {
             .on_action(cx.listener(Self::on_quit))
             .on_action(cx.listener(Self::on_toggle_command_palette))
             .on_action(cx.listener(|this, _: &ViewTitleList, _, cx| {
-                this.set_view_mode(PresentationMode::TitleOnly, cx);
+                if !this.has_blocking_overlay() {
+                    this.set_view_mode(PresentationMode::TitleOnly, cx);
+                }
             }))
             .on_action(cx.listener(|this, _: &ViewMagazine, _, cx| {
-                this.set_view_mode(PresentationMode::Magazine, cx);
+                if !this.has_blocking_overlay() {
+                    this.set_view_mode(PresentationMode::Magazine, cx);
+                }
             }))
             .on_action(cx.listener(|this, _: &ViewCards, _, cx| {
-                this.set_view_mode(PresentationMode::Cards, cx);
+                if !this.has_blocking_overlay() {
+                    this.set_view_mode(PresentationMode::Cards, cx);
+                }
             }))
             .on_action(cx.listener(|this, _: &ViewPost, _, cx| {
-                this.set_view_mode(PresentationMode::Post, cx);
+                if !this.has_blocking_overlay() {
+                    this.set_view_mode(PresentationMode::Post, cx);
+                }
             }))
             .on_action(cx.listener(|this, _: &GoAllArticles, _, cx| {
-                this.select_nav(NavTarget::AllArticles, cx);
+                if !this.has_blocking_overlay() {
+                    this.select_nav(NavTarget::AllArticles, cx);
+                }
             }))
             .on_action(cx.listener(|this, _: &GoUnread, _, cx| {
-                this.select_nav(NavTarget::Unread, cx);
+                if !this.has_blocking_overlay() {
+                    this.select_nav(NavTarget::Unread, cx);
+                }
             }))
             .on_action(cx.listener(|this, _: &GoStarred, _, cx| {
-                this.select_nav(NavTarget::Starred, cx);
+                if !this.has_blocking_overlay() {
+                    this.select_nav(NavTarget::Starred, cx);
+                }
             }))
             .on_action(cx.listener(|this, _: &GoDiscover, _, cx| {
-                this.select_nav(NavTarget::Discover, cx);
+                if !this.has_blocking_overlay() {
+                    this.select_nav(NavTarget::Discover, cx);
+                }
             }))
             .on_action(cx.listener(|this, _: &GoBriefing, _, cx| {
-                this.select_nav(NavTarget::AiBriefing, cx);
+                if !this.has_blocking_overlay() {
+                    this.select_nav(NavTarget::AiBriefing, cx);
+                }
             }))
             .on_action(cx.listener(|this, _: &GoStorylines, _, cx| {
-                this.select_nav(NavTarget::Storylines, cx);
+                if !this.has_blocking_overlay() {
+                    this.select_nav(NavTarget::Storylines, cx);
+                }
             }))
             .on_action(cx.listener(|this, _: &GoResearch, _, cx| {
-                this.select_nav(NavTarget::Research, cx);
+                if !this.has_blocking_overlay() {
+                    this.select_nav(NavTarget::Research, cx);
+                }
             }))
             .on_action(cx.listener(|this, _: &NavigateBack, window, cx| {
                 this.handle_mouse_back(window, cx);
@@ -4195,9 +4498,14 @@ impl Render for OmafeedsApp {
                 this.handle_mouse_forward(window, cx);
             }))
             .on_action(cx.listener(|this, _: &AiSummarizeCurrent, _, cx| {
+                if this.active_modal.is_some() || this.context_menu.is_some() {
+                    return;
+                }
                 if let Some(id) = this.triage.as_ref().and_then(|s| s.current_article_id()) {
                     this.run_ai_action_for(id, AiActionKind::Summarize, cx);
-                } else {
+                } else if let Some(id) = this.quick_peek_article_id {
+                    this.run_ai_action_for(id, AiActionKind::Summarize, cx);
+                } else if this.is_library_nav() {
                     this.run_ai_on_selected(AiActionKind::Summarize, cx);
                 }
             }))

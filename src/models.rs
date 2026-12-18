@@ -215,7 +215,7 @@ pub fn truncate_clean(s: &str, max_chars: usize) -> String {
         out.push(ch);
     }
     if let Some(pos) = out.rfind(' ')
-        && pos > max_chars / 2
+        && out[..pos].chars().count() > max_chars / 2
     {
         out.truncate(pos);
     }

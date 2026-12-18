@@ -361,7 +361,13 @@ pub fn fts_match_expression(query: &str) -> Option<String> {
         if matches!(token.to_ascii_lowercase().as_str(), "and" | "or" | "not" | "near") {
             continue;
         }
-        parts.push(format!("{token}*"));
+        // Quote tokens containing hyphens or apostrophes so FTS5 never treats
+        // `-` as NOT-column or `'` as a syntax error (e.g. `gpt-5`, `O'Reilly`).
+        if token.contains('-') || token.contains('\'') {
+            parts.push(format!("\"{token}\"*"));
+        } else {
+            parts.push(format!("{token}*"));
+        }
     }
     if parts.is_empty() {
         None

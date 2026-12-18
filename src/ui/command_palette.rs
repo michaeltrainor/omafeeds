@@ -878,7 +878,14 @@ impl OmafeedsApp {
 
         let (recent_articles, full_catalog) = if let Ok(db) = self.storage.lock() {
             let recent = db
-                .query_articles(&NavTarget::AllArticles, false, "", SortOrder::NewestFirst, 100)
+                .query_articles_filtered(
+                    &NavTarget::AllArticles,
+                    false,
+                    "",
+                    &self.settings.mute_keywords,
+                    SortOrder::NewestFirst,
+                    100,
+                )
                 .unwrap_or_default();
             let catalog = db.list_catalog(None, "").unwrap_or_default();
             (recent, catalog)
@@ -1015,19 +1022,13 @@ impl OmafeedsApp {
                 self.mark_all_current_read(cx);
             }
             PaletteAction::OpenAddFeed => {
-                self.active_modal = Some(ActiveModal::AddFeed);
-                self.add_feed_url_input.update(cx, |i, cx| i.clear(window, cx));
-                let h = self.add_feed_url_input.read(cx).focus_handle(cx);
-                h.focus(window, cx);
-                cx.notify();
+                self.open_add_feed_modal(window, cx);
             }
             PaletteAction::OpenMorningTriage => {
                 self.open_triage_deck(cx);
             }
             PaletteAction::OpenSettings => {
-                self.agents = discover_agents();
-                self.active_modal = Some(ActiveModal::Settings);
-                cx.notify();
+                self.open_settings_modal(None, cx);
             }
             PaletteAction::OpenShortcuts => {
                 self.active_modal = Some(ActiveModal::Shortcuts);
@@ -1075,6 +1076,7 @@ impl OmafeedsApp {
                 }
             }
             PaletteAction::QuitApp => {
+                self.stop_video_silent(cx);
                 cx.quit();
             }
         }

@@ -651,7 +651,6 @@ pub fn run_scoped_daily_digest(
                 .context("serializing structured daily brief")?;
             Ok((agent_id, serialized))
         }
-        Err(_) if agent_id != "grok" => Ok((agent_id, raw)),
         Err(err) => Err(err),
     }
 }
@@ -1391,10 +1390,157 @@ fn extract_feeds_from_value(value: &serde_json::Value) -> Result<Option<Vec<RawS
     }
 }
 
+/// Extracts a structured JSON payload object from raw agent output, handling
+/// direct JSON, markdown-fenced JSON, balanced JSON objects embedded in prose,
+/// and CLI wrapper envelopes (`structured_output`, `structuredOutput`, `result`,
+/// `text`, and `is_error: true`).
+pub(crate) fn extract_structured_json_object(
+    raw: &str,
+    matches_payload: fn(&serde_json::Map<String, serde_json::Value>) -> bool,
+) -> Result<serde_json::Value> {
+    fn unwrap_value(
+        value: &serde_json::Value,
+        matches_payload: fn(&serde_json::Map<String, serde_json::Value>) -> bool,
+        depth: u8,
+    ) -> Result<Option<serde_json::Value>> {
+        if depth > 6 {
+            return Ok(None);
+        }
+        match value {
+            serde_json::Value::Object(map) => {
+                if map.get("is_error").and_then(|v| v.as_bool()) == Some(true) {
+                    let msg = map
+                        .get("result")
+                        .or_else(|| map.get("text"))
+                        .or_else(|| map.get("error"))
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("unknown agent error");
+                    return Err(anyhow!("Agent returned an error: {msg}"));
+                }
+                if matches_payload(map) {
+                    return Ok(Some(value.clone()));
+                }
+                for key in ["structured_output", "structuredOutput"] {
+                    if let Some(inner) = map.get(key)
+                        && !inner.is_null()
+                        && let Some(found) = unwrap_value(inner, matches_payload, depth + 1)?
+                    {
+                        return Ok(Some(found));
+                    }
+                }
+                for key in ["result", "text"] {
+                    if let Some(text) = map.get(key).and_then(|v| v.as_str())
+                        && !text.trim().is_empty()
+                        && let Some(found) = extract_from_str(text, matches_payload, depth + 1)?
+                    {
+                        return Ok(Some(found));
+                    }
+                }
+                Ok(None)
+            }
+            serde_json::Value::String(text) => {
+                if text.trim().is_empty() {
+                    return Ok(None);
+                }
+                extract_from_str(text, matches_payload, depth + 1)
+            }
+            _ => Ok(None),
+        }
+    }
+
+    fn extract_from_str(
+        raw: &str,
+        matches_payload: fn(&serde_json::Map<String, serde_json::Value>) -> bool,
+        depth: u8,
+    ) -> Result<Option<serde_json::Value>> {
+        if depth > 6 {
+            return Ok(None);
+        }
+        let trimmed = raw.trim();
+        if let Ok(value) = serde_json::from_str::<serde_json::Value>(trimmed)
+            && let Some(found) = unwrap_value(&value, matches_payload, depth + 1)?
+        {
+            return Ok(Some(found));
+        }
+        for candidate in balanced_json_slices(trimmed, b'{', b'}') {
+            if let Ok(value) = serde_json::from_str::<serde_json::Value>(candidate)
+                && let Some(found) = unwrap_value(&value, matches_payload, depth + 1)?
+            {
+                return Ok(Some(found));
+            }
+        }
+        Ok(None)
+    }
+
+    extract_from_str(raw, matches_payload, 0)?
+        .ok_or_else(|| anyhow!("agent did not return a valid structured JSON object"))
+}
+
+fn balanced_json_slices(raw: &str, open: u8, close: u8) -> Vec<&str> {
+    let bytes = raw.as_bytes();
+    let mut slices = Vec::new();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] != open {
+            i += 1;
+            continue;
+        }
+        let start = i;
+        let mut depth = 0usize;
+        let mut in_string = false;
+        let mut escaped = false;
+        let mut j = i;
+        let mut matched_end = None;
+        while j < bytes.len() {
+            let b = bytes[j];
+            if in_string {
+                if escaped {
+                    escaped = false;
+                } else if b == b'\\' {
+                    escaped = true;
+                } else if b == b'"' {
+                    in_string = false;
+                }
+            } else if b == b'"' {
+                in_string = true;
+            } else if b == open {
+                depth += 1;
+            } else if b == close {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    matched_end = Some(j);
+                    break;
+                }
+            }
+            j += 1;
+        }
+        if let Some(end) = matched_end {
+            slices.push(&raw[start..=end]);
+            i = end + 1;
+        } else {
+            i += 1;
+        }
+    }
+    slices
+}
+
 pub(crate) fn extract_json_object(raw: &str) -> Option<&str> {
     let trimmed = raw.trim();
-    if trimmed.starts_with('{') && trimmed.ends_with('}') {
+    if trimmed.starts_with('{')
+        && trimmed.ends_with('}')
+        && serde_json::from_str::<serde_json::Value>(trimmed).is_ok()
+    {
         return Some(trimmed);
+    }
+    let slices = balanced_json_slices(trimmed, b'{', b'}');
+    // Prefer the largest valid JSON object slice (e.g., skipping tiny `{}` mentions in prose).
+    if let Some(best) = slices
+        .iter()
+        .copied()
+        .filter(|s| serde_json::from_str::<serde_json::Value>(s).is_ok())
+        .max_by_key(|s| s.len())
+    {
+        return Some(best);
     }
     let start = raw.find('{')?;
     let end = raw.rfind('}')?;
@@ -1407,8 +1553,20 @@ pub(crate) fn extract_json_object(raw: &str) -> Option<&str> {
 
 pub fn extract_json_array(raw: &str) -> Option<&str> {
     let trimmed = raw.trim();
-    if trimmed.starts_with('[') && trimmed.ends_with(']') {
+    if trimmed.starts_with('[')
+        && trimmed.ends_with(']')
+        && serde_json::from_str::<serde_json::Value>(trimmed).is_ok()
+    {
         return Some(trimmed);
+    }
+    let slices = balanced_json_slices(trimmed, b'[', b']');
+    if let Some(best) = slices
+        .iter()
+        .copied()
+        .filter(|s| serde_json::from_str::<serde_json::Value>(s).is_ok())
+        .max_by_key(|s| s.len())
+    {
+        return Some(best);
     }
     let start = raw.find('[')?;
     let end = raw.rfind(']')?;

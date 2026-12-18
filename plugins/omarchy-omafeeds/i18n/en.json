@@ -25,6 +25,7 @@
   "empty.title": "No stories synced yet",
   "empty.subtitle": "Sync your feeds or open Omafeeds to load your Daily Brief.",
   "action.sync": "Sync",
+  "action.syncing": "Syncing feeds…",
   "action.open": "Open",
   "action.fullBrief": "Full Daily Brief",
   "footer.updated": "Updated %1",
