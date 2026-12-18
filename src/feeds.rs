@@ -899,6 +899,49 @@ fn collect_text_recursive(el: ElementRef<'_>, out: &mut Vec<String>) {
     }
 }
 
+/// Cached wrapper around [`parse_content_blocks`] so high-frequency GPUI renders
+/// (e.g. 30fps embedded PiP playback or Full Post stream) never re-parse HTML on every frame.
+pub fn parse_content_blocks_cached(
+    article_id: i64,
+    html: &str,
+    fallback_text: &str,
+    base_url: Option<&str>,
+) -> std::sync::Arc<Vec<ContentBlock>> {
+    use std::collections::HashMap;
+    use std::hash::{DefaultHasher, Hash, Hasher};
+    use std::sync::{Arc, Mutex, OnceLock};
+
+    let mut hasher = DefaultHasher::new();
+    article_id.hash(&mut hasher);
+    html.len().hash(&mut hasher);
+    fallback_text.len().hash(&mut hasher);
+    base_url.hash(&mut hasher);
+    // Hash prefix + suffix slices so edits/full-article swaps invalidate without hashing megabytes.
+    let html_bytes = html.as_bytes();
+    html_bytes[..html_bytes.len().min(256)].hash(&mut hasher);
+    html_bytes[html_bytes.len().saturating_sub(256)..].hash(&mut hasher);
+    let text_bytes = fallback_text.as_bytes();
+    text_bytes[..text_bytes.len().min(128)].hash(&mut hasher);
+    let key = (article_id, hasher.finish());
+
+    static CACHE: OnceLock<Mutex<HashMap<(i64, u64), Arc<Vec<ContentBlock>>>>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Ok(guard) = cache.lock()
+        && let Some(hit) = guard.get(&key)
+    {
+        return Arc::clone(hit);
+    }
+
+    let parsed = Arc::new(parse_content_blocks(html, fallback_text, base_url));
+    if let Ok(mut guard) = cache.lock() {
+        if guard.len() >= 192 {
+            guard.clear();
+        }
+        guard.insert(key, Arc::clone(&parsed));
+    }
+    parsed
+}
+
 /// Parses HTML article body into clean, structured typography blocks for the GPUI reader.
 pub fn parse_content_blocks(html: &str, fallback_text: &str, base_url: Option<&str>) -> Vec<ContentBlock> {
     if html.trim().is_empty() {

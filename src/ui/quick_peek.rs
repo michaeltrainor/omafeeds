@@ -1,7 +1,7 @@
 use gpui::{Context, ObjectFit, div, img, prelude::*, px};
 
-use crate::feeds::parse_content_blocks;
-use crate::images::cached_cover_accent_hex;
+use crate::feeds::parse_content_blocks_cached;
+use crate::images::peek_cached_cover_accent_hex;
 use crate::models::{AiActionKind, ContentBlock};
 use crate::ui::app::OmafeedsApp;
 use crate::ui::category_mark::{category_color, category_mark, category_soft};
@@ -24,7 +24,7 @@ impl OmafeedsApp {
         };
         let glow = hero_path
             .as_deref()
-            .and_then(cached_cover_accent_hex)
+            .and_then(peek_cached_cover_accent_hex)
             .map(|hex| t.cover_glow(hex));
         let accent = glow.unwrap_or(t.accent);
 
@@ -38,11 +38,12 @@ impl OmafeedsApp {
             .as_deref()
             .filter(|s| !s.trim().is_empty())
             .unwrap_or(&article.content_text);
-        let blocks = parse_content_blocks(body_html, body_text, Some(&article.url));
+        let blocks =
+            parse_content_blocks_cached(article_id, body_html, body_text, Some(&article.url));
 
         let mut preview_paras = div().flex().flex_col().gap_3();
         let mut shown = 0usize;
-        for block in blocks {
+        for block in blocks.iter() {
             if shown >= 5 {
                 break;
             }
@@ -53,7 +54,7 @@ impl OmafeedsApp {
                             .text_sm()
                             .line_height(px(22.0))
                             .text_color(t.fg)
-                            .child(p),
+                            .child(p.clone()),
                     );
                     shown += 1;
                 }
@@ -69,7 +70,7 @@ impl OmafeedsApp {
                             .text_sm()
                             .line_height(px(21.0))
                             .text_color(t.fg_muted)
-                            .child(q),
+                            .child(q.clone()),
                     );
                     shown += 1;
                 }
@@ -82,7 +83,17 @@ impl OmafeedsApp {
                             .line_height(px(21.0))
                             .text_color(t.fg)
                             .child(div().text_color(accent).child("•"))
-                            .child(div().flex_1().child(item)),
+                            .child(div().flex_1().child(item.clone())),
+                    );
+                    shown += 1;
+                }
+                ContentBlock::Heading { text, .. } => {
+                    preview_paras = preview_paras.child(
+                        div()
+                            .text_sm()
+                            .font_weight(gpui::FontWeight::BOLD)
+                            .text_color(t.fg_bright)
+                            .child(text.clone()),
                     );
                     shown += 1;
                 }
@@ -199,7 +210,9 @@ impl OmafeedsApp {
                 div()
                     .id("quick-peek-scroll")
                     .flex_1()
+                    .min_h(px(0.0))
                     .overflow_y_scroll()
+                    .track_scroll(&self.quick_peek_scroll)
                     .px_5()
                     .py_4()
                     .flex()

@@ -19,13 +19,14 @@ fn format_mm_ss(secs: f64) -> String {
     }
 }
 
-fn anchor_to_corner<E: gpui::Styled>(el: E, corner: PipCorner) -> E {
+fn anchor_to_corner<E: gpui::Styled>(el: E, corner: PipCorner, bottom_clearance: f32) -> E {
     let margin = px(18.0);
+    let bottom = px(18.0 + bottom_clearance);
     match corner {
         PipCorner::TopLeft => el.top(margin).left(margin),
         PipCorner::TopRight => el.top(margin).right(margin),
-        PipCorner::BottomLeft => el.bottom(margin).left(margin),
-        PipCorner::BottomRight => el.bottom(margin).right(margin),
+        PipCorner::BottomLeft => el.bottom(bottom).left(margin),
+        PipCorner::BottomRight => el.bottom(bottom).right(margin),
     }
 }
 
@@ -35,6 +36,11 @@ impl OmafeedsApp {
     pub fn render_pip_overlay(&self, cx: &mut Context<Self>) -> Option<gpui::AnyElement> {
         let t = self.theme.clone();
         let corner = self.settings.video_pip_corner;
+        let bottom_clearance = if self.status_message.is_some() || self.error_message.is_some() {
+            34.0
+        } else {
+            0.0
+        };
 
         // 1. In-app embedded corner video player
         if let Some(url) = self.embedded_video_url.clone() {
@@ -75,7 +81,7 @@ impl OmafeedsApp {
                 .group_hover("pip-card-grp", |s| s.opacity(1.0))
                 .child(pip_overlay_icon_btn(
                     "pip-cycle-corner",
-                    corner.glyph(),
+                    "◰",
                     &t,
                     cx,
                     move |this, cx| this.set_video_pip_corner(next_corner, cx),
@@ -194,6 +200,40 @@ impl OmafeedsApp {
                     .into_any_element()
             };
 
+            // Interactive scrubbable progress bar (25 segments = 4% precision, works in all corners)
+            let scrub_segments = 25usize;
+            let duration_secs = snap.duration_secs;
+            let filled_segments = ((progress * scrub_segments as f32).round() as usize).min(scrub_segments);
+            let mut scrub_bar = div()
+                .flex()
+                .w_full()
+                .h(px(6.0))
+                .bg(t.bg_darker)
+                .cursor_pointer();
+            for i in 0..scrub_segments {
+                let target_secs = if duration_secs > 0.5 {
+                    ((i as f64 + 0.5) / scrub_segments as f64) * duration_secs
+                } else {
+                    0.0
+                };
+                let is_filled = i < filled_segments;
+                let t_seg = t.clone();
+                scrub_bar = scrub_bar.child(
+                    div()
+                        .id(("pip-scrub", i))
+                        .flex_1()
+                        .h_full()
+                        .bg(if is_filled { t_seg.accent } else { t_seg.bg_darker })
+                        .hover(|s| s.bg(t_seg.accent.opacity(0.85)))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            cx.stop_propagation();
+                            if duration_secs > 0.5 {
+                                this.seek_embedded_video_abs(target_secs, cx);
+                            }
+                        })),
+                );
+            }
+
             let card = anchor_to_corner(
                 div()
                     .id("embedded-pip-card")
@@ -209,22 +249,12 @@ impl OmafeedsApp {
                     .flex_col()
                     .on_click(|_, _, cx| cx.stop_propagation()),
                 corner,
+                bottom_clearance,
             )
             // Video canvas
             .child(frame_surface)
-            // Progress hairline
-            .child(
-                div()
-                    .w_full()
-                    .h(px(3.0))
-                    .bg(t.bg_darker)
-                    .child(
-                        div()
-                            .h(px(3.0))
-                            .w(px(card_w * progress))
-                            .bg(t.accent),
-                    ),
-            )
+            // Scrubbable progress bar
+            .child(scrub_bar)
             // Clean single-row transport + title footer
             .child(
                 div()
@@ -344,6 +374,7 @@ impl OmafeedsApp {
                 .gap_2p5()
                 .on_click(|_, _, cx| cx.stop_propagation()),
             corner,
+            bottom_clearance,
         )
         .child(equalizer_bars(t.accent, true, t.micro_radius()))
         .child(

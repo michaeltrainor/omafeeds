@@ -5,8 +5,8 @@ use gpui::{
     div, img, point, prelude::*, px, relative,
 };
 
-use crate::feeds::parse_content_blocks;
-use crate::images::cached_cover_accent_hex;
+use crate::feeds::parse_content_blocks_cached;
+use crate::images::peek_cached_cover_accent_hex;
 use crate::models::{
     AiActionKind, BriefScope, BriefStory, BriefWindow, ContentBlock, DailyBriefEdition, NavTarget,
     PresentationMode, VideoProvider, truncate_clean,
@@ -157,7 +157,7 @@ impl OmafeedsApp {
         } else {
             (article.content_html.as_str(), article.content_text.as_str())
         };
-        let blocks = parse_content_blocks(active_html, active_text, Some(&article.url));
+        let blocks = parse_content_blocks_cached(id, active_html, active_text, Some(&article.url));
         let active_hero_url = if viewing_full {
             article.effective_image_url()
         } else {
@@ -186,7 +186,7 @@ impl OmafeedsApp {
 
         let mut content_col = div().flex().flex_col().gap_3p5();
         let mut video_idx = 0usize;
-        for (block_idx, block) in blocks.into_iter().enumerate() {
+        for (block_idx, block) in blocks.iter().cloned().enumerate() {
             match block {
                 ContentBlock::Heading { level, text } => {
                     let size = match level {
@@ -340,6 +340,9 @@ impl OmafeedsApp {
                 ContentBlock::Code(text) => {
                     content_col = content_col.child(
                         div()
+                            .id(("reader-code-block", block_idx))
+                            .w_full()
+                            .overflow_x_scroll()
                             .p_3p5()
                             .rounded(t.radius())
                             .bg(t.bg_darker)
@@ -432,7 +435,7 @@ impl OmafeedsApp {
         let reader_progress = reader_scroll_progress(&self.reader_scroll);
         let hero_glow = hero_path
             .as_deref()
-            .and_then(cached_cover_accent_hex)
+            .and_then(peek_cached_cover_accent_hex)
             .map(|hex| t.cover_glow(hex));
         let reader_accent = hero_glow.unwrap_or(t.accent);
 
@@ -455,6 +458,7 @@ impl OmafeedsApp {
             .child(
                 div()
                     .flex()
+                    .flex_wrap()
                     .items_center()
                     .justify_between()
                     .gap_2()
@@ -994,6 +998,10 @@ impl OmafeedsApp {
                     .flex_1()
                     .overflow_y_scroll()
                     .track_scroll(&self.reader_scroll)
+                    .on_scroll(cx.listener(|_, _, _, cx| {
+                        // Refresh the reading progress hairline smoothly as the reader scrolls.
+                        cx.notify();
+                    }))
                     .px(px(layout.reader_pad_x))
                     .py_6()
                     .flex()
@@ -1408,10 +1416,12 @@ impl OmafeedsApp {
         article_id: i64,
         cx: &mut Context<Self>,
     ) -> Option<gpui::AnyElement> {
-        let hits = match self.storage.lock() {
-            Ok(db) => db.find_related_articles(article_id, 5).unwrap_or_default(),
-            Err(_) => return None,
-        };
+        let hits = self
+            .related_articles_cache
+            .as_ref()
+            .filter(|(cached_id, _)| *cached_id == article_id)
+            .map(|(_, hits)| hits.as_slice())
+            .unwrap_or(&[]);
         if hits.is_empty() {
             return None;
         }
@@ -1419,7 +1429,6 @@ impl OmafeedsApp {
         let mut rows = div().flex().flex_col().gap_1p5();
         for hit in hits {
             let related_id = hit.article_id;
-            let related_id_mid = related_id;
             let concepts = hit
                 .shared_concepts
                 .iter()
@@ -1450,7 +1459,11 @@ impl OmafeedsApp {
                         MouseButton::Middle,
                         cx.listener(move |this, _, _, cx| {
                             cx.stop_propagation();
-                            this.open_article_in_reader(related_id_mid, cx);
+                            if let Some(url) =
+                                this.find_article_anywhere(related_id).map(|a| a.url)
+                            {
+                                this.middle_click_open_article(related_id, &url, cx);
+                            }
                         }),
                     )
                     .flex()
@@ -2298,10 +2311,17 @@ impl OmafeedsApp {
                         .py_2p5()
                         .border_b_1()
                         .border_color(t_a.border_subtle)
+                        .relative()
                         .when(is_watched, |el| {
-                            el.bg(t_a.yellow.opacity(0.09))
-                                .border_l_2()
-                                .border_color(t_a.yellow)
+                            el.bg(t_a.yellow.opacity(0.09)).child(
+                                div()
+                                    .absolute()
+                                    .top_0()
+                                    .bottom_0()
+                                    .left_0()
+                                    .w(px(2.5))
+                                    .bg(t_a.yellow),
+                            )
                         })
                         .hover(|s| s.bg(t_a.surface_hover))
                         .on_click(cx.listener(move |this, _, _, cx| {
@@ -2790,7 +2810,7 @@ impl OmafeedsApp {
         let coverage_row = self.render_brief_coverage_chips(story, "lead", cx);
         let lead_glow = hero_path
             .as_deref()
-            .and_then(cached_cover_accent_hex)
+            .and_then(peek_cached_cover_accent_hex)
             .map(|hex| t.cover_glow(hex));
         let lead_accent = lead_glow.unwrap_or(t.accent);
 

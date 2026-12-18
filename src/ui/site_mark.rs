@@ -90,19 +90,34 @@ fn contrast_plate(path: &Path, theme: &OmarchyTheme) -> Option<Hsla> {
     Some(bg)
 }
 
-fn cached_icon_ink(path: &Path) -> Option<LogoInk> {
+fn icon_ink_cache() -> &'static Mutex<HashMap<PathBuf, Option<LogoInk>>> {
     static CACHE: OnceLock<Mutex<HashMap<PathBuf, Option<LogoInk>>>> = OnceLock::new();
-    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Warms icon ink classification off the UI thread so `render()` stays completely non-blocking.
+pub fn warm_icon_ink(path: &Path) {
+    let cache = icon_ink_cache();
     if let Ok(guard) = cache.lock()
-        && let Some(ink) = guard.get(path)
+        && guard.contains_key(path)
     {
-        return *ink;
+        return;
     }
     let ink = icon_ink(path);
     if let Ok(mut guard) = cache.lock() {
+        if guard.len() >= 512 {
+            guard.clear();
+        }
         guard.insert(path.to_path_buf(), ink);
     }
-    ink
+}
+
+/// Non-blocking cache lookup for `render()` paths. Never performs disk I/O or PNG decoding.
+fn cached_icon_ink(path: &Path) -> Option<LogoInk> {
+    icon_ink_cache()
+        .try_lock()
+        .ok()
+        .and_then(|guard| guard.get(path).copied().flatten())
 }
 
 fn icon_ink(path: &Path) -> Option<LogoInk> {
@@ -195,12 +210,7 @@ impl OmafeedsApp {
     pub fn cached_site_icon(&self, feed_id: i64) -> Option<PathBuf> {
         let feed = self.feeds.iter().find(|feed| feed.id == feed_id)?;
         let url = usable_site_icon_url(feed.icon_url.as_deref())?;
-        // A download can leave this map as None after the file is already on disk.
-        // The cache file is what the mark should draw.
-        if let Some(path) = self.image_paths.get(url).and_then(|path| path.clone()) {
-            return Some(path);
-        }
-        cached_path_for(url)
+        self.image_paths.get(url).and_then(|path| path.clone())
     }
 
     pub fn render_site_mark(&self, feed_id: i64, title: &str) -> impl IntoElement {

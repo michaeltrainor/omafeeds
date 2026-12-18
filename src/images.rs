@@ -210,11 +210,28 @@ pub fn inspect_transparent_png(bytes: &[u8]) -> Option<TransparentLogo> {
     })
 }
 
-/// Samples a vibrant, balanced dominant accent RGB hex (`0xRRGGBB`) from a cached cover image.
-/// Results are cached in memory per file path so rendering stays allocation-free.
-pub fn cached_cover_accent_hex(path: &Path) -> Option<u32> {
+fn cover_accent_cache() -> &'static Mutex<HashMap<PathBuf, Option<u32>>> {
     static CACHE: OnceLock<Mutex<HashMap<PathBuf, Option<u32>>>> = OnceLock::new();
-    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Non-blocking cache lookup for UI `render()` paths. Never performs disk I/O or image decoding.
+pub fn peek_cached_cover_accent_hex(path: &Path) -> Option<u32> {
+    cover_accent_cache()
+        .try_lock()
+        .ok()
+        .and_then(|guard| guard.get(path).copied().flatten())
+}
+
+/// Warms the in-memory cover-accent cache on a background thread.
+pub fn warm_cover_accent_hex(path: &Path) -> Option<u32> {
+    cached_cover_accent_hex(path)
+}
+
+/// Samples a vibrant, balanced dominant accent RGB hex (`0xRRGGBB`) from a cached cover image.
+/// Results are cached in memory per file path (bounded at 512 entries).
+pub fn cached_cover_accent_hex(path: &Path) -> Option<u32> {
+    let cache = cover_accent_cache();
     if let Ok(guard) = cache.lock()
         && let Some(cached) = guard.get(path)
     {
@@ -222,6 +239,9 @@ pub fn cached_cover_accent_hex(path: &Path) -> Option<u32> {
     }
     let sampled = sample_cover_accent_hex_from_file(path);
     if let Ok(mut guard) = cache.lock() {
+        if guard.len() >= 512 {
+            guard.clear();
+        }
         guard.insert(path.to_path_buf(), sampled);
     }
     sampled

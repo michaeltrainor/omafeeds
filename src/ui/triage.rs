@@ -1,6 +1,6 @@
 use gpui::{Context, ObjectFit, div, img, prelude::*, px, relative};
 
-use crate::images::cached_cover_accent_hex;
+use crate::images::peek_cached_cover_accent_hex;
 use crate::models::AiActionKind;
 use crate::ui::app::OmafeedsApp;
 use crate::ui::category_mark::{category_color, category_mark, category_soft};
@@ -129,7 +129,7 @@ impl OmafeedsApp {
                 };
                 let glow = hero_path
                     .as_deref()
-                    .and_then(cached_cover_accent_hex)
+                    .and_then(peek_cached_cover_accent_hex)
                     .map(|hex| t.cover_glow(hex));
                 let card_accent = glow.unwrap_or(t.accent);
                 let url_open = article.url.clone();

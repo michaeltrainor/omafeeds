@@ -1,7 +1,7 @@
 use gpui::{Context, MouseButton, MouseDownEvent, ObjectFit, Window, div, img, prelude::*, px};
 
-use crate::feeds::parse_content_blocks;
-use crate::images::cached_cover_accent_hex;
+use crate::feeds::parse_content_blocks_cached;
+use crate::images::peek_cached_cover_accent_hex;
 use crate::models::{AiActionKind, Article, ContentBlock, NavTarget, PresentationMode};
 use crate::signals::matched_watchlist_topics;
 use crate::ui::app::{ActiveModal, OmafeedsApp, SettingsTab};
@@ -564,8 +564,9 @@ impl OmafeedsApp {
 
         let thumb_path = if self.settings.show_thumbnails {
             article
-                .image_url
+                .full_image_url
                 .as_ref()
+                .or(article.image_url.as_ref())
                 .and_then(|u| self.image_paths.get(u))
                 .and_then(|p| p.clone())
         } else {
@@ -776,8 +777,9 @@ impl OmafeedsApp {
             };
             let thumb_path = if self.settings.show_thumbnails {
                 article
-                    .image_url
+                    .full_image_url
                     .as_ref()
+                    .or(article.image_url.as_ref())
                     .and_then(|u| self.image_paths.get(u))
                     .and_then(|p| p.clone())
             } else {
@@ -785,7 +787,7 @@ impl OmafeedsApp {
             };
             let cover_glow = thumb_path
                 .as_deref()
-                .and_then(cached_cover_accent_hex)
+                .and_then(peek_cached_cover_accent_hex)
                 .map(|hex| t_c.cover_glow(hex));
             let hover_accent = cover_glow.unwrap_or(card_accent);
 
@@ -1033,7 +1035,7 @@ impl OmafeedsApp {
             .py_6()
             .w_full();
 
-        for article in self.articles.iter().take(40) {
+        for article in self.articles.iter().take(self.article_page_limit) {
             let id = article.id;
             let feed_id = article.feed_id;
             let url = article.url.clone();
@@ -1042,14 +1044,16 @@ impl OmafeedsApp {
             let article_for_ctx = article.clone();
             let t_p = t.clone();
             let header_logo = self.header_logo(feed_id);
-            let blocks = parse_content_blocks(
+            let blocks = parse_content_blocks_cached(
+                id,
                 article.effective_content_html(),
                 article.effective_content_text(),
                 Some(&article.url),
             );
+            let total_blocks = blocks.len();
 
             let mut body_el = div().flex().flex_col().gap_3();
-            for block in blocks.into_iter().take(24) {
+            for (block_idx, block) in blocks.iter().take(24).enumerate() {
                 match block {
                     ContentBlock::Heading { text, .. } => {
                         body_el = body_el.child(
@@ -1058,7 +1062,7 @@ impl OmafeedsApp {
                                 .font_weight(gpui::FontWeight::BOLD)
                                 .text_color(t_p.fg_bright)
                                 .pt_1()
-                                .child(text),
+                                .child(text.clone()),
                         );
                     }
                     ContentBlock::Paragraph(text) => {
@@ -1067,7 +1071,7 @@ impl OmafeedsApp {
                                 .text_size(body_size)
                                 .line_height(px(self.settings.reader_font_size * 1.62))
                                 .text_color(t_p.fg)
-                                .child(text),
+                                .child(text.clone()),
                         );
                     }
                     ContentBlock::Quote(text) => {
@@ -1079,7 +1083,7 @@ impl OmafeedsApp {
                                 .border_color(t_p.accent)
                                 .text_sm()
                                 .text_color(t_p.fg_muted)
-                                .child(text),
+                                .child(text.clone()),
                         );
                     }
                     ContentBlock::Code(text) => {
@@ -1092,7 +1096,7 @@ impl OmafeedsApp {
                                 .border_color(t_p.border_subtle)
                                 .text_xs()
                                 .text_color(t_p.cyan)
-                                .child(text),
+                                .child(text.clone()),
                         );
                     }
                     ContentBlock::ListItem(text) => {
@@ -1104,10 +1108,22 @@ impl OmafeedsApp {
                                 .text_size(body_size)
                                 .text_color(t_p.fg)
                                 .child(div().text_color(t_p.accent).child("•"))
-                                .child(div().flex_1().child(text)),
+                                .child(div().flex_1().child(text.clone())),
                         );
                     }
-                    ContentBlock::Image { .. } => {}
+                    ContentBlock::Image { url: img_url, .. } => {
+                        if self.settings.show_thumbnails
+                            && let Some(Some(path)) = self.image_paths.get(img_url)
+                        {
+                            body_el = body_el.child(
+                                img(path.clone())
+                                    .w_full()
+                                    .max_h(px(340.0))
+                                    .rounded(t_p.small_radius())
+                                    .object_fit(ObjectFit::Contain),
+                            );
+                        }
+                    }
                     ContentBlock::Video {
                         url: vid_url,
                         title: vid_title,
@@ -1116,10 +1132,11 @@ impl OmafeedsApp {
                     } => {
                         let play_url = vid_url.clone();
                         let play_title = vid_title.clone().or_else(|| Some(article.title.clone()));
+                        let provider = *provider;
                         let label = format!("▶ Play {} in PiP", provider.label());
                         body_el = body_el.child(
                             div()
-                                .id(("post-video-btn", id as usize))
+                                .id(("post-video-btn", id as usize * 64 + block_idx))
                                 .cursor_pointer()
                                 .px_3()
                                 .py_1p5()
@@ -1143,11 +1160,27 @@ impl OmafeedsApp {
                     }
                 }
             }
+            if total_blocks > 24 {
+                body_el = body_el.child(
+                    div()
+                        .id(("post-read-more", id as usize))
+                        .cursor_pointer()
+                        .text_xs()
+                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                        .text_color(t_p.accent)
+                        .hover(|s| s.text_color(t_p.fg_bright))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.open_article_in_reader(id, cx);
+                        }))
+                        .child(format!("Continue reading (+{} more blocks) →", total_blocks - 24)),
+                );
+            }
 
             let thumb_path = if self.settings.show_thumbnails {
                 article
-                    .image_url
+                    .full_image_url
                     .as_ref()
+                    .or(article.image_url.as_ref())
                     .and_then(|u| self.image_paths.get(u))
                     .and_then(|p| p.clone())
             } else {
@@ -1156,6 +1189,7 @@ impl OmafeedsApp {
 
             let post_card = div()
                 .id(("post-card", id as usize))
+                .cursor_pointer()
                 .w_full()
                 .max_w(max_w)
                 .p_6()
@@ -1170,6 +1204,9 @@ impl OmafeedsApp {
                 .flex()
                 .flex_col()
                 .gap_3()
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.select_article(id, cx);
+                }))
                 .on_mouse_down(
                     MouseButton::Right,
                     cx.listener(move |this, ev: &MouseDownEvent, _, cx| {

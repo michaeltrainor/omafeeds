@@ -23,8 +23,13 @@ use crate::feeds::{
     discover_and_fetch_feed, discover_site_icons, discover_transparent_logos, fetch_and_parse_feed,
     parse_content_blocks, repair_feed_from_site, usable_site_icon_url,
 };
+use crate::graph::RelatedArticle;
 use crate::service::{fetch_feeds_concurrent, persist_feed_fetches};
-use crate::images::{HeaderLogo, cached_path_for, fetch_image_cached};
+use crate::images::{
+    HeaderLogo, cached_path_for, fetch_image_cached, peek_cached_cover_accent_hex,
+    warm_cover_accent_hex,
+};
+use crate::ui::site_mark::warm_icon_ink;
 use crate::investigation::{InvestigationDossier, LocalArchiveContext};
 use crate::ipc::{IpcCommand, IpcServerGuard, spawn_ipc_server};
 use crate::models::{
@@ -236,6 +241,7 @@ pub struct OmafeedsApp {
     pub article_page_limit: usize,
     pub article_list_end: bool,
     pub selected_article_id: Option<i64>,
+    pub related_articles_cache: Option<(i64, Vec<RelatedArticle>)>,
     pub counts: SmartCounts,
     pub subscribed_urls: HashSet<String>,
 
@@ -384,6 +390,7 @@ pub struct OmafeedsApp {
     pub health_scroll: ScrollHandle,
     pub settings_scroll: ScrollHandle,
     pub coverage_scroll: ScrollHandle,
+    pub quick_peek_scroll: ScrollHandle,
 
     // Single-instance IPC server guard (cleans up Unix socket on exit)
     _ipc_guard: Option<IpcServerGuard>,
@@ -654,6 +661,7 @@ impl OmafeedsApp {
             article_page_limit: ARTICLE_PAGE_SIZE,
             article_list_end: false,
             selected_article_id: None,
+            related_articles_cache: None,
             counts: SmartCounts::default(),
             subscribed_urls: HashSet::new(),
             catalog_entries: Vec::new(),
@@ -773,6 +781,7 @@ impl OmafeedsApp {
             health_scroll: ScrollHandle::new(),
             settings_scroll: ScrollHandle::new(),
             coverage_scroll: ScrollHandle::new(),
+            quick_peek_scroll: ScrollHandle::new(),
             _ipc_guard: None,
         };
 
@@ -1104,12 +1113,32 @@ impl OmafeedsApp {
             };
         }
 
+        if let Some(id) = self.selected_article_id
+            && self
+                .related_articles_cache
+                .as_ref()
+                .map(|(cached_id, _)| *cached_id)
+                != Some(id)
+        {
+            self.refresh_related_articles_cache(id);
+        }
+        self.promote_cached_site_icons();
         if self.settings.show_thumbnails {
             self.prefetch_visible_images(cx);
             self.prefetch_selected_article_media(cx);
         }
         self.prefetch_site_marks(cx);
         cx.notify();
+    }
+
+    pub(crate) fn refresh_related_articles_cache(&mut self, article_id: i64) {
+        let hits = self
+            .storage
+            .lock()
+            .ok()
+            .and_then(|db| db.find_related_articles(article_id, 5).ok())
+            .unwrap_or_default();
+        self.related_articles_cache = Some((article_id, hits));
     }
 
     pub fn reload_catalog(&mut self, cx: &mut Context<Self>) {
@@ -1130,12 +1159,22 @@ impl OmafeedsApp {
 
     pub fn prefetch_visible_images(&mut self, cx: &mut Context<Self>) {
         let mut to_fetch = Vec::new();
-        for article in self.articles.iter().take(40) {
-            if let Some(url) = &article.image_url {
+        let mut to_warm = Vec::new();
+        for article in self.articles.iter().take(self.article_page_limit.min(120)) {
+            if let Some(url) = article.full_image_url.as_ref().or(article.image_url.as_ref()) {
+                if let Some(Some(existing)) = self.image_paths.get(url) {
+                    if peek_cached_cover_accent_hex(existing).is_none() {
+                        to_warm.push(existing.clone());
+                    }
+                    continue;
+                }
                 if self.image_paths.contains_key(url) {
                     continue;
                 }
                 if let Some(cached) = cached_path_for(url) {
+                    if peek_cached_cover_accent_hex(&cached).is_none() {
+                        to_warm.push(cached.clone());
+                    }
                     self.image_paths.insert(url.clone(), Some(cached));
                 } else {
                     self.image_paths.insert(url.clone(), None);
@@ -1156,10 +1195,19 @@ impl OmafeedsApp {
                 .chain(edition.top_stories.iter())
                 .filter_map(|s| s.image_url.as_ref());
             for url in brief_urls {
+                if let Some(Some(existing)) = self.image_paths.get(url) {
+                    if peek_cached_cover_accent_hex(existing).is_none() {
+                        to_warm.push(existing.clone());
+                    }
+                    continue;
+                }
                 if self.image_paths.contains_key(url) {
                     continue;
                 }
                 if let Some(cached) = cached_path_for(url) {
+                    if peek_cached_cover_accent_hex(&cached).is_none() {
+                        to_warm.push(cached.clone());
+                    }
                     self.image_paths.insert(url.clone(), Some(cached));
                 } else {
                     self.image_paths.insert(url.clone(), None);
@@ -1167,22 +1215,74 @@ impl OmafeedsApp {
                 }
             }
         }
+        if !to_warm.is_empty() {
+            cx.spawn(async move |this, cx| {
+                let warmed = cx
+                    .background_executor()
+                    .spawn(async move {
+                        let mut any = false;
+                        for path in to_warm.into_iter().take(48) {
+                            if warm_cover_accent_hex(&path).is_some() {
+                                any = true;
+                            }
+                        }
+                        any
+                    })
+                    .await;
+                if warmed {
+                    let _ = this.update(cx, |_, cx| cx.notify());
+                }
+            })
+            .detach();
+        }
         if to_fetch.is_empty() {
             return;
         }
+        self.spawn_parallel_image_fetches(to_fetch, cx);
+    }
+
+    fn spawn_parallel_image_fetches(&self, urls: Vec<String>, cx: &mut Context<Self>) {
+        // Fetch images in bounded parallel batches of 4 so slow hosts never serialize the queue.
         cx.spawn(async move |this, cx| {
-            for url in to_fetch {
-                let url_for_bg = url.clone();
-                let path = cx
+            for batch in urls.chunks(4) {
+                let batch_urls = batch.to_vec();
+                let results = cx
                     .background_executor()
-                    .spawn(async move { fetch_image_cached(&url_for_bg) })
+                    .spawn(async move {
+                        std::thread::scope(|scope| {
+                            let handles: Vec<_> = batch_urls
+                                .into_iter()
+                                .map(|url| {
+                                    scope.spawn(move || {
+                                        let path = fetch_image_cached(&url);
+                                        if let Some(ref p) = path {
+                                            warm_cover_accent_hex(p);
+                                            warm_icon_ink(p);
+                                        }
+                                        (url, path)
+                                    })
+                                })
+                                .collect();
+                            handles
+                                .into_iter()
+                                .filter_map(|h| h.join().ok())
+                                .collect::<Vec<_>>()
+                        })
+                    })
                     .await;
-                if let Some(p) = path {
-                    let _ = this.update(cx, |app, cx| {
-                        app.image_paths.insert(url, Some(p));
+                let mut any = false;
+                let _ = this.update(cx, |app, cx| {
+                    for (url, path) in results {
+                        if let Some(p) = path {
+                            app.note_source_logo_file(&url, &p);
+                            app.image_paths.insert(url, Some(p));
+                            any = true;
+                        }
+                    }
+                    if any {
                         cx.notify();
-                    });
-                }
+                    }
+                });
             }
         })
         .detach();
@@ -1349,6 +1449,7 @@ impl OmafeedsApp {
     pub fn set_view_mode(&mut self, mode: PresentationMode, cx: &mut Context<Self>) {
         self.focus_mode = false;
         self.view_mode = mode;
+        self.list_scroll.set_offset(point(px(0.0), px(0.0)));
         self.settings.default_view = mode;
         let _ = self.settings.save();
         if matches!(mode, PresentationMode::TitleOnly | PresentationMode::Magazine)
@@ -1367,6 +1468,7 @@ impl OmafeedsApp {
         self.selected_article_id = Some(article_id);
         if changed {
             self.reader_scroll.set_offset(point(px(0.0), px(0.0)));
+            self.refresh_related_articles_cache(article_id);
         }
         let mut should_auto_fetch = false;
         if let Some(idx) = self.articles.iter().position(|a| a.id == article_id) {
@@ -1597,37 +1699,38 @@ impl OmafeedsApp {
 
     fn enqueue_image_fetches(&mut self, urls: Vec<String>, cx: &mut Context<Self>) {
         let mut to_fetch = Vec::new();
+        let mut to_warm = Vec::new();
         for url in urls {
-            if let Some(Some(_)) = self.image_paths.get(&url) {
+            if let Some(Some(existing)) = self.image_paths.get(&url) {
+                to_warm.push(existing.clone());
                 continue;
             }
             if let Some(cached) = cached_path_for(&url) {
+                to_warm.push(cached.clone());
                 self.image_paths.insert(url, Some(cached));
             } else if !self.image_paths.contains_key(&url) {
                 self.image_paths.insert(url.clone(), None);
                 to_fetch.push(url);
             }
         }
+        if !to_warm.is_empty() {
+            cx.spawn(async move |this, cx| {
+                cx.background_executor()
+                    .spawn(async move {
+                        for path in to_warm.into_iter().take(48) {
+                            warm_cover_accent_hex(&path);
+                            warm_icon_ink(&path);
+                        }
+                    })
+                    .await;
+                let _ = this.update(cx, |_, cx| cx.notify());
+            })
+            .detach();
+        }
         if to_fetch.is_empty() {
             return;
         }
-        cx.spawn(async move |this, cx| {
-            for url in to_fetch {
-                let url_for_bg = url.clone();
-                let path = cx
-                    .background_executor()
-                    .spawn(async move { fetch_image_cached(&url_for_bg) })
-                    .await;
-                if let Some(p) = path {
-                    let _ = this.update(cx, |app, cx| {
-                        app.note_source_logo_file(&url, &p);
-                        app.image_paths.insert(url, Some(p));
-                        cx.notify();
-                    });
-                }
-            }
-        })
-        .detach();
+        self.spawn_parallel_image_fetches(to_fetch, cx);
     }
 
     pub fn play_video_pip(
@@ -1686,11 +1789,9 @@ impl OmafeedsApp {
                 w,
                 h,
                 backends.yt_dlp,
+                start_secs,
             ) {
                 Ok(session) => {
-                    if let Some(pos) = start_secs.filter(|s| *s > 1.0) {
-                        session.send(EmbeddedVideoCommand::SeekAbsolute(pos));
-                    }
                     if let Ok(mut slot) = self.embedded_video.lock() {
                         *slot = Some(session);
                     }
@@ -1807,10 +1908,16 @@ impl OmafeedsApp {
                         cx.background_executor()
                             .timer(Duration::from_millis(400))
                             .await;
-                        let poll = player
-                            .lock()
-                            .map(|mut p| p.poll_status(playback_id))
-                            .unwrap_or(PlaybackPoll::NotActive);
+                        let player_bg = player.clone();
+                        let poll = cx
+                            .background_executor()
+                            .spawn(async move {
+                                player_bg
+                                    .lock()
+                                    .map(|mut p| p.poll_status(playback_id))
+                                    .unwrap_or(PlaybackPoll::NotActive)
+                            })
+                            .await;
                         match poll {
                             PlaybackPoll::Running => continue,
                             PlaybackPoll::ExitedCleanly => {
@@ -1856,9 +1963,9 @@ impl OmafeedsApp {
     pub(crate) fn stop_video_silent(&mut self, cx: &mut Context<Self>) {
         self.video_session_seq = self.video_session_seq.wrapping_add(1).max(1);
         if let Ok(mut slot) = self.embedded_video.lock()
-            && let Some(mut session) = slot.take()
+            && let Some(session) = slot.take()
         {
-            session.stop();
+            session.stop_detached();
         }
         if let Some(old) = self.embedded_video_state.frame.take() {
             cx.drop_image(old, None);
@@ -1866,7 +1973,7 @@ impl OmafeedsApp {
         self.embedded_video_state = EmbeddedVideoSnapshot::default();
         self.embedded_video_url = None;
         if let Ok(mut player) = self.video_player.lock() {
-            player.stop();
+            player.stop_detached();
         }
         self.playing_video_url = None;
     }
@@ -1904,6 +2011,17 @@ impl OmafeedsApp {
             session.send(EmbeddedVideoCommand::SeekRelative(delta_secs));
             self.embedded_video_state.position_secs =
                 (self.embedded_video_state.position_secs + delta_secs).max(0.0);
+            cx.notify();
+        }
+    }
+
+    pub fn seek_embedded_video_abs(&mut self, target_secs: f64, cx: &mut Context<Self>) {
+        let clamped = target_secs.max(0.0);
+        if let Ok(slot) = self.embedded_video.lock()
+            && let Some(session) = slot.as_ref()
+        {
+            session.send(EmbeddedVideoCommand::SeekAbsolute(clamped));
+            self.embedded_video_state.position_secs = clamped;
             cx.notify();
         }
     }
@@ -2035,6 +2153,7 @@ impl OmafeedsApp {
             if let Some(url) = article.full_image_url.or(article.image_url) {
                 self.enqueue_image_fetches(vec![url], cx);
             }
+            self.quick_peek_scroll.set_offset(point(px(0.0), px(0.0)));
             self.quick_peek_article_id = Some(article_id);
             cx.notify();
         }
@@ -3212,6 +3331,7 @@ impl OmafeedsApp {
         self.active_coverage_story = Some(story);
         self.active_coverage_key = Some(cache_key.clone());
         self.coverage_error = None;
+        self.coverage_scroll.set_offset(point(px(0.0), px(0.0)));
         self.active_modal = Some(ActiveModal::CompareCoverage);
 
         if !force_refresh {
@@ -3278,7 +3398,9 @@ impl OmafeedsApp {
                             Some(format!("Coverage compared via {agent_id} (cached)"));
                     }
                     Err(err) => {
-                        app.coverage_error = Some(err.to_string());
+                        if app.active_coverage_key.as_deref() == Some(cache_key.as_str()) {
+                            app.coverage_error = Some(err.to_string());
+                        }
                     }
                 }
                 cx.notify();
@@ -4396,6 +4518,19 @@ impl OmafeedsApp {
     }
 }
 
+impl Drop for OmafeedsApp {
+    fn drop(&mut self) {
+        if let Ok(mut slot) = self.embedded_video.lock()
+            && let Some(mut session) = slot.take()
+        {
+            session.stop();
+        }
+        if let Ok(mut player) = self.video_player.lock() {
+            player.stop();
+        }
+    }
+}
+
 impl Focusable for OmafeedsApp {
     fn focus_handle(&self, _: &App) -> FocusHandle {
         self.focus_handle.clone()
@@ -4404,7 +4539,6 @@ impl Focusable for OmafeedsApp {
 
 impl Render for OmafeedsApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        self.promote_cached_site_icons();
         let t = self.theme.clone();
 
         let workspace = match self.nav {
