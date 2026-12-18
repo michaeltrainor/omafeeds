@@ -3769,10 +3769,9 @@ impl OmafeedsApp {
 
         cx.spawn(async move |this, cx| {
             let mut total_added = 0usize;
-            let mut completed = 0usize;
             let total_cats = categories.len();
 
-            for category in categories {
+            for (completed, category) in categories.into_iter().enumerate() {
                 let _ = this.update(cx, |app, cx| {
                     app.discover_busy = Some(format!(
                         "Populating catalog ({}/{total_cats}): {category}…",
@@ -3807,7 +3806,6 @@ impl OmafeedsApp {
                     })
                     .await;
 
-                completed += 1;
                 match step_res {
                     Ok(added) => {
                         total_added += added;

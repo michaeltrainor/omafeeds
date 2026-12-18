@@ -6059,3 +6059,383 @@ fn responsive_layout_metrics_scale_across_compact_medium_wide_and_ultrawide() {
     assert_eq!(focus.sidebar_width, 0.0);
     assert!(focus.workspace_width > medium.workspace_width);
 }
+
+#[test]
+fn investigation_unwraps_grok_envelope_and_prevents_unverified_inversion() {
+    use omafeeds::investigation::{ClaimStatus, parse_investigation_dossier};
+
+    assert_eq!(ClaimStatus::from_str_loose("unverified"), ClaimStatus::SingleSource);
+    assert_eq!(ClaimStatus::from_str_loose("unconfirmed"), ClaimStatus::SingleSource);
+    assert_eq!(
+        ClaimStatus::from_str_loose("not corroborated"),
+        ClaimStatus::SingleSource
+    );
+    assert_eq!(ClaimStatus::from_str_loose("corroborated"), ClaimStatus::Corroborated);
+    assert_eq!(ClaimStatus::from_str_loose("disputed"), ClaimStatus::Disputed);
+    assert_eq!(
+        ClaimStatus::from_str_loose("missing_context"),
+        ClaimStatus::MissingContext
+    );
+
+    let grok_wrapped = r#"{
+        "type": "result",
+        "is_error": false,
+        "structured_output": {
+            "purpose_tag": "Original Reporting",
+            "verdict_headline": "Core benchmark claim is corroborated; timeline claim remains unverified.",
+            "trigger_context": "Product announcement day",
+            "who_benefits": "Hardware vendor",
+            "claims": [
+                {
+                    "claim": "Ship date is next quarter",
+                    "verbatim_quote": "Units ship in Q3.",
+                    "status": "unverified",
+                    "is_load_bearing": true,
+                    "evidence_note": "No independent supply-chain confirmation yet.",
+                    "what_would_change": "Distributor SKU listings.",
+                    "source_urls": ["https://example.com/spec", "not a valid url"]
+                }
+            ],
+            "author": {"name": "Alex", "role_and_beat": "Chips", "background": "", "framing_tendency": "", "affiliations_or_incentives": "", "reliability_note": ""},
+            "publisher": {"name": "TechWire", "ownership_and_funding": "", "business_model": "", "editorial_lens": "", "audience_and_incentives": ""},
+            "adversarial": {"steelman": "Solid lab numbers", "red_team": "Vendor-supplied bench", "fragility_warning": "", "unstated_assumptions": [], "omitted_context": [], "rhetoric_flags": [], "competing_explanations": []},
+            "leads": []
+        }
+    }"#;
+    let dossier = parse_investigation_dossier(grok_wrapped, None, "grok").unwrap();
+    assert_eq!(dossier.claims.len(), 1);
+    assert_eq!(dossier.claims[0].status, ClaimStatus::SingleSource);
+    assert_eq!(
+        dossier.claims[0].source_urls,
+        vec!["https://example.com/spec".to_string()]
+    );
+
+    let error_envelope = r#"{"is_error": true, "result": "quota exceeded"}"#;
+    let err = parse_investigation_dossier(error_envelope, None, "grok").unwrap_err();
+    assert!(err.to_string().contains("quota exceeded") || err.to_string().contains("parsing"));
+}
+
+#[test]
+fn fts5_search_handles_hyphens_and_apostrophes_without_syntax_errors() {
+    use chrono::Utc;
+    use omafeeds::feeds::ParsedArticle;
+    use omafeeds::graph::fts_match_expression;
+    use omafeeds::models::{NavTarget, SortOrder};
+
+    assert_eq!(fts_match_expression("gpt-5"), Some("\"gpt-5\"*".into()));
+    assert_eq!(
+        fts_match_expression("O'Reilly's"),
+        Some("\"O'Reilly's\"*".into())
+    );
+
+    let db = Storage::open_in_memory().unwrap();
+    let feed = db
+        .add_feed("Tech", "https://tech.example/rss", "", "Tech", "", None)
+        .unwrap();
+    db.upsert_articles(
+        feed,
+        &[
+            ParsedArticle {
+                guid: "a1".into(),
+                title: "GPT-5 architecture deep dive".into(),
+                url: "https://tech.example/gpt-5".into(),
+                author: None,
+                summary: "An open-source look at GPT-5 inference".into(),
+                content_html: String::new(),
+                content_text: "Details on GPT-5 inference and open-source kernels.".into(),
+                image_url: None,
+                published_at: Utc::now(),
+            },
+            ParsedArticle {
+                guid: "a2".into(),
+                title: "O'Reilly's guide to Rust".into(),
+                url: "https://tech.example/oreilly".into(),
+                author: None,
+                summary: "Practical systems programming".into(),
+                content_html: String::new(),
+                content_text: "O'Reilly's classic book updated.".into(),
+                image_url: None,
+                published_at: Utc::now(),
+            },
+        ],
+    )
+    .unwrap();
+
+    let hits_gpt = db
+        .query_articles_filtered(
+            &NavTarget::AllArticles,
+            false,
+            "gpt-5",
+            &[],
+            SortOrder::NewestFirst,
+            20,
+        )
+        .unwrap();
+    assert_eq!(hits_gpt.len(), 1);
+    assert_eq!(hits_gpt[0].guid, "a1");
+
+    let hits_apostrophe = db
+        .query_articles_filtered(
+            &NavTarget::AllArticles,
+            false,
+            "O'Reilly's",
+            &[],
+            SortOrder::NewestFirst,
+            20,
+        )
+        .unwrap();
+    assert_eq!(hits_apostrophe.len(), 1);
+    assert_eq!(hits_apostrophe[0].guid, "a2");
+}
+
+#[test]
+fn opml_import_preserves_folders_across_non_self_closing_feed_outlines() {
+    let opml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<opml version="2.0">
+  <body>
+    <outline text="Systems" title="Systems">
+      <outline type="rss" text="Feed One" xmlUrl="https://one.example/rss" htmlUrl="https://one.example"></outline>
+      <outline type="rss" text="Feed Two" xmlUrl="https://two.example/rss" htmlUrl="https://two.example"></outline>
+    </outline>
+  </body>
+</opml>"#;
+    let db = Storage::open_in_memory().unwrap();
+    let imported = db.import_opml(opml).unwrap();
+    assert_eq!(imported, 2);
+    let feeds = db.list_feeds().unwrap();
+    assert_eq!(feeds.len(), 2);
+    assert!(feeds.iter().all(|f| f.category == "Systems"));
+}
+
+#[test]
+fn readability_preserves_lead_paragraph_and_pixel_images_and_blocks_ssrf() {
+    use omafeeds::feeds::is_safe_public_url;
+    use omafeeds::readability::extract_readable_article;
+    use url::Url;
+
+    let html = r#"
+    <html><body>
+      <main>
+        <div class="lead-paragraph pad-4 read-time">
+          <p>Google announced the Pixel 10 with a custom chip and major camera upgrades for everyday photographers.</p>
+          <p>Benchmarks show a 35 percent battery improvement across sustained workloads and thermal tests.</p>
+          <img src="https://cdn.example.com/images/google-pixel-10.jpg" alt="Pixel 10" />
+          <img src="https://tracker.example.com/pixel.gif" alt="tracker" />
+        </div>
+        <div class="ad-banner">Buy now!</div>
+      </main>
+    </body></html>"#;
+
+    let extracted = extract_readable_article(html, "https://news.example.com/pixel-10").unwrap();
+    assert!(extracted.content_text.contains("Google announced the Pixel 10"));
+    assert!(!extracted.content_text.contains("Buy now!"));
+    assert!(
+        extracted
+            .inline_image_urls
+            .iter()
+            .any(|u| u.contains("google-pixel-10.jpg"))
+    );
+    assert!(
+        !extracted
+            .inline_image_urls
+            .iter()
+            .any(|u| u.contains("pixel.gif"))
+    );
+
+    assert!(is_safe_public_url(&Url::parse("https://example.com/rss").unwrap()));
+    assert!(!is_safe_public_url(&Url::parse("http://localhost:8080/rss").unwrap()));
+    assert!(!is_safe_public_url(&Url::parse("http://127.0.0.1/secret").unwrap()));
+    assert!(!is_safe_public_url(&Url::parse("http://169.254.169.254/latest/meta-data").unwrap()));
+    assert!(!is_safe_public_url(&Url::parse("http://192.168.1.1/admin").unwrap()));
+    assert!(!is_safe_public_url(&Url::parse("http://10.0.0.5/internal").unwrap()));
+    assert!(!is_safe_public_url(&Url::parse("http://[::1]/local").unwrap()));
+}
+
+#[test]
+fn signals_left_word_boundary_and_top_stories_respect_mutes_and_global_scope() {
+    use chrono::Utc;
+    use omafeeds::config::UserSettings;
+    use omafeeds::feeds::ParsedArticle;
+    use omafeeds::signals::matches_keyword;
+    use omafeeds::top_stories::build_top_stories_snapshot_with_settings;
+
+    assert!(!matches_keyword("He had trust and felt frustrated", "rust"));
+    assert!(matches_keyword("Rust 1.90 ships today", "rust"));
+    assert!(matches_keyword("Cryptocurrency markets slide", "crypto"));
+    assert!(!matches_keyword("Miranda visited the park", "iran"));
+
+    let db = Storage::open_in_memory().unwrap();
+    let feed = db
+        .add_feed("Wire", "https://wire.example/rss", "", "Tech", "", None)
+        .unwrap();
+    db.upsert_articles(
+        feed,
+        &[
+            ParsedArticle {
+                guid: "m1".into(),
+                title: "Sponsored Crypto Promo".into(),
+                url: "https://wire.example/m1".into(),
+                author: None,
+                summary: "Buy coins now".into(),
+                content_html: String::new(),
+                content_text: String::new(),
+                image_url: None,
+                published_at: Utc::now(),
+            },
+            ParsedArticle {
+                guid: "k1".into(),
+                title: "Linux 6.18 scheduler overhaul".into(),
+                url: "https://wire.example/k1".into(),
+                author: None,
+                summary: "Lower latency under heavy desktop load".into(),
+                content_html: String::new(),
+                content_text: String::new(),
+                image_url: None,
+                published_at: Utc::now(),
+            },
+        ],
+    )
+    .unwrap();
+
+    let settings = UserSettings {
+        mute_keywords: vec!["crypto".into()],
+        ..Default::default()
+    };
+    let snap = build_top_stories_snapshot_with_settings(&db, &settings).unwrap();
+    assert_eq!(snap.stories.len(), 1);
+    assert!(snap.stories[0].headline.contains("Linux 6.18"));
+    assert_eq!(snap.unread_count, 1);
+}
+
+#[test]
+fn triage_idempotent_flags_and_bar_plugin_qml_invariants() {
+    use chrono::Utc;
+    use omafeeds::feeds::ParsedArticle;
+    use omafeeds::ui::triage::{TriageDecision, TriageSession};
+
+    let db = Storage::open_in_memory().unwrap();
+    let feed = db
+        .add_feed("Desk", "https://desk.example/rss", "", "Tech", "", None)
+        .unwrap();
+    db.upsert_articles(
+        feed,
+        &[ParsedArticle {
+            guid: "t1".into(),
+            title: "Already Starred Item".into(),
+            url: "https://desk.example/t1".into(),
+            author: None,
+            summary: String::new(),
+            content_html: String::new(),
+            content_text: String::new(),
+            image_url: None,
+            published_at: Utc::now(),
+        }],
+    )
+    .unwrap();
+    let art_id = db
+        .query_articles(&omafeeds::models::NavTarget::AllArticles, false, "", omafeeds::models::SortOrder::NewestFirst, 10)
+        .unwrap()[0]
+        .id;
+
+    db.set_article_starred(art_id, true).unwrap();
+    db.set_article_starred(art_id, true).unwrap();
+    assert!(db.get_article_by_id(art_id).unwrap().unwrap().is_starred);
+
+    let mut session = TriageSession::new(vec![art_id]);
+    assert_eq!(
+        session.record_with_prev(TriageDecision::Starred, false, true, false),
+        Some(art_id)
+    );
+    let undone = session.undo().unwrap();
+    assert!(undone.prev_is_starred);
+    assert!(!undone.prev_is_read);
+
+    // Bar plugin QML must expose storyRepeater for keyboard scrolling and bind active to effectiveBreaking.
+    let qml = include_str!("../plugins/omarchy-omafeeds/BarWidget.qml");
+    assert!(qml.contains("property alias storyRepeater: storyRepeater"));
+    assert!(qml.contains("active: root.effectiveBreaking"));
+}
+
+#[test]
+fn daily_brief_diverse_sample_and_concept_synonyms_work() {
+    use chrono::Utc;
+    use omafeeds::agent::select_diverse_brief_sample;
+    use omafeeds::graph::extract_concepts;
+    use omafeeds::models::Article;
+
+    let make_art = |id: i64, feed_id: i64| Article {
+        id,
+        feed_id,
+        feed_title: format!("Feed {feed_id}"),
+        feed_category: "Tech".into(),
+        guid: format!("g{id}"),
+        title: format!("Story {id}"),
+        url: format!("https://example.com/{id}"),
+        author: None,
+        summary: String::new(),
+        content_html: String::new(),
+        content_text: String::new(),
+        image_url: None,
+        published_at: Utc::now(),
+        is_read: false,
+        is_starred: false,
+        is_read_later: false,
+        ai_summary: None,
+        ai_takeaways: None,
+        full_content_html: None,
+        full_content_text: None,
+        full_image_url: None,
+        full_fetched_at: None,
+    };
+
+    let mut articles: Vec<Article> = (1..=30).map(|i| make_art(i, 1)).collect();
+    for i in 31..=45 {
+        articles.push(make_art(i, 2 + (i % 5)));
+    }
+    let sample = select_diverse_brief_sample(&articles, 20);
+    assert_eq!(sample.len(), 20);
+    let feed1_count = sample.iter().filter(|a| a.feed_id == 1).count();
+    assert!(feed1_count <= 10, "noisy feed should not monopolize the brief sample");
+    assert!(sample.iter().any(|a| a.feed_id != 1));
+
+    let pg = extract_concepts("PostgreSQL 18 query planner", "Using WebAssembly inside PostgreSQL");
+    assert!(pg.iter().any(|c| c.norm == "postgres"));
+    assert!(pg.iter().any(|c| c.norm == "wasm"));
+}
+
+#[test]
+fn focused_topic_research_preserves_project_living_summary() {
+    use omafeeds::research::{SubjectSeed, TopicFinding, TopicResearch};
+
+    let db = Storage::open_in_memory().unwrap();
+    let project_id = db.create_research_project("Systems Survey").unwrap();
+    db.set_project_summary(project_id, "Whole-project overview across three themes.")
+        .unwrap();
+    db.add_research_seeds(
+        project_id,
+        None,
+        &[SubjectSeed {
+            norm: "wayland".into(),
+            display: "Wayland".into(),
+            kind: "technology".into(),
+            span: String::new(),
+        }],
+    )
+    .unwrap();
+
+    let single_topic = TopicResearch {
+        summary: "Narrow Wayland blurb only.".into(),
+        findings: vec![TopicFinding {
+            topic: "Wayland".into(),
+            context: "Compositor protocol details.".into(),
+            sources: Vec::new(),
+        }],
+        links: Vec::new(),
+    };
+    db.apply_topic_research_scoped(project_id, &single_topic, false)
+        .unwrap();
+
+    let view = db.load_research_project(project_id).unwrap();
+    assert_eq!(view.summary, "Whole-project overview across three themes.");
+    assert_eq!(view.subjects[0].note, "Compositor protocol details.");
+}

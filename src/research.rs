@@ -2630,6 +2630,7 @@ impl Storage {
         Ok(id)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn upsert_record(
         &self,
         subject_id: i64,

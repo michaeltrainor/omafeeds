@@ -743,6 +743,7 @@ pub struct FeedHealthReport {
 }
 
 /// Classifies a feed's health status deterministically for a given reference timestamp `now`.
+#[allow(clippy::too_many_arguments)]
 pub fn classify_feed_health(
     last_fetched_at: Option<DateTime<Utc>>,
     last_error: Option<&str>,

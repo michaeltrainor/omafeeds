@@ -919,7 +919,7 @@ impl VideoPlayer {
                     }
                 } else {
                     let summary = detect_fatal_player_error(&lines)
-                        .or_else(|| lines.iter().rev().next().cloned())
+                        .or_else(|| lines.iter().next_back().cloned())
                         .unwrap_or_else(|| "mpv exited unexpectedly".into());
                     PlaybackPoll::ExitedWithError(summary)
                 }
@@ -1114,6 +1114,7 @@ pub struct EmbeddedVideoSession {
 }
 
 impl EmbeddedVideoSession {
+    #[allow(clippy::too_many_arguments)]
     pub fn start(
         id: u64,
         url: String,

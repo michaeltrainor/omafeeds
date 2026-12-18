@@ -341,6 +341,7 @@ impl OmafeedsApp {
             .child(cards)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn tension_column(
         &self,
         id: String,

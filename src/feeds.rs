@@ -68,15 +68,11 @@ pub fn is_safe_public_url(url: &Url) -> bool {
     match host {
         url::Host::Domain(domain) => {
             let lower = domain.trim_end_matches('.').to_ascii_lowercase();
-            if lower.is_empty()
+            !(lower.is_empty()
                 || lower == "localhost"
                 || lower.ends_with(".localhost")
                 || lower.ends_with(".local")
-                || lower.ends_with(".internal")
-            {
-                return false;
-            }
-            true
+                || lower.ends_with(".internal"))
         }
         url::Host::Ipv4(ip) => {
             !(ip.is_loopback()
@@ -999,7 +995,8 @@ pub fn parse_content_blocks_cached(
     text_bytes[..text_bytes.len().min(128)].hash(&mut hasher);
     let key = (article_id, hasher.finish());
 
-    static CACHE: OnceLock<Mutex<HashMap<(i64, u64), Arc<Vec<ContentBlock>>>>> = OnceLock::new();
+    type BlockCacheMap = HashMap<(i64, u64), Arc<Vec<ContentBlock>>>;
+    static CACHE: OnceLock<Mutex<BlockCacheMap>> = OnceLock::new();
     let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
     if let Ok(guard) = cache.lock()
         && let Some(hit) = guard.get(&key)
